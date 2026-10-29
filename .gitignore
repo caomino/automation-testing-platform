@@ -1,37 +1,40 @@
-# ===== dependencies =====
 node_modules/
-.pnpm-store/
-.pnpm/
-
-# ===== build / output =====
-dist/
 build/
-out/
-*.tsbuildinfo
-.turbo/
+dist/
 coverage/
-
-# ===== logs =====
-logs/
-*.log
-npm-debug.log*
-pnpm-debug.log*
-yarn-debug.log*
-
-# ===== env / secrets =====
-.env
-.env.*
-*.local
-
-# ===== agent memory (sensitive: project decisions, prefs, logs) =====
-.workbuddy/
-
-# ===== OS / editor =====
 .DS_Store
-Thumbs.db
-.vscode/
-.idea/
+*.log
+.env*
+!.env.example
 
-# ===== temp / scratch =====
-*.tmp
-.cache/
+# 临时归档 / 运行产物（按 AGENTS.md 目录规范，不提交根目录）
+tmp/
+shots/
+test-screenshots/
+test-results/
+playwright-report/
+
+# 运行时 / IDE 垃圾（禁止提交，含密钥）
+**/.credentials/
+.data/credentials/
+.workbuddy/
+.omo/
+.opencode/
+.trae/
+.codegraph/
+*.zip
+.service-pids.json
+
+# 临时探测脚本
+.tmp_storetest.mjs
+*_probe.mts
+*_explore_test.mts
+
+# 浏览器自动化 MCP 运行副产物（页面快照 yml / 控制台 log）
+.playwright-mcp/
+
+# 本地服务运行日志
+logs/
+*.backend.log
+*.frontend.log
+*.service.log

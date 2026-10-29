@@ -1,0 +1,48 @@
+/**
+ * 知识库条目定位（2026-10-27 真机取证修复）：
+ *
+ * 真实事故：系统级知识库条目**按 systemId 定位**，但旧实现要求先「系统归属某个项目」，
+ * 再用 projectId+systemId 查 ⇒ **系统不属于任何项目时（孤儿系统）必然查不到**
+ * ⇒ 编排器解析出的知识库指令恒为空 ⇒ AI 收不到任何指令（链路断在第一步）。
+ *
+ * 正解：系统级条目以 system_id 为准，project_id 只是伴随信息 ⇒ 可独立定位。
+ */
+import { describe, expect, it } from 'vitest';
+import { createStore } from '../index.js';
+
+describe('知识库条目定位', () => {
+  it('系统级条目按 systemId 直接定位（不依赖系统是否归属项目）', async () => {
+    const store = createStore(':memory:');
+    const sysId = 'sys-orphan-1';
+    const projId = 'proj-without-this-system';
+
+    await store.saveKnowledgeEntry({
+      id: 'kb-sys-1', scope: 'system', projectId: projId, systemId: sysId,
+      content: '【系统级指令】操作步骤必须写出功能点名称与控件名称；',
+      updatedAt: Date.now(),
+    });
+
+    // 旧路径：先按「系统归属项目」查 —— 这里系统没有归属项目 ⇒ 查不到
+    const viaProject = await store.getKnowledgeEntry(projId, sysId);
+    // 新路径：直接按 systemId 查 ⇒ 命中
+    const viaSystem = await store.getSystemKnowledgeEntry(sysId);
+
+    expect(viaProject?.content ?? '').not.toContain('【系统级指令】');
+    expect(viaSystem?.content).toContain('【系统级指令】');
+    expect(viaSystem?.systemId).toBe(sysId);
+  });
+
+  it('项目级条目仍按 projectId 取（system_id 为空）', async () => {
+    const store = createStore(':memory:');
+    const projId = 'proj-1';
+    await store.saveKnowledgeEntry({
+      id: 'kb-proj-1', scope: 'project', projectId: projId,
+      content: '【项目级指令】测试用例生成应包含边界条件；',
+      updatedAt: Date.now(),
+    });
+
+    const proj = await store.getKnowledgeEntry(projId);
+    expect(proj?.content).toContain('【项目级指令】');
+    expect(proj?.scope).toBe('project');
+  });
+});

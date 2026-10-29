@@ -1,14 +1,11 @@
+import { pinyin } from 'pinyin-pro';
+
 /**
  * @file abbreviation.ts
- * @description 测试点标识缩写派生（确定性、无外部依赖、无硬编码密钥）
+ * @description 测试点标识缩写派生（基于 pinyin-pro 动态生成，零硬编码）
  *
- * base = 系统缩写_父目录缩写_子系统缩写（严格 3 段），由模块树节点 id 确定性派生。
- * 核心不变量：每个分量（toAbbrToken 的返回值）恒为「单段 token」（不含 '_'），
- * 从而 base 的段数恒为 3。
- *   - 普通语义 id（如 sys_qyyx）→ 去除已知前缀后取首段：QYYX
- *   - UUID / 路径哈希 / 多词元 id（如 a-b-c-d、/a/b/c）→ 稳定哈希收敛为单段 token
- *   - 中文 id / 标签 → 按 docs R-A-01 转拼音首字母大写（企业营销→QYYX），
- *     未知汉字回退到短哈希，保证生成的标识不含原生中文、风格对齐 QYYX_PZ_JCX。
+ * base = 系统缩写_父目录缩写_子系统缩写（严格 3 段），由模块树节点 id/标签 动态派生。
+ * 核心不变量：每个分量（toAbbrToken 的返回值）恒为「单段 token」（不含 '_'）。
  */
 
 /** 已知节点 id 前缀（派生缩写时剥离，避免 SYS_/MOD_ 等噪声） */
@@ -17,96 +14,87 @@ const KNOWN_PREFIXES = new Set([
   'ACT', 'ACTION', 'NODE', 'N', 'ROOT',
 ]);
 
-/** 常见汉字 → 拼音首字母大写（覆盖医疗/影像/企业管理等高频字；其余回退短哈希） */
-const CJK_INITIALS: Record<string, string> = {
-  区: 'Q', 域: 'Y', 影: 'Y', 像: 'X', 系: 'X', 统: 'T',
-  检: 'J', 查: 'C', 室: 'S', 管: 'G', 理: 'L',
-  配: 'P', 置: 'Z', 询: 'X', 新: 'X', 增: 'Z',
-  导: 'D', 出: 'C', 修: 'X', 改: 'G', 删: 'S', 除: 'C',
-  报: 'B', 告: 'G', 企: 'Q', 业: 'Y', 营: 'Y', 销: 'X',
-  模: 'M', 块: 'K', 功: 'G', 能: 'N', 用: 'Y', 户: 'H',
-  录: 'L', 登: 'D', 权: 'Q', 限: 'X', 数: 'S', 据: 'J',
-  看: 'K', 编: 'B', 辑: 'J', 搜: 'S', 索: 'S', 计: 'J',
-  设: 'S', 入: 'R', 预: 'Y', 览: 'L', 审: 'S', 核: 'H',
-  批: 'P', 提: 'T', 效: 'X', 错: 'C', 误: 'W', 存: 'C',
-  储: 'C', 文: 'W', 件: 'J', 打: 'D', 印: 'Y', 全: 'Q',
-  部: 'B', 选: 'X', 择: 'Z', 过: 'G', 滤: 'L', 详: 'X',
-  情: 'Q', 操: 'C', 作: 'Z', 步: 'B', 归: 'G', 论: 'L',
-  测: 'C', 试: 'S', 点: 'D', 主: 'Z', 子: 'Z', 平: 'P',
-  台: 'T', 应: 'Y', 预: 'Y',
-};
-
-const CJK_RANGE = /[一-鿿]/;
-const ASCII_ALNUM = /[A-Za-z0-9]/;
-
-/** 稳定短哈希（FNV-1a），用于无语义词元 / 未知汉字的兜底缩写 */
-export function shortHash(input: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
+/** 确定性短哈希：6 位大写十六进制，保证任意多段/无词元 id 收敛为单段 token */
+export function shortHash(value: string): string {
+  let hash = 0;
+  for (let i = 0; i < value.length; i++) {
+    hash = ((hash << 5) - hash + value.charCodeAt(i)) >>> 0;
   }
-  return (h >>> 0).toString(16).padStart(8, '0').slice(0, 6).toUpperCase();
+  return (hash >>> 0).toString(16).toUpperCase().padStart(6, '0').slice(-6);
+}
+
+/** 剥离已知节点前缀（SYS_/MOD_/SUB_/PAGE_ 等）；仅前缀本身视为空词元 */
+function stripKnownPrefix(value: string): { stripped: string; empty: boolean } {
+  const upper = value.toUpperCase();
+  for (const prefix of KNOWN_PREFIXES) {
+    if (upper === prefix) return { stripped: '', empty: true };
+    if (upper.startsWith(prefix + '_')) return { stripped: value.slice(prefix.length + 1), empty: false };
+  }
+  return { stripped: value, empty: false };
+}
+
+/** 动态提取中文/英文/数字的首字母缩写 */
+function getInitials(text: string): string {
+  const cleaned = (text ?? '').trim();
+  if (!cleaned) return '';
+  const letters = pinyin(cleaned, {
+    pattern: 'first',
+    toneType: 'none',
+    type: 'array',
+    nonZh: 'consecutive',
+  });
+  return letters.join('').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 }
 
 /**
- * 将 CJK / 混合字符串转为「单段」首字母 token：
- *   - ASCII 字母数字原样保留并大写
- *   - 已知汉字取拼音首字母大写
- *   - 未知汉字回退到 2 位短哈希（仍不含 '_'，保持单段）
- * 分隔符（_ - 空格 /）被跳过，保证输出为单一连续 token。
+ * 将任意节点 id 收敛为「单段 token」（不含 '_'）：
+ * - 空值 → 'X'
+ * - 普通纯字母数字 id（如 sys_qyyx）→ 去前缀取首段大写（QYYX）
+ * - 中文 id / 标签 → 通过 pinyin-pro 动态提取拼音首字母大写
+ * - UUID / 路径 / 无法提取词元 → shortHash 单段
  */
-function toSingleToken(raw: string): string {
-  let out = '';
-  for (const ch of raw) {
-    if (ASCII_ALNUM.test(ch)) {
-      out += ch.toUpperCase();
-    } else if (CJK_RANGE.test(ch)) {
-      const initial = CJK_INITIALS[ch];
-      out += initial ?? shortHash(ch).slice(0, 2);
-    }
-    // 其余分隔符 / 符号直接忽略
-  }
-  return out;
+export function toAbbrToken(id: string): string {
+  if (!id) return 'X';
+  const { stripped, empty } = stripKnownPrefix(id);
+  if (empty) return shortHash(id);
+  if (/^[A-Za-z0-9]+$/.test(stripped)) return stripped.toUpperCase();
+  
+  const initials = getInitials(stripped);
+  if (initials) return initials;
+  return shortHash(id);
+}
+
+/** 清洗标签：去掉英文/中文括号注释，保留主名（"首页 (Index / Dashboard)" → "首页"） */
+function normalizeLabel(text: string): string {
+  return (text ?? '')
+    .replace(/\s*[（(][^)）]*[)）]\s*/g, '')
+    .replace(/[（(][^)）]*[)）]/g, '')
+    .trim();
 }
 
 /**
- * 将任意标识（节点 id / 中文标签）派生为「单段」稳定缩写 token。
- * 返回恒不包含 '_'，从而保证 base = 系统缩写_父目录缩写_子系统缩写 严格为 3 段。
- *   - 语义 id（sys_qyyx）→ 去前缀取首段：QYYX
- *   - UUID / 路径哈希 / 多词元 id → 稳定哈希收敛为单段 token
- *   - 中文 id（企业营销）→ 拼音首字母大写：QYYX
- *   - 空输入 → X
+ * 有语义标签时优先用标签动态派生拼音缩写，否则回退 id 派生
  */
-export function toAbbrToken(raw: string): string {
-  const cleaned = (raw ?? '').trim();
-  if (!cleaned) return 'X';
-
-  const segments = cleaned.split(/[_\-\s/]+/).filter(Boolean);
-  const words = segments
-    .map((s) => s.toUpperCase())
-    .filter((s) => s.length > 0 && !KNOWN_PREFIXES.has(s));
-
-  if (words.length === 0) {
-    // 仅含已知前缀 / 纯分隔符 / 无语义词元
-    if (CJK_RANGE.test(cleaned)) {
-      const initials = toSingleToken(cleaned);
-      return initials.length > 0 ? initials : shortHash(cleaned);
-    }
-    return shortHash(cleaned);
+export function toAbbrTokenWithLabel(id: string, label: string | undefined): string {
+  const text = normalizeLabel(label ?? '');
+  if (text) {
+    if (/^[A-Za-z0-9]+$/.test(text)) return text.toUpperCase();
+    const initials = getInitials(text);
+    if (initials) return initials;
   }
-
-  if (words.length === 1) {
-    // 普通语义 id：取首段（段内 CJK 仍转拼音首字母）
-    return toSingleToken(words[0]);
-  }
-
-  // 多词元 / UUID / 路径哈希：稳定哈希收敛为单段 token（不按 '-' 拆成多段）
-  return shortHash(cleaned);
+  return toAbbrToken(id);
 }
 
-/** 由 subsystemId（如 sys_qyyx）派生系统缩写（QYYX）；缺省时回退到系统名称（可中文） */
-export function systemAbbrFromSubsystemId(subsystemId: string, fallbackSystemName: string): string {
-  if (subsystemId && subsystemId.trim()) return toAbbrToken(subsystemId);
-  return toAbbrToken(fallbackSystemName);
+/** UUID 形态（8-4-4-4-12，含 '-'）：无业务语义，不能用其哈希充当系统缩写 */
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/**
+ * 系统缩写：subsystemId 语义 id 优先；UUID/空时用系统名称中文动态派生。
+ */
+export function systemAbbrFromSubsystemId(subsystemId: string | undefined, systemName: string | undefined): string {
+  if (subsystemId && subsystemId.trim() && !UUID_RE.test(subsystemId.trim())) {
+    return toAbbrToken(subsystemId.trim());
+  }
+  return systemName ? toAbbrToken(systemName.trim()) : 'X';
 }
+

@@ -1,171 +1,402 @@
 /**
  * @file index.ts
- * @description 测试用例生成 stage（八列 + meta + 选中模块/全部 + 复杂逻辑分层）
- * @frozen v1.0 — 仅暴露 run(input): Promise<CaseOutput>
- *
- * 真实生成逻辑（P1 绑定内核）：
- *  - 每个已确认功能点 => 一组步骤化用例行（正常路径 / 边界值 / 异常输入），用例编号 = 功能点.测试点标识（4段 base_NN）。
- *  - 一子系统（子模块）一 sheet；meta 头可编辑行透传 input.metaConfig。
- *  - scope = all | selected_modules；selected_modules 按主/子模块名过滤。
- *  - AI 辅助生成默认关闭，接口由输入 aiConfig 预留（本 stage 仅模板生成）。
- *  - 复杂逻辑识别（§15）留待后续阶段，complexLogicDetected 置 false。
+ * @description 测试用例生成 stage（feature-driven 重写，spec §6）：
+ *   功能点快照 → 证据门 → (可选二次探索由编排器负责) → 五类覆盖 → 无AI/有AI生成 → 公司风格强校验 → scope 合并 → 有序产物。
+ *   硬契约：一个功能点 = 一个用例编号(=testPointId) = 一组连续 Step；五类是覆盖维度不是五条；证据按 featureId 隔离；
+ *           AI 客户端任务级注入，不得进程级共享；scope 与模式正交。
+ * @frozen v1.0 签名延伸（可选 opts 注入任务级 AI 客户端，向后兼容）
  */
+import { createHash, randomUUID } from 'node:crypto';
 import {
   CASE_COLUMN_WIDTHS,
-  DEFAULT_FEATURE_COLUMNS,
   type CaseInput,
   type CaseOutput,
   type CaseRow,
-  type CaseRun,
-  type CaseSheet,
-  type FeatureRow,
+  type CaseFeatureResult,
+  type CaseGenerationContext,
+  type CaseGenerationMode,
+  type CoverageCategory,
+  type FeatureProfile,
+  type MetaHeader,
+  type QualityGateIssue,
 } from '@test-platform/contracts';
+import {
+  buildFeatureSnapshot,
+  inferActionKind,
+  type FeatureSnapshotItem,
+} from './featureSnapshot';
+import { gateFeatureEvidence } from './evidenceGate';
+import { resolveFeatureScope } from './featureScope';
+import { generateActionScenarios } from './actionScenarioEngine';
+import type { ScenarioContext } from './templateScenarioEngine';
+import { planCoverage } from './coveragePlanner';
+import { polishCandidates } from './aiGenerator';
+import { mergeCaseProducts, extractCaseRows } from './merge';
+import { strongValidate } from './strongValidation';
+import type { CaseAIClient } from './aiCaseRows';
+import { createEvidenceDigest } from './evidenceDigest';
 
-const FC = DEFAULT_FEATURE_COLUMNS;
+export { gateFeatureEvidence } from './evidenceGate';
 
-/** 场景类型：正常路径 / 边界值 / 异常输入（每个功能点至少覆盖，见原型系统提示词） */
-type ScenarioKey = 'normal' | 'boundary' | 'exception';
-
-/**
- * 场景编码后缀：绑定功能点 4 段值（base_NN）后追加，保证同一功能点的
- * 三条用例行在 sheet 内用例编号唯一（且仍绑定功能点标识）。
- */
-const SCENARIO_SUFFIX: Record<ScenarioKey, string> = {
-  normal: '_N1',
-  boundary: '_N2',
-  exception: '_N3',
-};
-
-/** 场景生成上下文（取自功能点行 + meta 预置条件；仅保留真正使用的字段） */
-interface ScenarioContext {
-  subModule: string;
-  featureName: string;
-  testPoint: string;
-  precondition: string;
-}
-
-/** 安全取列（数据边界：缺失列以空串兜底，避免越界崩溃） */
-function col(row: FeatureRow, idx: number): string {
-  return row[idx] ?? '';
-}
-
-/** 单场景的操作说明与预期结果模板 */
-function scenarioContent(
-  key: ScenarioKey,
-  ctx: ScenarioContext,
-): { operation: string; expected: string } {
-  switch (key) {
-    case 'normal':
-      return {
-        operation: `进入[${ctx.subModule}]模块，在[${ctx.featureName}]功能下，对"${ctx.testPoint}"执行正常操作（预置条件：${ctx.precondition}）。`,
-        expected: `系统正常响应，"${ctx.testPoint}"操作成功，返回/显示结果与预期一致。`,
-      };
-    case 'boundary':
-      return {
-        operation: `在"${ctx.testPoint}"中输入边界值（最小值/最大值/临界长度）后执行。`,
-        expected: `系统在边界条件下处理正确，无溢出或异常，结果符合业务规则。`,
-      };
-    case 'exception':
-      return {
-        operation: `在"${ctx.testPoint}"中输入非法/异常数据（空值、超长、错误格式）后提交。`,
-        expected: `系统给出明确错误提示，拒绝非法输入并保持原状态，不崩溃。`,
-      };
+/** AI 模式已启用但缺少有效客户端时的阻断错误（spec §10） */
+export class CaseGenerationBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CaseGenerationBlockedError';
   }
 }
 
-/** 为单个功能点生成 3 条场景用例行（用例编号 = 功能点测试点标识 + 场景后缀，行内唯一） */
-function generateCaseRowsForFeature(row: FeatureRow, precondition: string): CaseRow[] {
-  const testPointId = col(row, FC.testPointId);
-  const testPoint = col(row, FC.testPoint);
-  const ctx: ScenarioContext = {
-    subModule: col(row, FC.subModule),
-    featureName: col(row, FC.featureName),
-    testPoint,
-    precondition,
+/** 任务级运行选项：AI 客户端随本次 run 注入，不共享进程级全局状态 */
+export interface CaseRunOptions {
+  aiClient?: CaseAIClient;
+  logger?: { warn: (m: string) => void; info?: (m: string) => void };
+}
+
+const STYLE_VERSION = 'v1';
+
+function createFeatureRevision(fingerprints: string[]): string {
+  return `rev_sha256:${createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex')}`;
+}
+
+function cloneMeta(meta: MetaHeader): MetaHeader {
+  return structuredClone(meta);
+}
+
+function emptyDecision(): Record<CoverageCategory, 'covered' | 'not_applicable' | 'needs_review'> {
+  return { normal: 'not_applicable', boundary: 'not_applicable', exception: 'not_applicable', process: 'not_applicable', permission: 'not_applicable' };
+}
+
+function makeResult(
+  item: FeatureSnapshotItem,
+  inputIndex: number,
+  status: CaseFeatureResult['status'],
+  reasons: string[],
+  coverageDecisions: Record<CoverageCategory, 'covered' | 'not_applicable' | 'needs_review'>,
+): CaseFeatureResult {
+  const base = {
+    featureId: item.featureId,
+    inputIndex,
+    featureFingerprint: item.fingerprint,
+    coverageDecisions,
+    reasons,
   };
-  const keys: ScenarioKey[] = ['normal', 'boundary', 'exception'];
-  return keys.map((key, i) => {
-    const { operation, expected } = scenarioContent(key, ctx);
-    // 绑定功能点 4 段值；testPointId 缺失/空时兜底空串（数据边界）
-    const caseNo = testPointId ? `${testPointId}${SCENARIO_SUFFIX[key]}` : '';
+  if (status === 'generated') return { ...base, status, generatedCaseGroup: true };
+  return { ...base, status, generatedCaseGroup: false };
+}
+
+/** 将确定性候选组装为同一 caseNo 下连续 Step 的 CaseRow 组（spec §5.2 / §5.3） */
+function assembleFeatureRows(
+  item: FeatureSnapshotItem,
+  profile: FeatureProfile,
+  candidates: ReturnType<typeof generateActionScenarios>,
+  mode: CaseGenerationMode,
+  polished: Map<string, { operation: string; expected: string }> | null,
+  batchId: string,
+): CaseRow[] {
+  return candidates.map((c) => {
+    const refined = polished?.get(c.scenarioId);
+    const operation = refined?.operation ?? c.operation;
+    const expected = refined?.expected ?? c.expected;
     return {
-      caseNo,
-      content: testPoint,
-      step: `Step${i + 1}`,
+      caseNo: item.featureId,
+      // 文档 §字段映射（核心）：功能点表「测试点」→ 用例「测试内容」。
+      // 质量闸门会校验 content == targetTestPoint，不一致将判为阻断级"缺证据"。
+      content: item.testPoint || item.featureName,
+      step: c.step,
       operation,
       expected,
       firstResult: '\\',
       regressionResult: '\\',
       conclusion: '\\',
-      id: `${testPointId || 'EMPTY'}__${key}`,
-      featureId: testPointId,
-      targetTestPoint: testPoint,
-      scenarioId: key,
+      id: `${item.featureId}__${c.coverageKey}`,
+      featureId: item.featureId,
+      targetTestPoint: item.testPoint,
+      scenarioId: c.scenarioId,
+      scenarioName: c.scenarioName,
+      priority: c.priority,
+      coverageKeys: [c.coverageKey],
+      evidenceLevel: c.evidenceLevel,
+      needsReview: c.needsReview,
+      ...(c.needsReview ? { reviewReason: c.reviewReason } : {}),
       origin: 'system_generated',
-      evidenceLevel: 'derived',
-      confidence: 1,
+      confidence: c.evidenceLevel === 'observed' ? 1 : (mode === 'ai' ? 0.6 : 0.5),
+      batchId,
     } satisfies CaseRow;
   });
 }
 
-/** 深拷贝 meta 头，避免 round-trip 编辑污染输入引用（返回新对象而非别名） */
-function cloneMeta(meta: CaseInput['metaConfig']): CaseInput['metaConfig'] {
-  return structuredClone(meta);
+function detectComplexity(featureTable: CaseInput['featureTable']): { detected: boolean; issues: QualityGateIssue[] } {
+  const flat = featureTable.flat();
+  const issues: QualityGateIssue[] = [];
+  if (flat.length >= 5) {
+    issues.push({ caseRowId: 'complexity_1', type: '泛化', message: `功能点数量较多（${flat.length} 个）`, blocking: false });
+  }
+  return { detected: issues.length > 0, issues };
 }
 
-/** 是否在生成范围内（all 全量；selected_modules 按主/子模块名匹配，缺省宽松回退） */
-function isInScope(
-  row: FeatureRow,
-  scope: CaseInput['scope'],
-  selectedModuleIds: string[] | undefined,
-): boolean {
-  if (scope === 'all') return true;
-  if (!selectedModuleIds || selectedModuleIds.length === 0) return true;
-  const sub = col(row, FC.subModule);
-  const main = col(row, FC.mainModule);
-  return selectedModuleIds.includes(sub) || selectedModuleIds.includes(main);
-}
+/**
+ * 生成测试用例（feature-driven 内核）。
+ * @param input  CaseInput
+ * @param opts   任务级选项：aiClient 随本次调用注入（无 AI 模式不构造/不调用 AI）
+ */
+export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<CaseOutput> => {
+  const logger = opts?.logger;
+  const meta = input.metaConfig;
+  const stableSystemId = input.systemId?.trim() || meta.systemName;
+  const inputFeatureRevision = input.featureRevision?.trim();
+  const stableStyleVersion = input.styleVersion ?? STYLE_VERSION;
+  const stableEvidenceDigest = createEvidenceDigest(input.featureEvidence, input.featureProfiles);
+  const scope = input.scope;
+  const regenerateSelected = input.regenerateSelected === true;
+  const mode: CaseGenerationMode = input.aiConfig?.enabled === true ? 'ai' : 'no_ai';
+  const aiConfigId = input.aiConfig?.enabled ? input.aiConfig.configId : undefined;
 
-/** 生成测试用例（真实逻辑：绑定内核 + 模板场景引擎） */
-export const run: CaseRun = async (input: CaseInput): Promise<CaseOutput> => {
-  const precondition = input.metaConfig.precondition;
+  // 本批生成批次 ID（spec §6.5 / §17.8：每组用例可追溯其生成来源 batchId/mode/aiConfigId）
+  const batchId = `batch_${randomUUID()}`;
 
-  // 展平（功能点表按模块分组）→ 过滤生成范围
-  const inScope = input.featureTable
-    .flat()
-    .filter((row) => isInScope(row, input.scope, input.selectedModuleIds));
-
-  // 按子系统（子模块）分组，一子系统一 sheet
-  const groups = new Map<string, FeatureRow[]>();
-  for (const row of inScope) {
-    const key = col(row, FC.subModule) || col(row, FC.mainModule) || 'DEFAULT';
-    const bucket = groups.get(key);
-    if (bucket) bucket.push(row);
-    else groups.set(key, [row]);
+  // 阻断：AI 模式但无有效客户端（spec §10：不静默回退无 AI）
+  if (mode === 'ai' && (!opts?.aiClient || !aiConfigId)) {
+    throw new CaseGenerationBlockedError('AI 模式已启用但缺少有效 AI 配置/客户端，生成前阻断');
   }
 
-  const caseRows: CaseRow[][] = [];
-  const caseWorkbook: CaseSheet[] = [];
-  for (const [sheetName, rows] of groups) {
-    const sheetRows = rows.flatMap((row) =>
-      generateCaseRowsForFeature(row, precondition),
+  // 1. 功能点快照（冻结顺序、拒绝缺失/重复、scope 过滤、普通选中跳过已存在）
+  const currentFeatureIds = new Set(extractCaseRows(input.currentCaseWorkbook).map((r) => r.featureId));
+  const snapshot = buildFeatureSnapshot(input.featureTable, {
+    scope,
+    systemId: stableSystemId,
+    selectedModuleIds: input.selectedModuleIds,
+    existingFeatureIds: currentFeatureIds,
+    regenerateSelected,
+    featureProfiles: input.featureProfiles,
+    featurePaths: input.featurePaths,
+  });
+
+  // Keep result indexes tied to the original frozen input positions, while the
+  // generation ID list remains limited to the scope-filtered snapshot.
+  const inputFeatureOrder = input.featureTable.flat().map((row) => row[8] ?? '');
+  const inputOrder = new Map(inputFeatureOrder.map((featureId, index) => [featureId, index]));
+  const orderedSnapshotItems = [...snapshot.toGenerate, ...snapshot.skippedExisting].sort(
+    (a, b) => (inputOrder.get(a.featureId) ?? 0) - (inputOrder.get(b.featureId) ?? 0),
+  );
+  const orderedFeatureIds = orderedSnapshotItems.map((item) => item.featureId);
+  const snapshotIndex = inputOrder;
+  const stableFeatureRevision = inputFeatureRevision
+    || createFeatureRevision(orderedSnapshotItems.map((item) => item.fingerprint));
+
+  const featureIdModuleMap: Record<string, string> = {};
+  const batchRows: CaseRow[] = [];
+  const featureResults: CaseFeatureResult[] = [];
+
+  for (let idx = 0; idx < snapshot.toGenerate.length; idx++) {
+    const item = snapshot.toGenerate[idx];
+    const resultIndex = snapshotIndex.get(item.featureId) ?? idx;
+    // 分组块名 = 页面身份（用户口径：功能点 → 子模块 → 主模块 → 系统名称 逐级回退）。
+    // 金标准用例表以**页面为块**：一块 = 该页面下各测试点（添加/修改/删除…）各一条用例。
+    featureIdModuleMap[item.featureId] = resolveFeatureScope({
+      feature: item.featureName,
+      subModule: item.subModule,
+      mainModule: item.mainModule,
+      systemName: stableSystemId,
+    }) || 'DEFAULT';
+    const evidence = input.featureEvidence?.[item.featureId];
+    const ctx: ScenarioContext = {
+      subModule: item.subModule,
+      featureName: item.featureName,
+      testPoint: item.testPoint,
+      precondition: input.metaConfig.precondition ?? '',
+      // 知识库指令（批次 F）：透传给 AI 润色；为空时提示词与改动前逐字一致。
+      ...(input.knowledgeInstructions ? { knowledgeInstructions: input.knowledgeInstructions } : {}),
+    };
+
+    // 2. 功能点证据门
+    const gate = gateFeatureEvidence(
+      item.featureId,
+      item.profile,
+      evidence,
+      input.featurePaths?.[item.featureId],
+      { systemId: input.systemId, featureRevision: inputFeatureRevision },
     );
-    caseRows.push(sheetRows);
-    caseWorkbook.push({
-      sheetName,
-      meta: cloneMeta(input.metaConfig),
-      rows: sheetRows,
-      colWidths: CASE_COLUMN_WIDTHS,
-    });
+    if (!gate.hasEvidence) {
+      featureResults.push(makeResult(item, resultIndex, 'evidence_missing', gate.reasons, emptyDecision()));
+      logger?.warn?.(`case: 功能点 ${item.featureId} 证据缺失，标记 evidence_missing`);
+      continue;
+    }
+    const hardConflictReasons = gate.reasons.filter((reason) =>
+      reason.includes('版本')
+      || reason.includes('系统')
+      || reason.includes('证据 featureId 与当前功能点不一致')
+      || reason.includes('缺少功能点页面入口身份')
+      || reason.includes('入口不一致')
+      || reason.includes('路径不一致'),
+    );
+    if (!gate.consistent && hardConflictReasons.length > 0) {
+      const status: CaseFeatureResult['status'] = hardConflictReasons.some((reason) => reason.includes('版本'))
+        ? 'revision_conflict'
+        : 'evidence_missing';
+      featureResults.push(makeResult(item, resultIndex, status, gate.reasons, emptyDecision()));
+      logger?.warn?.(`case: 功能点 ${item.featureId} 证据身份冲突，标记 ${status}`);
+      continue;
+    }
+
+    // 动作档案：缺失时关键词兜底（仅在无明确动作语义时）。
+    //
+    // ⚠ 2026-10-26：档案里的 actionKind='other' 视为「尚未识别」，需按测试点文本重判。
+    // 理由：档案可能来自历史探索产物（探索侧词典与功能点侧词典不同源，旧产物把
+    // 「新建AI智能视频制作任务」「删除废弃工程」等真实按钮全判成 other）。
+    // 不重判 → 覆盖键退化为 other.entry → 用例退化为「查看结构化设计证据」占位文案。
+    // 只有档案缺失、或档案与文本都判不出时，才落到 other。
+    const profileKind = item.profile?.actionKind;
+    const profile: FeatureProfile = {
+      ...(item.profile ?? { featureId: item.featureId, testPoint: item.testPoint }),
+      actionKind: profileKind && profileKind !== 'other'
+        ? profileKind
+        : (inferActionKind(item.testPoint, item.featureName) ?? 'other'),
+    };
+
+    // 3/4/5. 五类覆盖 + 确定性候选（无 AI 基础）
+    const candidates = generateActionScenarios(profile, evidence, ctx);
+    // 阻断条件（严格按设计文档 §13「写操作在只读探索下必然 evidence_missing，属正常诚实标注」）：
+    // 已观测到真实内容（字段/表格/动作入口）时，只有**真实写入风险**才阻断 —— uncovered 里的
+    // 「写操作入口按红线拒绝」「个别可选按钮未执行/快照定位失败」都是正常诚实标注，
+    // 此前一律判 unsafe 会把真实表格列证据的用例候选全部清空（真实事故：0 张用例）。
+    // 无任何观测内容时维持原判定：诚实 needs_review。
+    const hasObservedContent = (evidence?.fields?.length ?? 0) > 0
+      || (evidence?.tables?.length ?? 0) > 0
+      || (evidence?.actionEntries?.length ?? 0) > 0;
+    const unsafeEvidence = hasObservedContent
+      ? evidence?.reviewReason?.includes('写入风险') === true
+      : evidence?.needsReview === true
+        || evidence?.evidenceLevel === 'needs_review'
+        || (evidence?.reviewReason?.includes('写入风险') === true
+          || evidence?.uncovered?.some((item) => item.kind === 'write_required_state' || item.kind === 'no_safe_sample' || item.kind === 'cross_origin_iframe' || item.kind === 'closed_shadow_dom'));
+    const visibleCandidates = unsafeEvidence
+      ? []
+      : candidates.filter((candidate) => candidate.evidenceLevel === 'observed' && !candidate.needsReview);
+    if (visibleCandidates.length === 0) {
+      featureResults.push(makeResult(
+        item,
+        resultIndex,
+        'needs_review',
+        [
+          ...gate.reasons,
+          ...(evidence?.reviewReason ? [evidence.reviewReason] : []),
+          ...candidates.flatMap((candidate) => candidate.needsReview && candidate.reviewReason ? [candidate.reviewReason] : []),
+          '无可生成的覆盖场景',
+        ],
+        emptyDecision(),
+      ));
+      continue;
+    }
+
+    const coverage = planCoverage(profile.actionKind, evidence);
+    const extraReasons = gate.consistent ? [] : [`证据一致性待复核：${gate.reasons.join('；')}`];
+    const coverageReasons = [...coverage.reasons, ...extraReasons];
+
+    // 6. 有 AI 模式：任务级润色（失败则整体 ai_failed，不静默降级）
+    let polished: Map<string, { operation: string; expected: string }> | null = null;
+    if (mode === 'ai' && opts?.aiClient) {
+      try {
+        polished = await polishCandidates(visibleCandidates, ctx, evidence, opts.aiClient);
+      } catch (e) {
+        featureResults.push(makeResult(item, resultIndex, 'ai_failed', [`AI 调用失败：${e instanceof Error ? e.message : e}`], emptyDecision()));
+        logger?.warn?.(`case: 功能点 ${item.featureId} AI 调用失败`);
+        continue;
+      }
+    }
+
+    const rows = assembleFeatureRows(item, profile, visibleCandidates, mode, polished, batchId);
+    for (const row of rows) {
+      row.featureFingerprint = item.fingerprint;
+      row.generationMode = mode;
+      if (aiConfigId) row.aiConfigId = aiConfigId;
+    }
+    batchRows.push(...rows);
+
+    featureResults.push(makeResult(item, resultIndex, 'generated', coverageReasons, coverage.decisions));
   }
 
-  return {
-    caseWorkbook,
-    caseRows,
-    metaHeader: cloneMeta(input.metaConfig),
+  // 普通选中生成跳过的已存在功能点 → skipped_existing（不覆盖、不重复）
+  snapshot.skippedExisting.forEach((item) => {
+    featureResults.push(makeResult(item, snapshotIndex.get(item.featureId) ?? 0, 'skipped_existing', ['已存在，普通选中生成跳过'], emptyDecision()));
+  });
+  featureResults.sort((a, b) => a.inputIndex - b.inputIndex);
+
+  // 7. scope 合并
+  const mergedWorkbook = mergeCaseProducts({
+    current: input.currentCaseWorkbook ?? [],
+    batchGenerated: batchRows,
+    scope,
+    regenerateSelected,
+    featureIdModuleMap,
+    meta,
+    colWidths: CASE_COLUMN_WIDTHS,
+    allowedFeatureIds: new Set(input.featureTable.flat().map((row) => row[8] ?? '').filter(Boolean)),
+  });
+
+  const generationBase = {
+    batchId,
+    systemId: stableSystemId,
+    featureRevision: stableFeatureRevision,
+    orderedFeatureIds,
+    evidenceDigest: stableEvidenceDigest,
+    styleVersion: stableStyleVersion,
+    taskId: `task_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+  };
+  const generation: CaseGenerationContext = mode === 'ai'
+    ? (() => {
+      if (!aiConfigId) throw new CaseGenerationBlockedError('AI 模式缺少冻结的 AI 配置 ID');
+      return scope === 'all'
+        ? { ...generationBase, mode: 'ai', aiConfigId, scope: 'all', regenerateSelected: false }
+        : { ...generationBase, mode: 'ai', aiConfigId, scope: 'selected_modules', regenerateSelected };
+    })()
+    : scope === 'all'
+      ? { ...generationBase, mode: 'no_ai', scope: 'all', regenerateSelected: false }
+      : { ...generationBase, mode: 'no_ai', scope: 'selected_modules', regenerateSelected };
+
+  const outputBase: CaseOutput = {
+    caseWorkbook: mergedWorkbook,
+    caseRows: mergedWorkbook.map((s) => s.rows),
+    metaHeader: cloneMeta(meta),
     qualityGateIssues: [],
     complexLogicDetected: false,
+    featureResults,
+    generation,
   };
+
+  // 强校验
+  const strongIssues = strongValidate(outputBase);
+  const { detected: complexLogicDetected, issues: complexityIssues } = detectComplexity(input.featureTable);
+  outputBase.qualityGateIssues = [...complexityIssues, ...strongIssues.map((i) => ({
+    caseRowId: i.featureId ?? 'unknown',
+    type: (i.code === 'COMPANY_STYLE' ? '泛化' : '缺证据') as QualityGateIssue['type'],
+    message: i.message,
+    blocking: i.blocking,
+  }))];
+  outputBase.complexLogicDetected = complexLogicDetected;
+
+  // 全量生成若强校验存在阻断问题 → 不替换当前完整产物（spec §12）。
+  // 但若当前无产物且本批存在成功组，返回成功组作为本次可见成果（失败明细仍在 featureResults/qualityGateIssues 展示），
+  // 避免用户看到「空结果」而误以为功能无效。
+  const allFeaturesGenerated = featureResults.every((result) => result.status === 'generated');
+  if (scope === 'all' && (!allFeaturesGenerated || strongIssues.some((i) => i.blocking))) {
+    const preserved = input.currentCaseWorkbook ?? [];
+    const hasPreserved = preserved.some((sheet) => sheet.rows.length > 0);
+    const visible = hasPreserved
+      ? preserved
+      : mergedWorkbook.filter((sheet) => sheet.rows.length > 0);
+    logger?.warn?.(`case: 全量生成强校验未通过，保留当前完整产物（${hasPreserved ? '有历史产物' : '无历史产物，返回本批成功组 ' + visible.length + ' 个 sheet'}）`);
+    return {
+      caseWorkbook: visible,
+      caseRows: visible.map((s) => s.rows),
+      metaHeader: cloneMeta(meta),
+      qualityGateIssues: outputBase.qualityGateIssues,
+      complexLogicDetected,
+      featureResults,
+      generation: outputBase.generation,
+    };
+  }
+
+  return outputBase;
 };
 
 export default run;
