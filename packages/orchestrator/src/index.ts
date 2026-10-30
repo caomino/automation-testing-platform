@@ -45,6 +45,7 @@ import type {
   FeatureProfile,
   FeatureRow,
   FeatureArtifactV2,
+  FeatureProvenance,
   System,
 } from '@test-platform/contracts';
 import { DEFAULT_FEATURE_COLUMNS } from '@test-platform/contracts';
@@ -98,10 +99,47 @@ function mergeFeatureArtifact(existing: FeatureArtifactV2 | undefined, incoming:
     featurePaths: { ...(existing?.featurePaths ?? {}), ...incomingPaths },
     featureProfiles: mergeByFeatureId(existing?.featureProfiles, incoming.featureProfiles, retainExistingIds),
     featureEvidence: mergeFeatureEvidence(existing?.featureEvidence, incoming.featureEvidence, existing?.featureProfiles, incoming.featureProfiles),
-    // Provenance only has row indexes, so retain prior records and let newer rows append rather than discarding API/HIS provenance.
+    // provenance 的对齐在调用方完成（`alignProvenanceToTable`）：它需要「旧表行 ID」才能
+    // 判断一条记录是否还属于当前这一代功能点表，并能把 featureRowIndex 重映射到当前表。
+    // 这里只做拼接，避免两处各做一半导致索引错位。
     provenance: [...(existing?.provenance ?? []), ...(incoming.provenance ?? [])],
     designSources: [...new Set([...(existing?.designSources ?? []), ...(incoming.designSources ?? [])])],
   };
+}
+
+/**
+ * 把 provenance 对齐到当前功能点表：只保留**行 ID 仍属于当前表**的记录，
+ * 并把 `featureRowIndex` 重映射为当前表（跨组扁平序号）里的行号。
+ *
+ * 背景（2026-10-30 真机取证）：provenance 只带 `featureRowIndex`（不带 featureId），
+ * 旧实现无条件拼接 ⇒ 功能点表换代后，上一代的 provenance 会与新一代的表混存
+ * （真实事故：86 行表 + 27 条旧 provenance，来源全是 ai_generated + confirmed=false）
+ * ⇒ 溯源失真、确认态永远为 false。
+ *
+ * 判据是**行 ID 集合比对**（零系统指纹，符合 HARD RULE #0）。
+ */
+function alignProvenanceToTable(
+  provenance: FeatureProvenance[] | undefined,
+  existingRows: FeatureRow[][],
+  incomingRows: FeatureRow[][],
+): FeatureProvenance[] {
+  const flatExisting = existingRows.flat();
+  const flatIncoming = incomingRows.flat();
+  const incomingIndexById = new Map<string, number>();
+  flatIncoming.forEach((row, index) => {
+    const id = row[DEFAULT_FEATURE_COLUMNS.testPointId] ?? '';
+    if (id && !incomingIndexById.has(id)) incomingIndexById.set(id, index);
+  });
+  const result: FeatureProvenance[] = [];
+  for (const item of provenance ?? []) {
+    const oldRow = flatExisting[item.featureRowIndex];
+    const oldId = oldRow?.[DEFAULT_FEATURE_COLUMNS.testPointId] ?? '';
+    if (!oldId) continue;
+    const newIndex = incomingIndexById.get(oldId);
+    if (newIndex === undefined) continue;
+    result.push({ ...item, featureRowIndex: newIndex });
+  }
+  return result;
 }
 
 /**
@@ -416,17 +454,43 @@ export class PipelineOrchestrator {
     }
   }
 
-  private async persistCaseProduct(systemId: string, sheets: CaseSheet[], generation: CaseGenerationContext): Promise<void> {
+  /**
+   * 持久化用例产物 + 批次元数据 + **功能点处理结果明细**。
+   *
+   * ⚠ 2026-10-30：明细（featureResults）必须与产物**同时**落库。
+   *   `CaseGenerationContext` 是冻结契约、不含 featureResults ⇒ 旧实现只存 generation
+   *   ⇒ 实库 19 个批次的 featureResults 全部为 0 ⇒ 前端刷新后看不到任何失败原因。
+   *   ⇒ 用独立表承载（infra-store 的 `case_generation_results`），不动冻结契约。
+   */
+  private async persistCaseProduct(
+    systemId: string,
+    sheets: CaseSheet[],
+    generation: CaseGenerationContext,
+    featureResults?: unknown[],
+  ): Promise<void> {
     const atomicStore = this.store as ProjectStore & {
-      saveCaseProduct?: (id: string, workbook: CaseSheet[], batch: CaseGenerationContext) => Promise<void>;
+      saveCaseProductWithResults?: (
+        id: string,
+        workbook: CaseSheet[],
+        batch: CaseGenerationContext,
+        results: unknown[],
+      ) => Promise<void>;
+      saveCaseGenerationResults?: (id: string, batchId: string, results: unknown[]) => Promise<void>;
     };
-    if (atomicStore.saveCaseProduct) {
-      await atomicStore.saveCaseProduct(systemId, sheets, generation);
+    if (atomicStore.saveCaseProductWithResults && featureResults) {
+      await atomicStore.saveCaseProductWithResults(systemId, sheets, generation, featureResults);
       return;
     }
-    // Compatibility for injected stores created before the atomic API existed.
-    await this.store.saveCaseTable(systemId, sheets);
-    await this.store.saveCaseGeneration(systemId, generation);
+    if (atomicStore.saveCaseProduct) {
+      await atomicStore.saveCaseProduct(systemId, sheets, generation);
+    } else {
+      // Compatibility for injected stores created before the atomic API existed.
+      await this.store.saveCaseTable(systemId, sheets);
+      await this.store.saveCaseGeneration(systemId, generation);
+    }
+    if (featureResults && atomicStore.saveCaseGenerationResults) {
+      await atomicStore.saveCaseGenerationResults(systemId, generation.batchId, featureResults);
+    }
   }
 
   /**
@@ -1166,7 +1230,7 @@ export class PipelineOrchestrator {
         featureEvidence: Object.keys(mergedFeatureEvidence).length > 0 ? mergedFeatureEvidence : undefined,
       });
       if (caseOutput.generation) {
-        await this.persistCaseProduct(input.login.systemId, caseOutput.caseWorkbook, caseOutput.generation);
+        await this.persistCaseProduct(input.login.systemId, caseOutput.caseWorkbook, caseOutput.generation, caseOutput.featureResults);
       } else {
         await this.store.saveCaseTable(input.login.systemId, caseOutput.caseWorkbook);
       }
@@ -1497,6 +1561,11 @@ export class PipelineOrchestrator {
           featurePaths: Object.fromEntries(Object.entries(existingV2.featurePaths ?? {}).filter(([id]) => incomingFeatureIds.has(id))),
           featureProfiles: existingV2.featureProfiles?.filter((p) => incomingFeatureIds.has(p.featureId)),
           featureEvidence: Object.fromEntries(Object.entries(existingV2.featureEvidence ?? {}).filter(([id]) => incomingFeatureIds.has(id))),
+          // ⛔ 2026-10-30：provenance 此前**未被过滤**（只过滤了 paths/profiles/evidence）
+          //   ⇒ 上一代的 provenance 会与本次的表混存（真实事故：86 行表 + 27 条旧 provenance）
+          //   ⇒ 溯源失真 + 确认态永远 false ⇒ 「整体确认」无法落库。
+          //   现在按「行 ID 归属」对齐到当前表，并重映射行索引。
+          provenance: alignProvenanceToTable(existingV2.provenance, existingV2.table, featureTable),
         } : existingV2;
         const mergedArtifact = mergeFeatureArtifact(alignedExisting, {
           table: featureTable,
@@ -1546,6 +1615,22 @@ export class PipelineOrchestrator {
         const hasUsablePaths = !!resolvedPaths && Object.values(resolvedPaths).some((u) =>
           /^https?:\/\//i.test(u) || u.startsWith('/') || u.startsWith('click:'),
         );
+        // ⚠ 2026-10-30 真机取证：把「缺失证据」按**有无入口路径**分类，便于前端区分修法。
+        //   ⚠ **不改变探索行为**：既有契约（caseStage.test.ts「无 featurePaths 且不传 exploredElements
+        //     时：打开浏览器做名称兜底」）要求**无 path 也要尝试按名称进入页面**。
+        //     真实事故：157 个功能点名 0 命中、36 秒空转 —— 这是**低效**，不是**错误**；
+        //     修法是「把原因讲清楚 + 提示重新生成功能点」，而不是砍掉这条兜底路径。
+        //   ⇒ 这里只做**分类与提示**；探索范围仍是全部缺失功能点。
+        const missingWithoutPath = new Set<string>();
+        for (const id of missingFeatureIds) {
+          if (!resolvedPaths?.[id]) missingWithoutPath.add(id);
+        }
+        if (missingWithoutPath.size > 0) {
+          this.logger.warn(
+            'orchestrator',
+            `case: ${missingWithoutPath.size} 个功能点缺少入口路径（featurePaths）—— 属上游数据缺失（非系统缺少该入口）；将回退到按名称进入页面查找`,
+          );
+        }
         if (missingFeatureIds.size > 0 && (hasUsablePaths || featureTable.flat().length > 0)) {
           try {
             // ── 引擎选择（2026-10-28 真机取证修正）──
@@ -1804,7 +1889,7 @@ export class PipelineOrchestrator {
         // 否则生成的用例组仅停留在内存、刷新即丢失。
         if (systemId) {
           if (output.generation) {
-            await this.persistCaseProduct(systemId, output.caseWorkbook, output.generation);
+            await this.persistCaseProduct(systemId, output.caseWorkbook, output.generation, output.featureResults);
           } else {
             await this.store.saveCaseTable(systemId, output.caseWorkbook);
           }

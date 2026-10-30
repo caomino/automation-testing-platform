@@ -216,6 +216,10 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       input.featurePaths?.[item.featureId],
       { systemId: input.systemId, featureRevision: inputFeatureRevision },
     );
+    // ⚠ 2026-10-30：原因分类（无入口路径 vs 有路径但没采到证据）**在消费侧做**
+    //   （前端按 featurePaths 是否有该 ID 标注「无入口路径（上游数据缺失）」），
+    //   **不注入 gate.reasons** —— 既有契约（verify/case.verify.ts）对 reasons 做精确断言，
+    //   在此追加会破坏契约。stage-case 的 status 语义保持不变（evidence_missing / needs_review）。
     if (!gate.hasEvidence) {
       featureResults.push(makeResult(item, resultIndex, 'evidence_missing', gate.reasons, emptyDecision()));
       logger?.warn?.(`case: 功能点 ${item.featureId} 证据缺失，标记 evidence_missing`);
@@ -377,14 +381,44 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
   // 全量生成若强校验存在阻断问题 → 不替换当前完整产物（spec §12）。
   // 但若当前无产物且本批存在成功组，返回成功组作为本次可见成果（失败明细仍在 featureResults/qualityGateIssues 展示），
   // 避免用户看到「空结果」而误以为功能无效。
+  //
+  // ⛔ 2026-10-30 真机取证修正：**保留历史产物前必须校验代际**。
+  //   真实事故：功能点表换代（86 行新 ID）后，本批 86 个功能点全 needs_review ⇒ 命中此分支 ⇒
+  //   直接返回 `input.currentCaseWorkbook`（**上一代**的 149 行用例）
+  //   ⇒ 用户看到「生成测试用例表格与实际功能点不符」（ID 交集 = 0）。
+  //   正解：历史产物里**系统生成**的行必须属于当前功能点表（同代）才允许保留；
+  //   不同代的系统行一律剔除。
+  //   ⚠ **人工编辑的行无条件保留**（`manualEdited` / `origin==='user_edited'`）——
+  //     那是人的劳动成果，绝不能因功能点表换代而丢失（与 merge.ts 的 isCanonicalRow 同口径，
+  //     也是 verify/case.verify.ts「all-scope failure preservation」契约的要求）。
+  //   判据是**ID 集合比对**（零系统指纹，符合 HARD RULE #0）。
   const allFeaturesGenerated = featureResults.every((result) => result.status === 'generated');
+  const currentTableFeatureIds = new Set(input.featureTable.flat().map((row) => row[8] ?? '').filter(Boolean));
+  const preserved = input.currentCaseWorkbook ?? [];
+  const isManualRow = (row: CaseRow): boolean => row.manualEdited === true || row.origin === 'user_edited';
+  const preservedRows = preserved.flatMap((sheet) => sheet.rows);
+  const hasStaleSystemRows = preservedRows.some((row) =>
+    !isManualRow(row) && !currentTableFeatureIds.has(row.caseNo ?? ''),
+  );
+  // 有异代系统行 ⇒ 剔除它们（人工行与同代行保留）；无异代系统行 ⇒ 原样保留。
+  const preservedUsable = hasStaleSystemRows
+    ? preserved
+      .map((sheet) => ({
+        ...sheet,
+        rows: sheet.rows.filter((row) => isManualRow(row) || currentTableFeatureIds.has(row.caseNo ?? '')),
+      }))
+      .filter((sheet) => sheet.rows.length > 0)
+    : preserved;
   if (scope === 'all' && (!allFeaturesGenerated || strongIssues.some((i) => i.blocking))) {
-    const preserved = input.currentCaseWorkbook ?? [];
-    const hasPreserved = preserved.some((sheet) => sheet.rows.length > 0);
+    const hasPreserved = preservedUsable.some((sheet) => sheet.rows.length > 0);
     const visible = hasPreserved
-      ? preserved
+      ? preservedUsable
       : mergedWorkbook.filter((sheet) => sheet.rows.length > 0);
-    logger?.warn?.(`case: 全量生成强校验未通过，保留当前完整产物（${hasPreserved ? '有历史产物' : '无历史产物，返回本批成功组 ' + visible.length + ' 个 sheet'}）`);
+    if (hasStaleSystemRows) {
+      logger?.warn?.('case: 历史用例产物含与当前功能点表不同代的系统生成行，已剔除（人工编辑行已保留）');
+    } else {
+      logger?.warn?.(`case: 全量生成强校验未通过，保留当前完整产物（${hasPreserved ? '有历史产物' : '无历史产物，返回本批成功组 ' + visible.length + ' 个 sheet'}）`);
+    }
     return {
       caseWorkbook: visible,
       caseRows: visible.map((s) => s.rows),

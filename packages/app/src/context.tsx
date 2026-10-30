@@ -476,6 +476,7 @@ export type Action =
   | { type: "PIPELINE_SET_FEATURE_ARTIFACT_META"; provenance: FeatureProvenance[]; designSources: string[] }
   | { type: "PIPELINE_UPDATE_CASE"; rows: CaseRowView[]; groups: CaseGroupView[]; meta: MetaHeader; workbook?: CaseSheet[]; issues?: QualityGateIssue[] }
   | { type: "PIPELINE_SET_CASE_GENERATIONS"; generations: CaseGenerationContext[] }
+  | { type: "PIPELINE_SET_CASE_QUALITY_ISSUES"; issues: QualityGateIssue[] }
   | { type: "PIPELINE_UPDATE_MODULE_TREE"; nodes: ModuleNodeView[] }
   | { type: "PIPELINE_UPDATE_DEFECT"; rows: DefectRowView[] }
   | { type: "PIPELINE_UPDATE_EXEC"; matrix: ExecMatrixRow[]; modules: ExecModuleState[] }
@@ -1136,6 +1137,8 @@ export function reducer(state: AppState, action: Action): AppState {
       };
     case "PIPELINE_SET_CASE_GENERATIONS":
       return { ...state, caseGenerations: action.generations };
+    case "PIPELINE_SET_CASE_QUALITY_ISSUES":
+      return { ...state, caseQualityGateIssues: action.issues ?? [] };
     case "PIPELINE_UPDATE_MODULE_TREE":
       return { ...state, moduleTree: action.nodes };
     case "PIPELINE_UPDATE_DEFECT":
@@ -1312,13 +1315,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           //   旧实现只有屏③点「确认」时置 true，**刷新页面即回到 false**
           //   ⇒ 用户刷新后再点「生成测试用例」被 `if (!featureConfirmed) return;` 拦下
           //   ⇒ 表现为「点了没反应」（请求根本没发出）。
-          //   正解：bootstrap 时按**已有确认记录**恢复：
-          //   - provenance 中存在 `confirmed: true` 的行 ⇒ 已确认；
-          //   - 或该系统**已有用例产物**（用例只能由确认后的功能点生成）⇒ 已确认。
+          // ⛔ 2026-10-30 真机取证修正：**只认落库的确认记录**，不再用「已有用例产物」推断。
+          //   旧口径「该系统已有用例产物 ⇒ 已确认」是**误判来源**：用例产物可能来自**上一代**
+          //   功能点表（真实事故：86 行新表 + 149 行旧用例并存，ID 交集 0）
+          //   ⇒ 会把「尚未确认的新功能点」误判为已确认 ⇒ 请求发出但结果全 needs_review
+          //   ⇒ 用户看到「点了没反应 / 全是报错」。
+          //   ⇒ 现在只认 provenance 中 `confirmed === true` 的落库记录（修 5 让确认可落库）。
           if (featureProvenance.some((p) => p?.confirmed === true)) {
-            featureConfirmed = true;
-          } else if (sysData?.caseTable && Array.isArray(sysData.caseTable)
-            && sysData.caseTable.some((sheet: { rows?: unknown[] }) => (sheet.rows?.length ?? 0) > 0)) {
             featureConfirmed = true;
           }
           if (sysData?.caseTable && Array.isArray(sysData.caseTable)) {
@@ -1452,18 +1455,45 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         if (gens && Array.isArray(gens)) {
           dispatch({ type: "PIPELINE_SET_CASE_GENERATIONS", generations: gens as CaseGenerationContext[] });
+          // ⚠ 2026-10-30：把**最近一批**的功能点处理结果明细恢复成「阻塞问题」，
+          //   这样刷新页面后仍能看到失败原因（旧实现只在 HTTP 响应里活一次）。
+          const latest = (gens as Array<CaseGenerationContext & { featureResults?: unknown[] }>)[0];
+          const rawResults = latest?.featureResults;
+          if (Array.isArray(rawResults) && rawResults.length > 0) {
+            const restoredPaths = artifact && !Array.isArray(artifact) ? (artifact.featurePaths ?? {}) : {};
+            const restoredIssues = rawResults
+              .filter((r: any) => r && !['generated', 'skipped_existing'].includes(String(r.status)))
+              .map((r: any) => {
+                // ⚠ 2026-10-30：失败原因分类（与生成时同口径）。
+                const noPath = !restoredPaths[r.featureId ?? ''];
+                const classification = noPath
+                  ? '无入口路径（上游数据缺失）：请重新生成功能点'
+                  : '入口存在但交互受阻';
+                return {
+                  caseRowId: r.featureId ?? 'unknown',
+                  type: '缺证据' as const,
+                  message: `${r.featureId ?? 'unknown'} ${r.status}｜${classification}${Array.isArray(r.reasons) && r.reasons.length ? `（${r.reasons.join('；')}）` : ''}`,
+                  blocking: true,
+                };
+              });
+            if (restoredIssues.length > 0) {
+              // 只更新「质量门问题」，不动 rows/groups/meta（避免覆盖已载入的用例产物）。
+              dispatch({ type: "PIPELINE_SET_CASE_QUALITY_ISSUES", issues: restoredIssues });
+            }
+          }
         }
         // ⚠ 2026-10-28 真机事故修正：**切系统后必须恢复「功能点已确认」状态**。
         //   `clearSystemScopedState`（切系统时）会把 `featureConfirmed` 清成 false，
         //   而 `handleGenerateAll` 要求 `featureConfirmed` 为真才发请求
         //   ⇒ 切到目标系统后点「生成测试用例」被挡在门口 ⇒ **请求根本没发出**
         //   ⇒ 表现为「点了没反应」。
-        //   恢复口径（与 bootstrap 一致）：
-        //   - provenance 中存在 `confirmed: true` 的行 ⇒ 已确认；
-        //   - 或该系统**已有用例产物**（用例只能由确认后的功能点生成）⇒ 已确认。
+        // ⛔ 2026-10-30 真机取证修正：**恢复口径改为「只认落库的确认记录」**。
+        //   旧口径把「该系统已有用例产物」也算作已确认 —— 而用例产物可能来自**上一代**
+        //   功能点表（真实事故：86 行新表 + 149 行旧用例并存）⇒ 会把「未确认的新功能点」
+        //   误判为「已确认」⇒ 请求发出但结果全 needs_review ⇒ 用户以为「点了没反应」。
+        //   ⇒ 现在只认 provenance 里 `confirmed === true` 的落库记录（修 5 已让确认可落库）。
         const prov = artifact && !Array.isArray(artifact) ? (artifact.provenance ?? []) : [];
-        const confirmed = prov.some((p: { confirmed?: boolean }) => p?.confirmed === true)
-          || (ct && Array.isArray(ct) && ct.some((sheet: { rows?: unknown[] }) => (sheet.rows?.length ?? 0) > 0));
+        const confirmed = prov.some((p: { confirmed?: boolean }) => p?.confirmed === true);
         dispatch({ type: confirmed ? "FEATURE_CONFIRM" : "FEATURE_UNCONFIRM" });
       } catch (e) {
         if (cancelled || !isActiveSystem(identity)) return;
@@ -1753,12 +1783,27 @@ export function useApp() {
         if (out.caseWorkbook) {
           const { rows, groups, meta } = toCaseView(out.caseWorkbook);
           // 失败功能点明细转为阻断性质量门问题透传页面（spec §6.6/§13：失败按功能点记录并可见）
-          const failedIssues = failedFeatures.map((result) => ({
-            caseRowId: result.featureId ?? 'unknown',
-            type: '缺证据' as const,
-            message: `${result.featureId ?? 'unknown'} ${result.status}${result.reasons?.length ? `（${result.reasons.join('；')}）` : ''}`,
-            blocking: true,
-          }));
+          //
+          // ⚠ 2026-10-30：给失败原因**分类**，让用户一眼看出该修数据还是该修功能点。
+          //   · 该功能点**没有入口路径**（featurePaths 里没有它）
+          //     ⇒ 「无入口路径（上游数据缺失）」：功能点表不是由带页面路径的探索产出的
+          //       → 修法是**重新生成功能点**，不是去系统里找这个按钮；
+          //   · 有入口路径但没采到证据 ⇒ 「入口存在但交互受阻」→ 查系统/补探索。
+          //   判据是**数据结构事实**（featurePaths 里有没有该 ID），零系统指纹。
+          const currentPaths = input?.featurePaths ?? state.featurePaths ?? {};
+          const failedIssues = failedFeatures.map((result) => {
+            const reasons = result.reasons ?? [];
+            const noPath = !currentPaths[result.featureId ?? ''];
+            const classification = noPath
+              ? '无入口路径（上游数据缺失）：功能点表未携带该功能点的页面路径，无法定位功能点入口；请重新生成功能点（页面路径需由系统探索产出）'
+              : '入口存在但交互受阻：二次探索未能采集到该功能点的专属证据';
+            return {
+              caseRowId: result.featureId ?? 'unknown',
+              type: '缺证据' as const,
+              message: `${result.featureId ?? 'unknown'} ${result.status}｜${classification}${reasons.length ? `（${reasons.join('；')}）` : ''}`,
+              blocking: true,
+            };
+          });
           dispatch({ type: "PIPELINE_UPDATE_CASE", rows, groups, meta, workbook: out.caseWorkbook, issues: [...(out.qualityGateIssues ?? []), ...failedIssues] });
         }
         if (identity.projectId && identity.systemId && isActiveSystem(identity)) {
@@ -2055,8 +2100,89 @@ export function useApp() {
     featureUpdateRow: (index: number, patch: Partial<FeatureRowView>) => dispatch({ type: "FEATURE_UPDATE_ROW", index, patch }),
     featureRemoveRow: (index: number) => dispatch({ type: "FEATURE_REMOVE_ROW", index }),
     featureAddModule: (module: FeatureRowView) => dispatch({ type: "FEATURE_ADD_MODULE", module }),
-    featureConfirm: () => dispatch({ type: "FEATURE_CONFIRM" }),
-    featureUnconfirm: () => dispatch({ type: "FEATURE_UNCONFIRM" }),
+    /**
+     * 「整体确认」：**同时落库**（修 5）。
+     *
+     * ⚠ 2026-10-30 真机取证修正：确认态此前**只存内存** ⇒ 刷新页面即回到 false
+     *   ⇒ `handleGenerateAll` 的 `if (!featureConfirmed) return;` 把请求挡在门口
+     *   ⇒ 表现为「点了没反应」（请求根本没发出）。
+     *   ⇒ 现在把 provenance 的 `confirmed` 回写为 true 并持久化，
+     *   刷新后按**落库记录**恢复（不再用「已有用例产物」推断 —— 那会把上一代产物误判为已确认）。
+     *
+     * @param confirmed true=确认、false=取消确认
+     */
+    featureConfirm: async (confirmed = true) => {
+      dispatch({ type: confirmed ? "FEATURE_CONFIRM" : "FEATURE_UNCONFIRM" });
+      const projectId = state.project.id;
+      const systemId = state.system.id;
+      if (!projectId || !systemId) return;
+      const table = fromFeatureViewToTable(state.featureRows);
+      const flat = table.flat();
+      const confirmedIds = new Set(flat.map((row) => row[8] ?? '').filter(Boolean));
+      // provenance 只带行索引 ⇒ 按当前表的行序重建，并保留原有 source/evidenceId。
+      const previousByIndex = new Map(state.featureProvenance.map((p) => [p.featureRowIndex, p]));
+      const nextProvenance = flat.map((row, index) => {
+        const previous = previousByIndex.get(index);
+        return {
+          provenanceId: previous?.provenanceId ?? `FP-${index + 1}`,
+          featureRowIndex: index,
+          source: previous?.source ?? 'manual',
+          ...(previous?.evidenceId ? { evidenceId: previous.evidenceId } : {}),
+          confirmed,
+        };
+      });
+      dispatch({ type: "PIPELINE_SET_FEATURE_ARTIFACT_META", provenance: nextProvenance, designSources: state.featureDesignSources });
+      try {
+        await dataApi.saveFeatureArtifact(projectId, systemId, {
+          version: 2,
+          table,
+          featurePaths: state.featurePaths,
+          featureProfiles: state.featureProfiles,
+          featureEvidence: state.featureEvidence,
+          provenance: nextProvenance,
+          designSources: state.featureDesignSources,
+        });
+      } catch (e: any) {
+        showToast("确认状态保存失败: " + e.message);
+        return;
+      }
+      // 确认态落库后，**必须让后端知道**：case 阶段的 `confirmedOnly` 过滤与溯源都依赖 provenance。
+      // 这里不额外请求（后端在下次 case 时会从 store 读 artifact），仅提示已保存。
+      void confirmedIds;
+    },
+    featureUnconfirm: async () => {
+      dispatch({ type: "FEATURE_UNCONFIRM" });
+      const projectId = state.project.id;
+      const systemId = state.system.id;
+      if (!projectId || !systemId) return;
+      const table = fromFeatureViewToTable(state.featureRows);
+      const flat = table.flat();
+      const previousByIndex = new Map(state.featureProvenance.map((p) => [p.featureRowIndex, p]));
+      const nextProvenance = flat.map((row, index) => {
+        const previous = previousByIndex.get(index);
+        return {
+          provenanceId: previous?.provenanceId ?? `FP-${index + 1}`,
+          featureRowIndex: index,
+          source: previous?.source ?? 'manual',
+          ...(previous?.evidenceId ? { evidenceId: previous.evidenceId } : {}),
+          confirmed: false,
+        };
+      });
+      dispatch({ type: "PIPELINE_SET_FEATURE_ARTIFACT_META", provenance: nextProvenance, designSources: state.featureDesignSources });
+      try {
+        await dataApi.saveFeatureArtifact(projectId, systemId, {
+          version: 2,
+          table,
+          featurePaths: state.featurePaths,
+          featureProfiles: state.featureProfiles,
+          featureEvidence: state.featureEvidence,
+          provenance: nextProvenance,
+          designSources: state.featureDesignSources,
+        });
+      } catch (e: any) {
+        showToast("取消确认状态保存失败: " + e.message);
+      }
+    },
     featureToggleReview: (index: number) => dispatch({ type: "FEATURE_TOGGLE_REVIEW", index }),
     saveFeatureTable: async () => {
       if (!state.project.id || !state.system.id) {

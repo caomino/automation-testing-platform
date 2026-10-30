@@ -228,11 +228,28 @@ async function handleStore(
     }
 
     // GET /api/store/projects/:id/case-generation?systemId=xxx → getCaseGenerations（批次元数据，§6.5 / §17.7）
+    // ⚠ 2026-10-30：同时返回每个批次的**功能点处理结果明细**（featureResults）。
+    //   旧实现只返回 `CaseGenerationContext`（**冻结契约**，不含 featureResults）
+    //   ⇒ 失败明细只在 HTTP 响应里活一次，刷新即丢（实库 19 个批次明细全为 0）。
+    //   ⇒ 明细存独立表（`case_generation_results`），此处一并返回，前端刷新后不丢。
     m = pathname.match(/^\/api\/store\/projects\/([^/]+)\/case-generation$/);
     if (method === 'GET' && m) {
       const systemId = query.get('systemId') ?? m[1];
       const gens = await store.getCaseGenerations(systemId);
-      return jsonResponse(res, 200, true, gens);
+      const withResults = await Promise.all((gens ?? []).map(async (gen) => {
+        const results = await store.getCaseGenerationResults(systemId, gen.batchId).catch(() => []);
+        return { ...gen, featureResults: results };
+      }));
+      return jsonResponse(res, 200, true, withResults);
+    }
+
+    // GET /api/store/projects/:id/case-generation-results?systemId=xxx&batchId=yyy → 某批次的明细
+    m = pathname.match(/^\/api\/store\/projects\/([^/]+)\/case-generation-results$/);
+    if (method === 'GET' && m) {
+      const systemId = query.get('systemId') ?? m[1];
+      const batchId = query.get('batchId') ?? '';
+      const results = batchId ? await store.getCaseGenerationResults(systemId, batchId) : [];
+      return jsonResponse(res, 200, true, results);
     }
 
     // PUT /api/store/projects/:id/execution → saveExecution

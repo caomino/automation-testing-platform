@@ -111,6 +111,16 @@ export interface ProjectStore {
   saveCaseGeneration(systemId: string, generation: CaseGenerationContext): Promise<void>;
   /** 读取某系统的用例生成批次元数据（按时间倒序，最近在前） */
   getCaseGenerations(systemId: string): Promise<CaseGenerationContext[]>;
+  /**
+   * 保存某次批次的功能点处理结果明细（featureResults）。
+   *
+   * ⚠ 2026-10-30：`CaseGenerationContext` 是**冻结契约**，不含 featureResults
+   * ⇒ 失败明细历来只活在 HTTP 响应里，刷新即丢（实库 19 个批次的明细全为 0）。
+   * ⇒ 用独立表承载，**不动**冻结契约。
+   */
+  saveCaseGenerationResults(systemId: string, batchId: string, featureResults: unknown[]): Promise<void>;
+  /** 读取某次批次的功能点处理结果明细（无则返回空数组） */
+  getCaseGenerationResults(systemId: string, batchId: string): Promise<unknown[]>;
   saveSession(systemId: string, session: SessionHandle): Promise<void>;
   getSession(systemId: string): Promise<SessionHandle | null>;
   invalidateSession(systemId: string): Promise<void>;
@@ -234,6 +244,18 @@ class SqliteProjectStore implements ProjectStore {
       system_id TEXT PRIMARY KEY, data TEXT NOT NULL
     )`);
     db.run(`CREATE TABLE IF NOT EXISTS case_generations (
+      system_id TEXT NOT NULL,
+      batch_id TEXT NOT NULL,
+      data TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (system_id, batch_id)
+    )`);
+    // ⚠ 2026-10-30：批次级「功能点处理结果明细」独立成表。
+    //   `case_generations.data` 存的是 `CaseGenerationContext`（**冻结契约**），
+    //   它**不含** featureResults ⇒ 失败明细历来只活在 HTTP 响应里，刷新即丢
+    //   （真实事故：实库 19 个批次的 featureResults 全部为 0，页面刷新后看不到任何失败原因）。
+    //   ⇒ 新增独立表承载明细，**不动** contracts 冻结契约。
+    db.run(`CREATE TABLE IF NOT EXISTS case_generation_results (
       system_id TEXT NOT NULL,
       batch_id TEXT NOT NULL,
       data TEXT NOT NULL,
@@ -476,10 +498,35 @@ class SqliteProjectStore implements ProjectStore {
   async saveFeatureTable(systemId: string, table: FeatureRow[][]): Promise<void> {
     await this.initPromise;
     // Legacy callers (including the editable nine-column grid) must not erase v2 evidence.
+    //
+    // ⛔ 2026-10-30 真机取证修正：**功能点表换代时，旧 ID 的派生元数据必须一并失效**。
+    //   真实事故：表换成 86 行新 ID（OA_XZGL_*），而 paths/profiles/provenance/evidence
+    //   仍是上一代 27 条（OA_WDBG_*）⇒ 库里出现「张冠李戴」的混合体
+    //   ⇒ 二次探索按 ID 对齐只剩 5 条 ⇒ 81 个功能点无入口依据 ⇒ 全量 needs_review。
+    //   派生元数据（paths/profiles/provenance/evidence）与表**同生共死**：
+    //   只要表的功能点 ID 集合发生变化（换代），就清空它们。
+    //   ⚠ 判据是**ID 集合比对**（零系统指纹，符合 HARD RULE #0）。
+    //   ⚠ 仅当 ID 集合**真变了**才清空 —— 只改单元格内容（如人工编辑「测试点」列）时保留，
+    //      否则会白白丢掉已采到的证据。
     const existing = await this.getFeatureArtifact(systemId);
-    const data = existing && !Array.isArray(existing)
-      ? FeatureArtifactSchema.parse({ ...existing, table })
-      : table;
+    let data: unknown = table;
+    if (existing && !Array.isArray(existing)) {
+      const existingIds = new Set(existing.table.flat().map((row) => row[8] ?? '').filter(Boolean));
+      const incomingIds = new Set(table.flat().map((row) => row[8] ?? '').filter(Boolean));
+      const idsChanged = existingIds.size !== incomingIds.size
+        || Array.from(incomingIds).some((id) => !existingIds.has(id));
+      data = idsChanged
+        ? FeatureArtifactSchema.parse({
+          version: 2,
+          table,
+          featurePaths: undefined,
+          featureProfiles: undefined,
+          featureEvidence: undefined,
+          provenance: undefined,
+          designSources: existing.designSources,
+        })
+        : FeatureArtifactSchema.parse({ ...existing, table });
+    }
     this.ready().run(
       `INSERT INTO feature_tables (system_id, data) VALUES (?, ?)
        ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
@@ -523,6 +570,49 @@ class SqliteProjectStore implements ProjectStore {
         `INSERT INTO case_generations (system_id, batch_id, data, created_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(system_id, batch_id) DO UPDATE SET data = excluded.data, created_at = excluded.created_at`,
         [systemId, generation.batchId, JSON.stringify(generation), Date.now()],
+      );
+      db.run('COMMIT');
+      this.flush();
+    } catch (error) {
+      try {
+        db.run('ROLLBACK');
+      } catch {
+        // Preserve the original write error if rollback itself fails.
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * 保存「用例产物 + 批次元数据 + 功能点处理结果明细」三件套（**原子**）。
+   *
+   * ⚠ 2026-10-30：明细必须与产物**同时**落库，否则会出现「产物在、明细丢」的断链
+   *   （真实事故：case_tables 有 149 行，case_generations 的 featureResults 恒为 0）。
+   */
+  async saveCaseProductWithResults(
+    systemId: string,
+    sheets: CaseSheet[],
+    generation: CaseGenerationContext,
+    featureResults: unknown[],
+  ): Promise<void> {
+    await this.initPromise;
+    const db = this.ready();
+    db.run('BEGIN');
+    try {
+      db.run(
+        `INSERT INTO case_tables (system_id, data) VALUES (?, ?)
+         ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
+        [systemId, JSON.stringify(sheets)],
+      );
+      db.run(
+        `INSERT INTO case_generations (system_id, batch_id, data, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(system_id, batch_id) DO UPDATE SET data = excluded.data, created_at = excluded.created_at`,
+        [systemId, generation.batchId, JSON.stringify(generation), Date.now()],
+      );
+      db.run(
+        `INSERT INTO case_generation_results (system_id, batch_id, data, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(system_id, batch_id) DO UPDATE SET data = excluded.data, created_at = excluded.created_at`,
+        [systemId, generation.batchId, JSON.stringify(featureResults ?? []), Date.now()],
       );
       db.run('COMMIT');
       this.flush();
@@ -589,10 +679,40 @@ class SqliteProjectStore implements ProjectStore {
     this.flush();
   }
 
+  /**
+   * 保存某次批次的功能点处理结果明细（featureResults）。
+   *
+   * ⚠ 2026-10-30：明细存独立表，**不动** `CaseGenerationContext` 冻结契约。
+   *   真实事故：实库 19 个批次的 featureResults 全部为 0 ⇒ 前端刷新后看不到任何失败原因。
+   */
+  async saveCaseGenerationResults(systemId: string, batchId: string, featureResults: unknown[]): Promise<void> {
+    await this.initPromise;
+    this.ready().run(
+      `INSERT INTO case_generation_results (system_id, batch_id, data, created_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(system_id, batch_id) DO UPDATE SET data = excluded.data, created_at = excluded.created_at`,
+      [systemId, batchId, JSON.stringify(featureResults ?? []), Date.now()]
+    );
+    this.flush();
+  }
+
+  /** 读取某次批次的功能点处理结果明细（无则返回空数组） */
+  async getCaseGenerationResults(systemId: string, batchId: string): Promise<unknown[]> {
+    await this.initPromise;
+    const stmt = this.ready().prepare('SELECT data FROM case_generation_results WHERE system_id = ? AND batch_id = ?');
+    stmt.bind([systemId, batchId]);
+    const row = this.one(stmt);
+    if (!row) return [];
+    try {
+      const parsed: unknown = JSON.parse(row.data);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
   async getCaseGenerations(systemId: string): Promise<CaseGenerationContext[]> {
     await this.initPromise;
-    const stmt = this.ready().prepare('SELECT data FROM case_generations WHERE system_id = ? ORDER BY created_at DESC');
-    stmt.bind([systemId]);
+    const stmt = this.ready().prepare('SELECT data FROM case_generations WHERE system_id = ? ORDER BY created_at DESC');    stmt.bind([systemId]);
     const rows = this.all(stmt);
     return rows.map((r) => JSON.parse(r.data) as CaseGenerationContext);
   }

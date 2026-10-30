@@ -4,7 +4,7 @@ import type { TreeItem } from "../components";
 import { useApp } from "../context";
 import type { ModuleNodeView, PendingTreeItem } from "../context";
 import * as dataApi from "../services/dataApi";
-import { moduleTreeToFeatureTable, fromFeatureViewToTable } from "../services/pipeline";
+import { fromModuleView } from "../services/pipeline";
 import { derivePendingHierarchy, orderForPromote } from "../services/pendingHierarchy";
 import { normalizeDisplayLabel } from "../services/abbr";
 
@@ -205,6 +205,7 @@ export function Explore() {
     toast,
     addActivity,
     runPipelineExplore,
+    runPipelineFeature,
     exploreAiOn,
     exploreToggleAi,
     readOnlyClickPolicy,
@@ -214,7 +215,6 @@ export function Explore() {
     pipelineError: _pipelineError,
     project,
     updateModuleTree,
-    updateFeatureTable,
   } = useApp();
 
   const [modeEditOpen, setModeEditOpen] = useState(false);
@@ -480,23 +480,47 @@ export function Explore() {
     await saveModuleTreeToBackend();
   };
 
-  /** 一键把结构化模块树转换为九列功能表（主模块=目录/子模块=页面/功能点=页面/测试点=功能按钮） */
+  /**
+   * 一键把结构化模块树转换为九列功能表（主模块=目录/子模块=页面/功能点=页面/测试点=功能按钮）。
+   *
+   * ⛔ 2026-10-30 真机取证修正：**必须走后端 `stage-feature`**，不得在前端本地转换。
+   *   根因（真实事故：86 行功能点表 vs 27 条 featurePaths，ID 交集仅 5）：
+   *   前端 `moduleTreeToFeatureTable`（services/pipeline.ts）与后端
+   *   `stage-feature/featureTable.ts` 是**两套独立的 ID 生成实现**（缩写算法、base 段来源、
+   *   NN 编号口径都不同）⇒ 同一页面在不同路径下产出**不同的 testPointId**
+   *   ⇒ 下游「按功能点 ID 对齐」（featurePaths / featureProfiles / evidence / 用例编号）
+   *   **全部失效** ⇒ 二次探索无入口依据 ⇒ 全量 needs_review ⇒ 表格与实际功能点不符。
+   *   ⇒ 功能点 ID 的**唯一真源 = 后端 `stage-feature`**（前端本地转换仅保留为离线预览，不落库）。
+   */
   const handleGenerateFeature = async () => {
-    const rows = moduleTreeToFeatureTable(moduleTree, system.name);
-    if (rows.length === 0) {
+    const actionCount = countActionNodes(moduleTree);
+    if (actionCount === 0) {
       toast("模块树中暂无「功能(按钮级)」节点，请先选中父节点后添加类型=功能的节点");
       return;
     }
-    updateFeatureTable(rows);
-    try {
-      if (project.id && system.id) {
-        await dataApi.saveFeatureTable(project.id, system.id, fromFeatureViewToTable(rows));
-      }
-    } catch (e) {
-      toast(`功能表已生成但未保存：${(e as Error).message}`);
+    const result = await runPipelineFeature({
+      moduleTree: fromModuleView(moduleTree),
+      systemName: system.name,
+      confirmedOnly: false,
+    });
+    if (!result) return;
+    const rowCount = (result.featureTable ?? []).reduce((sum, group) => sum + group.length, 0);
+    if (rowCount === 0) {
+      toast("未能从模块树生成功能点：请确认模块树中存在「功能(按钮级)」节点");
+      return;
     }
-    toast(`已生成 ${rows.length} 行功能表，请到「功能点」页查看`);
+    toast(`已生成 ${rowCount} 行功能表，请到「功能点」页查看`);
   };
+
+  /** 统计模块树中的「功能(按钮级)」节点数（用于生成前的可执行性预检） */
+  function countActionNodes(nodes: ModuleNodeView[]): number {
+    let n = 0;
+    for (const node of nodes ?? []) {
+      if (node.type === "action") n += 1;
+      if (node.children) n += countActionNodes(node.children);
+    }
+    return n;
+  }
 
   /** 快捷添加功能（按钮级预设）：作为当前选中节点的子节点 */
   const handleAddActionPreset = async (label: string) => {

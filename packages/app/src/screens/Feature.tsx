@@ -407,9 +407,9 @@ export function Feature() {
           <Button onClick={handleExportExcel}>导出 Excel</Button>
           <Button
             variant="pri"
-            onClick={() => {
+            onClick={async () => {
               if (featureConfirmed) {
-                featureUnconfirm();
+                await featureUnconfirm();
                 toast("已取消确认");
               } else {
                 setConfirmOpen(true);
@@ -613,9 +613,10 @@ export function Feature() {
             <Button onClick={() => setConfirmOpen(false)}>取消</Button>
             <Button
               variant="pri"
-              onClick={() => {
+              onClick={async () => {
                 setConfirmOpen(false);
-                featureConfirm();
+                // ⚠ 修 5：确认态**必须落库**（刷新后仍为已确认）⇒ 等待落库完成再提示。
+                await featureConfirm();
                 addActivity({ id: `act-${Date.now()}`, time: new Date().toLocaleTimeString().slice(0, 5), text: "功能点整体确认" });
                 toast("已整体确认，可生成用例");
               }}
