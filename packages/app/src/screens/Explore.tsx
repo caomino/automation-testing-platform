@@ -493,9 +493,13 @@ export function Explore() {
    *   ⇒ 功能点 ID 的**唯一真源 = 后端 `stage-feature`**（前端本地转换仅保留为离线预览，不落库）。
    */
   const handleGenerateFeature = async () => {
-    const actionCount = countActionNodes(moduleTree);
-    if (actionCount === 0) {
-      toast("模块树中暂无「功能(按钮级)」节点，请先选中父节点后添加类型=功能的节点");
+    // ⚠ 只做「模块树为空」的预检 —— **不能**要求存在「功能(按钮级)」节点：
+    //   后端 stage-feature 的功能点行来自**树的叶子节点**（叶子可以是 page），
+    //   真实系统的自动探索往往只产出 module/page（OA 实测：15 module + 25 page、0 action），
+    //   若按 action 计数预检会把这种情况**误判为「无功能点」而直接返回**（前端根本发不出请求，
+    //   后端日志无 feature 记录 ⇒ 表现为「点了没反应」）。
+    if ((moduleTree ?? []).length === 0) {
+      toast("模块树为空，请先完成系统探索");
       return;
     }
     const result = await runPipelineFeature({
@@ -506,21 +510,11 @@ export function Explore() {
     if (!result) return;
     const rowCount = (result.featureTable ?? []).reduce((sum, group) => sum + group.length, 0);
     if (rowCount === 0) {
-      toast("未能从模块树生成功能点：请确认模块树中存在「功能(按钮级)」节点");
+      toast("未能从模块树生成功能点：请确认模块树中至少存在可作为功能点的节点");
       return;
     }
     toast(`已生成 ${rowCount} 行功能表，请到「功能点」页查看`);
   };
-
-  /** 统计模块树中的「功能(按钮级)」节点数（用于生成前的可执行性预检） */
-  function countActionNodes(nodes: ModuleNodeView[]): number {
-    let n = 0;
-    for (const node of nodes ?? []) {
-      if (node.type === "action") n += 1;
-      if (node.children) n += countActionNodes(node.children);
-    }
-    return n;
-  }
 
   /** 快捷添加功能（按钮级预设）：作为当前选中节点的子节点 */
   const handleAddActionPreset = async (label: string) => {

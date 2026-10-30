@@ -1615,6 +1615,17 @@ export class PipelineOrchestrator {
         const hasUsablePaths = !!resolvedPaths && Object.values(resolvedPaths).some((u) =>
           /^https?:\/\//i.test(u) || u.startsWith('/') || u.startsWith('click:'),
         );
+        // ⛔ 2026-10-30 真机取证修正：**路径探索的启用条件不能只看 featurePaths**。
+        //   `exploreFeatureEvidenceMap` 的入口依据是 **profile 的 sourceSelector**（含 `menu:` 菜单路径）
+        //   或 pageUrl —— 并不依赖 featurePaths。
+        //   真实事故（OA）：菜单 href 是 `javascript:;` ⇒ `resolvePageUrl` 过滤掉 ⇒ featurePaths = 0
+        //   ⇒ 旧门 `if (hasUsablePaths)` 把**整块路径探索跳过** ⇒ 只剩「按名称盲找」
+        //   ⇒ 37 个功能点只采到 2 个（35 个 needs_review）。
+        //   正解：只要**存在带入口线索的 profile**（sourceSelector / pageUrl / clickSelector）就启用路径探索。
+        const hasProfileEntryHints = (resolvedProfiles ?? []).some((profile) =>
+          !!(profile.sourceSelector || profile.pageUrl || profile.clickSelector),
+        );
+        const canExploreByEntry = hasUsablePaths || hasProfileEntryHints;
         // ⚠ 2026-10-30 真机取证：把「缺失证据」按**有无入口路径**分类，便于前端区分修法。
         //   ⚠ **不改变探索行为**：既有契约（caseStage.test.ts「无 featurePaths 且不传 exploredElements
         //     时：打开浏览器做名称兜底」）要求**无 path 也要尝试按名称进入页面**。
@@ -1778,7 +1789,9 @@ export class PipelineOrchestrator {
             }
             try {
               if (sessionValid) {
-                if (hasUsablePaths) {
+                // ⚠ 2026-10-30：启用条件含「有 profile 入口线索」——paths 为空但 profile 带
+                //   `menu:` 菜单路径时，同样要走路径探索（逐级点击进入页面采证）。
+                if (canExploreByEntry) {
                   const coll = await this.exploreFeatureEvidenceMap(
                     engine, resolvedPaths, resolvedTable, resolvedProfiles, selectedModuleIds, scope, entryUrl, missingFeatureIds,
                     systemId, rawInput.featureRevision, { crossPathNavigation: 'entry_only' },
