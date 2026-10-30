@@ -600,7 +600,24 @@ describe('page-probe：顶级导航栏形态（2026-10-27 真实 OA 取证）', 
     expect(texts(out2)).not.toContain('这是一段普通说明文字，不是功能点');
   });
 
-  it('表格行内的操作链仍被排除（宽口径不影响既有表格规则）', () => {
+  it('表格行内的操作链按「操作列」判据处理（单行单链接 ⇒ 仍排除）', () => {
+    // ⚠ 旧规则是「表格内一切全排除」；新规则（2026-10-29 用户反馈）：
+    //   操作列的行内按钮（撤回/跟踪/编辑/删除…）**是真实功能点，必须采到**。
+    //   但**单行单链接**（既无「格内多动作」，又无「每行同动作」，
+    //   且元素文字 = 整格文字）仍判为数据 ⇒ 排除。
+    const html = OA_HTML.replace(
+      '<button>搜索</button>',
+      `<button>搜索</button>
+       <table style="position:absolute;left:160px;top:200px;"><tbody>
+         <tr><td><a href="/e">编辑</a></td></tr>
+       </tbody></table>`,
+    );
+    const out = runScript<Array<{ text: string }>>(getActionExtractScript(), html);
+    const list = texts(out);
+    expect(list).not.toContain('编辑');
+  });
+
+  it('表格操作列（格内多动作）**必须被采到**（用户需求：撤回/跟踪/编辑类）', () => {
     const html = OA_HTML.replace(
       '<button>搜索</button>',
       `<button>搜索</button>
@@ -610,8 +627,9 @@ describe('page-probe：顶级导航栏形态（2026-10-27 真实 OA 取证）', 
     );
     const out = runScript<Array<{ text: string }>>(getActionExtractScript(), html);
     const list = texts(out);
-    expect(list).not.toContain('编辑');
-    expect(list).not.toContain('删除');
+    // ✅ 同一格里有多个动作 ⇒ 判为操作列 ⇒ 两个按钮都是功能点
+    expect(list).toContain('编辑');
+    expect(list).toContain('删除');
   });
 });
 
