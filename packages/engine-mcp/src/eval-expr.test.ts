@@ -49,16 +49,16 @@ describe('eval-expr（序列化边界净化）', () => {
   it('在真实 Node 环境里求值：压缩形态的 helper 调用不会抛 ReferenceError', () => {
     // 模拟压缩后的产物：`__name` 被改名为 `_name`（真实形态是**函数**）
     // @ts-expect-error 故意引用构建产物里的 bundler helper（浏览器端未定义，正是要测的场景）
+    // eslint-disable-next-line no-var -- 刻意用 var：压缩产物的真实形态就是 var，改成 const 会改变测试语义
     const minified = function () { var f = _name(function () { return 42; }, 'f'); return f(); };
-    // eslint-disable-next-line no-new-func
     const result = new Function(`return (${toSafeBrowserExpression(minified)});`)();
     expect(result).toBe(42);
   });
 
   it('未压缩形态（__name）同样可用', () => {
     // @ts-expect-error 同上（未压缩形态的 helper 也不在 TS 的全局声明里）
+    // eslint-disable-next-line no-var -- 刻意用 var：压缩产物的真实形态就是 var
     const plain = function () { var f = __name(function () { return 7; }, 'f'); return f(); };
-    // eslint-disable-next-line no-new-func
     const result = new Function(`return (${toSafeBrowserExpression(plain)});`)();
     expect(result).toBe(7);
   });
@@ -67,7 +67,6 @@ describe('eval-expr（序列化边界净化）', () => {
     // 非下划线标识符未定义 ⇒ 必须照常抛 ReferenceError
     // @ts-expect-error 故意引用不存在的变量（应照常抛错）
     const broken = function () { return notDefinedAnywhere; };
-    // eslint-disable-next-line no-new-func
     expect(() => new Function(`return (${toSafeBrowserExpression(broken)});`)()).toThrow(/notDefinedAnywhere/);
   });
 });

@@ -132,7 +132,6 @@ describe('人工探索：锁定「本次落地的那一个 iframe」（跨页串
 describe('人工探索：录制器脚本可执行且含新判据（单一真源不漂移）', () => {
   it('getManualRecorderScript 是合法表达式（不抛语法错）', () => {
     expect(() => {
-      // eslint-disable-next-line @typescript-eslint/no-implied-eval, no-new-func
       new Function('window', 'document', 'NodeFilter', `return (${getManualRecorderScript()});`);
     }).not.toThrow();
   });

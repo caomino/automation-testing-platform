@@ -150,6 +150,22 @@ export function collectNavFn(args: {
   itemSel: string;
   submenuSel: string;
   dangerousSource: string;
+  /**
+   * **菜单列表结构**选择器（由 Node 侧注入）。
+   *
+   * ⛔⛔ **必须走 args 注入，禁止在函数体内引用模块级常量**：
+   * 本函数经 `collectNavAll` → `toSafeBrowserExpression` → `fn.toString()`
+   * **注入到浏览器上下文执行**。`toSafeBrowserExpression` 只序列化
+   * 「函数源码 + 参数」，**不会注入任何模块级变量** ⇒
+   * 函数体内若写 `el.closest(MENU_LIST_SEL)`（模块级 `export const`），
+   * 浏览器端会抛 `ReferenceError: MENU_LIST_SEL is not defined`，
+   * 且该异常被同函数内的 `catch { return false; }` **静默吞掉**
+   * ⇒ 每个候选都判 false ⇒ **菜单采集整块失效、零报错**。
+   * ⛔ 真实事故：2026-10-29 为写单测把选择器提到模块级常量，
+   *    导致 OA/ruoyi 第一次探索产出「13 个顶层节点、零子节点、耗时 5.7 秒」。
+   * ⇒ 判定：凡是被 `toString()` 注入的函数，其依赖**一律经 args 传入**。
+   */
+  menuListSel: string;
   sidebarMaxWRatio: number;
   sidebarMinHRatio: number;
   edgeRatio: number;
@@ -170,6 +186,7 @@ export function collectNavFn(args: {
     itemSel,
     submenuSel,
     dangerousSource,
+    menuListSel,
     sidebarMaxWRatio,
     sidebarMinHRatio,
     edgeRatio,
@@ -260,7 +277,17 @@ export function collectNavFn(args: {
       //   判据（通用几何）：容器上沿贴近顶部，或下沿贴近底部。
       const fromTop = r.top <= vh * edgeRatio;
       const toBottom = r.bottom >= vh * (1 - edgeRatio);
-      if (fromTop || toBottom) return 'sidebar';
+      if (fromTop || toBottom) {
+        // ⚠ **但顶栏里的窄条不是侧栏**（2026-10-29 真实 ruoyi 取证修复）：
+        //   ruoyi 顶栏右侧的部件区（ul.navbar-top-links，实测 rect=[861,0,418,50]，
+        //   视口 1265×569）本身也满足「贴右 + 窄 + 贴顶」⇒ 被判成 sidebar ⇒
+        //   与真侧栏**同形态** ⇒ 跨容器挂父子的「方向约束」（禁止侧栏→顶栏）失效
+        //   ⇒ 顶栏部件（消息铃铛 / 头像）被挂成侧栏菜单的子级（实测挂在「AI对话」下）。
+        //   区分（通用结构判据，零类名）：**它位于一个 topbar 形态的祖先内**
+        //   ⇒ 它是顶栏的一部分，不是侧栏。
+        if (isInsideTopbar(el)) return 'topbar';
+        return 'sidebar';
+      }
     }
     const huggingTop = r.top <= vh * edgeRatio;
     if (huggingTop && r.height <= vh * topbarMaxHRatio && r.width >= vw * topbarMinWRatio) {
@@ -268,6 +295,31 @@ export function collectNavFn(args: {
     }
     return null;
   };
+
+  /**
+   * 元素是否位于某个 **topbar 形态的祖先**内（通用结构判据，零类名）。
+   *
+   * 背景（2026-10-29 真实 ruoyi 取证）：顶栏里的窄条容器（右侧部件区）
+   * 自身几何不满足 topbar 的宽度要求，只能靠「祖先是顶栏」才能被正确识别。
+   */
+  function isInsideTopbar(el: Element): boolean {
+    let p: Element | null = el.parentElement;
+    for (let d = 0; p && p !== document.body && d < 8; d++) {
+      const pr = (p as HTMLElement).getBoundingClientRect();
+      if (pr.width > 0 && pr.height > 0) {
+        const huggingTop = pr.top <= vh * edgeRatio;
+        if (
+          huggingTop &&
+          pr.height <= vh * topbarMaxHRatio &&
+          pr.width >= vw * topbarMinWRatio
+        ) {
+          return true;
+        }
+      }
+      p = p.parentElement;
+    }
+    return false;
+  }
 
   /**
    * 浮层排除（通用结构判据）：菜单项位于文档流内；下拉/弹层/气泡面板是 `position:absolute` 的浮层。
@@ -327,7 +379,7 @@ export function collectNavFn(args: {
       //     · ruoyi 侧栏菜单在 ul（列表结构内）⇒ 保留 ✓
       //     · 两侧的折叠开关都**只在 nav 外壳内、不在任何列表结构内** ⇒ 剔除 ✓
       //   ⇒ 裸 nav 不再作为菜单结构（它仍是几何上的导航区容器，见 navZoneShape）。
-      return !!el.closest(MENU_LIST_SEL);
+      return !!el.closest(menuListSel);
     } catch {
       return false;
     }
@@ -821,6 +873,9 @@ async function collectNavAll(page: Page): Promise<{ visible: RawNavItem[]; hidde
     itemSel: NAV_ITEM_SEL,
     submenuSel: SUBMENU_SEL,
     dangerousSource: DANGEROUS_SOURCE,
+    // ⚠ 菜单列表结构选择器**经参数注入**（浏览器端函数不能引用模块级常量，
+    //   否则 ReferenceError 被内层 catch 吞掉 ⇒ 菜单采集整块静默失效）。
+    menuListSel: MENU_LIST_SEL,
     sidebarMaxWRatio: SIDEBAR_MAX_W_RATIO,
     sidebarMinHRatio: SIDEBAR_MIN_H_RATIO,
     edgeRatio: EDGE_RATIO,
@@ -1377,11 +1432,10 @@ async function expandAndCollect(
   // 另一容器（如侧栏）刷新出现，与点击项无 DOM 祖先关系，parentSelector 永远匹配不上；
   // 只能靠「点击后新出现的导航项」建立因果父子（运行时改写 parentSelector，下游不感知）。
   //
-  // ⚠ 用 **text** 而非 selector 做「新增」判定（通用性关键）：
-  //   selector 含结构路径，页面重渲染（换页/局部刷新）后同一菜单项的 selector 会变，
-  //   会把**长期存在的项**误判成「点击产生的子项」——实测 ruoyi 点 logo 后整条顶栏被当成子菜单。
-  //   text 稳定得多：长期存在的项其 text 不变，只有真正新出现的项 text 才不在快照里。
-  const beforeTexts = new Set((await collectNavAll(page)).visible.map((c) => c.text));
+  // ⚠ 「新增」判定改用**容器级换组**（findSwitchedContainer），不再用「text 是新的」。
+  //   原因见下方 causalNew 处的说明（2026-10-29 真实 ruoyi 取证：text 判据过宽，
+  //   会把整个侧栏菜单误挂到顶栏部件名下 ⇒ 真一级菜单丢失）。
+  const before = (await collectNavAll(page)).visible;
 
   const collectChildren = async (): Promise<RawNavItem[]> => {
     const collected = await collectNavAll(page);
@@ -1389,20 +1443,27 @@ async function expandAndCollect(
     // 1) 常规：DOM 祖先关系（Element-UI / AntD 等子菜单在点击项子树内）
     const byParent = after.filter((c) => c.parentSelector === item.selector);
     if (byParent.length > 0) return byParent;
-    // 2) 因果：点击后**新出现**（按 text 判定，避免重渲染误判）且非自身的导航项 → 挂为点击项子级
-    //    ⚠ 同样要求**跨容器**（2026-10-23 真实 ruoyi 实测修复）：
-    //      点击顶栏部件（全屏/消息）→ 顶栏重渲染 → 同容器兄弟项的 text 可能「看起来是新出现」
-    //      → 被误挂成子级（实测：AI对话 下挂了 文档/全屏/消息/首页）。
-    const causalNew = after.filter(
-      (c) =>
-        !beforeTexts.has(c.text) &&
-        c.selector !== item.selector &&
-        !!c.containerKey &&
-        !!item.containerKey &&
-        c.containerKey !== item.containerKey &&
-        // ⚠ 同上：**禁止「侧栏 → 顶栏」反向挂载**（顶栏是全站级部件区，不是侧栏菜单的子级）
-        !(item.containerKey.startsWith('sidebar|') && c.containerKey.startsWith('topbar|')),
-    );
+    // 2) 因果：**换组**容器里的项 → 挂为点击项子级
+    //    ⚠⛔ **必须是「换组」（整组替换）**，不是「text 是新的」（2026-10-29 真实 ruoyi 取证）：
+    //      「text 是新的」太宽 —— 点击顶栏部件（如用户名下拉）会让**整页重渲染**，
+    //      侧栏项的 selector/text 快照一旦没采到，就会把**整个侧栏菜单**
+    //      当成「点击产生的新项」挂到该部件名下（实测 ruoyi：「系统管理/系统监控/
+    //      系统工具/首页」全被挂到顶栏用户名「若依」下 ⇒ 真一级菜单丢失）。
+    //      真正的因果信号是「**另一导航容器整组换了**」（OA 一级菜单形态）。
+    //    ⛔ 方向约束：禁止「侧栏 → 顶栏」反向挂载（顶栏是全站级部件区）。
+    const switchedContainer = findSwitchedContainer(before, after, item.containerKey);
+    const causalNew = switchedContainer
+      ? after.filter(
+          (c) =>
+            c.containerKey === switchedContainer &&
+            c.selector !== item.selector &&
+            // ⚠ 禁止「侧栏 → 顶栏」反向挂载（顶栏是全站级部件区，不是侧栏菜单的子级）
+            !(
+              (item.containerKey ?? '').startsWith('sidebar|') &&
+              (c.containerKey ?? '').startsWith('topbar|')
+            ),
+        )
+      : [];
     if (causalNew.length > 0) {
       for (const c of causalNew) {
         // 只补空、不覆盖：保留同批新项之间 DOM 已确定的分组父子关系
@@ -1571,10 +1632,32 @@ function findSwitchedContainer(
       if (set.size > 0) return k; // 点击后新出现的容器 ⇒ 换组
       continue;
     }
-    if (prev.size !== set.size) return k;
-    for (const t of set) if (!prev.has(t)) return k;
+    // ⚠⛔ **「换组」= 替换，不是扩展**（2026-10-29 真实 ruoyi 取证修复）：
+    //   两者都会让「集合不同」，但语义完全相反：
+    //     · **替换**（OA 一级菜单）：旧的一组菜单消失、换成新的一组
+    //       ⇒ removed ≈ added（两组大小相同时恒等）
+    //       ⇒ 这是「一级菜单带出子菜单组」的信号 ⇒ 认领该容器全部项。
+    //     · **扩展**（ruoyi 侧栏重渲染 + 子菜单展开 / 顶栏部件点击后整页重渲染）：
+    //       旧项**一个都没消失**，只是多了子项
+    //       ⇒ removed = 0
+    //       ⇒ 若误判为换组，顶栏部件（如用户名下拉）会把**整个侧栏菜单**
+    //         认领到自己名下（实测 ruoyi：「系统管理/系统监控/系统工具/首页」
+    //         全被挂到顶栏用户名「若依」下 ⇒ 真菜单丢失）。
+    const added = Array.from(set).filter((t) => !prev.has(t)).length;
+    const removed = Array.from(prev).filter((t) => !set.has(t)).length;
+    if (removed >= 1 && removed >= added) return k;
   }
   return undefined;
+}
+
+/**
+ * 该项是否位于**顶栏容器**（几何形态判据，非类名）。
+ *
+ * containerKey 的形态前缀由浏览器侧 `navZoneShape` 给出（sidebar / topbar），
+ * 用于区分「侧栏菜单树」与「顶栏部件区」—— 两者 DOM 同构但语义相反。
+ */
+function isTopbarContainer(item: RawNavItem): boolean {
+  return (item.containerKey ?? '').startsWith('topbar|');
 }
 
 /**
@@ -1646,9 +1729,17 @@ async function exploreNavTree(
     }
 
     if (item.expandable) {
+      // 点击前的导航快照（供「可展开项是否只是弹面板」的判定使用）
+      const navBeforeExpand = (await collectNavAll(page)).visible;
+      // ⚠ **落地信号必须含「iframe 地址变化」**（2026-10-29 真实 ruoyi 取证）：
+      //   tab-iframe 形态（ruoyi / OA）里，点击菜单后**主 frame URL 永远不变**
+      //   （始终是 /index），真正的落地体现在**子 iframe 的 src 变了**。
+      //   只看主 URL 会把「AI对话」（实测已切到 /ai/chat）误判成「没落地」⇒ 被误杀。
+      const framesBeforeExpand = await childFrameUrls(page);
       // 若当前 items 里已经包含该父菜单的子项，说明已展开，直接递归
       const visibleChildren = items.filter((c) => c.parentSelector === item.selector);
       let children: RawNavItem[];
+      let clickedToExpand = false;
       if (visibleChildren.length > 0) {
         children = visibleChildren;
       } else {
@@ -1661,12 +1752,63 @@ async function exploreNavTree(
         //   ⚠ 反过来做会退化：结构认领拿到的是**折叠态**的拼接文本 + 无 URL，
         //      实测 pure-admin 层级从 3 掉到 1、「未展开父项」从 0 涨到 7（回归）。
         children = await expandAndCollect(page, item, cfg, depth);
+        clickedToExpand = true;
         if (children.length === 0) {
           // 记录父菜单已展开，避免后续重复点击导致折叠
           state.visitedSelectors.add(item.selector);
           children = await collectHiddenKids(page, item);
         }
         for (const c of children) state.allItems.set(c.selector, c);
+      }
+      // ⚠ **可展开项点击后无落地且无换组 ⇒ 判定为 UI 部件并剔除**
+      //   （2026-10-29 真实 ruoyi 取证修复）
+      //
+      //   背景：顶栏的「消息铃铛」「用户名」等**也是可展开项**（点击弹出下拉面板），
+      //   走的是本分支 ⇒ **从不经过叶子分支的行为剔除判定** ⇒ 被原样留在树里
+      //   （实测 ruoyi：顶层多出「消息」「若依」两个部件；且「若依」的下拉触发
+      //   侧栏重渲染，被跨容器认领 ⇒ **整个侧栏菜单错挂到「若依」名下**）。
+      //
+      //   判据（行为维度，通用、零类名）：
+      //     · **顶层**项（depth===0）且点击后**没有落地**（页面没变）
+      //     · 且**其它导航容器内容未变**（不是「换组」）
+      //   ⇒ 只是弹了个面板 ⇒ UI 部件，剔除。
+      //   ⚠ **换组必须豁免**：OA 一级菜单点击后正是「换侧栏组」（URL 不变、内容变）
+      //     ⇒ 它是真一级菜单，不能剔。
+      if (depth === 0 && clickedToExpand && isTopbarContainer(item)) {
+        // ⚠⚠ **只对「顶层 + 顶栏容器」生效**（2026-10-29 真实 ruoyi 取证，两次踩坑后收敛）：
+        //   背景：顶栏的「消息铃铛」「用户名」等**也是可展开项**（点击弹出下拉面板），
+        //   走本分支 ⇒ **从不经过叶子分支的行为剔除判定** ⇒ 被原样留在树里
+        //   （实测 ruoyi：顶层多出「消息」「若依」两个部件；且「若依」的下拉触发侧栏重渲染，
+        //   被跨容器认领 ⇒ **整个侧栏菜单错挂到「若依」名下**）。
+        //
+        //   ⛔ **为什么限定「顶栏容器」**：
+        //     侧栏的可展开项（ruoyi「系统管理」）点击后是**同容器展开**——
+        //     主 URL 不变、iframe 不变、**可见项集合也不变**（子菜单折叠时不可见）
+        //     ⇒ 用任何「落地/换组」信号判定都会**误杀真一级菜单**
+        //     （实测曾把「系统管理/系统监控/系统工具」全杀光）。
+        //     而顶栏部件（消息/头像/全屏）**无论怎么点都不会产生导航** ⇒ 可安全剔除。
+        //   ⛔ **换组必须豁免**：OA 一级菜单就在顶栏容器里，点击后正是「换侧栏组」
+        //     （URL 不变、侧栏项集合整体变）⇒ 它是真一级菜单，不能剔。
+        const navAfterExpand = (await collectNavAll(page)).visible;
+        const framesAfterExpand = await childFrameUrls(page);
+        const switched = findSwitchedContainer(navBeforeExpand, navAfterExpand, item.containerKey);
+        const urlChanged = page.url() !== startUrl;
+        const iframeChanged =
+          framesBeforeExpand.length !== framesAfterExpand.length ||
+          framesBeforeExpand.some((u, i) => u !== framesAfterExpand[i]);
+        if (!urlChanged && !iframeChanged && !switched) {
+          console.warn(
+            `[explore] 顶栏可展开项点击后未落地且未换组（仅弹出面板），判定为 UI 部件并剔除: ${item.text}`,
+          );
+          state.deadSelectors.add(item.selector);
+          // ⚠⛔ **不连带剔除它展开出来的子项**（2026-10-29 真实 ruoyi 实测教训）：
+          //   「消息铃铛」的下拉里可能包含**真菜单**（如「全部消息」→ 功能页），
+          //   连带剔除会一并杀掉（实测 ruoyi：侧栏一级菜单「系统管理/系统监控/
+          //   系统工具/首页」被连带剔除 ⇒ 真一级菜单全部丢失）。
+          //   ⇒ 只剔除「部件本身」；它展开出的子项由各自的判定决定去留。
+          //   （宁可留一点噪声，也不杀真菜单 —— AGENTS.md HARD RULE #0）
+          continue;
+        }
       }
       if (children.length > 0) {
         await exploreNavTree(page, children, cfg, ctx, state, depth + 1, startUrl);
@@ -1863,8 +2005,23 @@ async function exploreNavTree(
       const isGroupSwitch =
         depth === 0 &&
         findSwitchedContainer(navBefore, navAfter, item.containerKey) !== undefined;
-      if (causal.length > 0 && !outcome.landed && !isGroupSwitch) {
-        // 未落地 + 没有换组 ⇒ 只是重渲染产生的零星变化 ⇒ UI 部件，剔除
+      // ⛔ **有真实导航目标 ⇒ 不按部件剔除**（2026-10-29 真实 ruoyi 取证修复）：
+      //   「未落地 + 未换组」这一信号**无法区分**下列两类：
+      //     · 真菜单项：href="/system/main"（首页）—— 点击后**本来就无需变化**
+      //       （已在该页），落地判定看不到差异 ⇒ 被误杀（实测「首页」丢失）；
+      //     · 顶栏部件：href="javascript:;"（全屏）—— 点击后什么都不发生。
+      //   区分点是**导航目标本身**：`#` / `javascript:` 开头 ⇒ 无导航目标（部件）；
+      //   其它真实路径 ⇒ 是真菜单（哪怕这次点击没有视觉变化）。
+      //   ⚠ 该判据只用于「**不剔除**」的兜底，绝不用来「认定菜单」——
+      //     否则部件也能靠 href 混进来。
+      const hasRealTarget = (() => {
+        if (!item.href) return false;
+        const h = item.href.trim();
+        if (!h || h === '#' || /^javascript:/i.test(h)) return false;
+        return true;
+      })();
+      if (causal.length > 0 && !outcome.landed && !isGroupSwitch && !hasRealTarget) {
+        // 未落地 + 没有换组 + 无真实导航目标 ⇒ 只是重渲染产生的零星变化 ⇒ UI 部件，剔除
         console.warn(
           `[explore] 点击未落地且未换组（仅零星重渲染变化），判定为 UI 部件并剔除: ${item.text}`,
         );
@@ -1894,6 +2051,30 @@ async function exploreNavTree(
       if (!outcome.landed) {
         // 自我验证：真菜单点击必然改变视图或揭示子菜单；两者皆无 → UI 控件（全屏/便签/头像等），
         // 从最终树中剔除（不写死具体控件名，靠行为判定）
+        //
+        // ⚠ **有真实导航目标 ⇒ 不按部件剔除**（2026-10-29 真实 ruoyi 取证修复）：
+        //   「首页」(href="/system/main") 点击后**页面本来就不变**（已在该页）⇒
+        //   落地判定看不到差异 ⇒ 被误杀（实测「首页」从树里消失）。
+        //   部件（全屏/便签/头像）的 href 是 `javascript:;` / `#` ⇒ **无导航目标**。
+        //   ⇒ 用「有无真实导航目标」区分这两类，通用且零类名。
+        //   ⚠ 只作为「不剔除」的兜底，绝不用来「认定菜单」。
+        const hrefRaw = item.href ? item.href.trim() : '';
+        const hasRealTarget =
+          !!hrefRaw && hrefRaw !== '#' && !/^javascript:/i.test(hrefRaw);
+        if (hasRealTarget) {
+          // 有真实导航目标 ⇒ 真菜单（哪怕本次点击没有视觉变化）
+          console.warn(
+            `[explore] 点击无落地但有真实导航目标（${hrefRaw}），判定为真菜单并保留: ${item.text}`,
+          );
+          state.verifiedSelectors.add(item.selector);
+          // 相对 href 按**探索起点页**解析为绝对 URL（与落地成功时同一口径）
+          try {
+            state.urlByKey.set(item.selector, new URL(hrefRaw, startUrl).toString());
+          } catch {
+            state.urlByKey.set(item.selector, hrefRaw);
+          }
+          continue;
+        }
         console.warn(`[explore] 点击无落地且无子菜单，判定为 UI 控件并剔除: ${item.text}`);
         state.deadSelectors.add(item.selector);
         continue;

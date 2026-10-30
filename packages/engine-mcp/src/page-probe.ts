@@ -827,6 +827,157 @@ function __tpExtractActions(excludeGlobalNav, doc, viewControlSource) {
       if (!t || !__tpViewControlSource) return false;
       return __tpViewControlSource.test(t);
     };
+    /**
+     * **表格「行内操作」列判定**（2026-10-29 真实 OA 取证新增）。
+     *
+     * ## 背景（用户实测反馈）
+     *   列表页「操作」列里的按钮（撤回 / 跟踪 / 查看…）**是真实功能点**，
+     *   但旧实现把**表格内所有元素**一刀切排除 ⇒ 这些按钮**完全采不到**。
+     *   真实 OA「我的流程」列表（50 行 × 10 列）里，操作列有「撤回」「跟踪」两个按钮，
+     *   用户明确要求必须采到。
+     *
+     * ## 为什么不能直接放开表格内元素
+     *   表格里还有**数据列链接**（如「流程名称」列每行一个链接，文字 = 该行数据）。
+     *   它们是**行数据**而不是**页面级功能点**（每行都不同、点进去是这条记录）。
+     *   ⇒ 需要一个能区分「操作列」与「数据列」的**通用**判据。
+     *
+     * ## 通用判据（结构 + 统计，零类名 / 零系统名 / 零文案清单）
+     *   区分「操作列」与「数据列」的**三个互补结构信号**（任一成立即判为操作列）：
+     *
+     *   **信号 A1 —— 格子里有多个动作**：
+     *     操作列的格子常含**多个**动作按钮（编辑 / 删除 / 更多操作）⇒ 该列至少一行
+     *     的格子里有 ≥2 个可交互元素。
+     *     数据列的格子通常只有**一个**链接 ⇒ A1 不成立。
+     *     · 实测真实 ruoyi「用户管理」：操作列某行有 3 个按钮 ⇒ A1 成立；
+     *       数据列（登录名称）每行 1 个链接 ⇒ A1 不成立。
+     *
+     *   **信号 A2 —— 动作文字 ≠ 整格文字**：
+     *     操作列里链接文字只是格子的一部分（格子 = 「编辑 删除 更多操作」），
+     *     数据列里链接文字**就是**整格文字。
+     *     · 实测真实 OA：操作列 A2=**true**；流程名称列 A2=**false**（50/50 行都相等）。
+     *
+     *   **信号 B —— 每行同一个动作**：
+     *     操作列每行的动作**完全相同**（每行都是「查看」/「撤回」）⇒ B 成立。
+     *     数据列每行的文字**各不相同**（开票申请/工时补录/请假申请…）⇒ B 不成立。
+     *     · 实测真实 OA：操作列 B=**true**（2 种文本 / 50 行）；
+     *       流程名称列 B=**false**（14 种文本 / 50 行）。
+     *
+     * ## 为什么用离散信号而不是「重复率阈值」
+     *   重复率（不同文本数 ÷ 行数）在真实数据里**无法一刀切**：
+     *     · OA 操作列 2/50 = 0.04     · OA 数据列 14/50 = 0.28
+     *     · 小表格操作列 2/3 = 0.67    · 小表格数据列 3/3 = 1.00
+     *   单一阈值要么漏掉小表格、要么误判大表格 ⇒ **不可用**。
+     *   信号 A1 / A2 / B 都是**离散判定**（个数 / 相等 / 全同），与行数无关 ⇒ 稳定。
+     *
+     * ## 判定为「操作列」的条件
+     *   **A1 成立** 或 **A2 成立** 或 **B 成立** ⇒ 判为操作列。
+     *   ⚠ **不设「有交互的行数 ≥ 2」的硬门槛**：
+     *     实测真实 ruoyi「用户管理」只有 2 行数据，其中仅 **1 行**有操作按钮
+     *     （另一行的操作入口不同）⇒ 硬门槛会把**真操作列**误杀。
+     *     按「宁可留噪声也不误杀真功能」的原则去掉硬门槛；
+     *     数据列靠 A1/A2/B **三个信号同时不成立**来排除（离散判定 ⇒ 依然稳）。
+     *   ⚠ 信号 B 在只有 1 行时**退化**（任何单链接都满足「文本全同」）⇒
+     *     故 B **额外要求 rowsWithAct ≥ 2**。
+     *
+     * ## 覆盖的表格形态（都是标准 HTML 结构，无框架假设）
+     *   · 普通 table/tbody/tr/td
+     *   · **表格被拆成 header/body 两个 table** 的形态（bootstrap-table 的 fixed-table-*：
+     *     实测 OA 的数据行在**另一个** table 里，其 thead 与主 table 的 thead **列序一致**）
+     *   · 固定列 / 虚拟滚动（对**每个** table 分别判定 ⇒ 多列表页也覆盖）
+     *   · 单元格内**嵌套子表格**（子表格元素不计入本格 ⇒ 互不干扰）
+     *
+     * ## 返回值
+     *   Set<Node>：被判为「行内操作」的可交互元素集合（其余表格内元素仍排除）。
+     */
+    const collectRowActionEls = () => {
+      const result = new Set();
+      try {
+        const ACT = 'a[href],button,[role="button"],input[type="button"],input[type="submit"],[onclick]';
+        /**
+         * 取单元格内的**直接**可交互元素（**不含嵌套子表格的元素**）——
+         * 否则子表格的动作会被算到父格的列统计里 ⇒ 两个表格互相干扰。
+         */
+        const directActs = (td) => {
+          const out = [];
+          const all = td.querySelectorAll(ACT);
+          for (let i = 0; i < all.length; i++) {
+            const el = all[i];
+            // 若该元素位于**嵌套的另一个 table** 内 ⇒ 属于那个子表格，不算本格
+            let nested = false;
+            let p = el.parentElement;
+            for (let d = 0; d < 6 && p && p !== td; d++) {
+              if (p.tagName === 'TABLE') { nested = true; break; }
+              p = p.parentElement;
+            }
+            if (!nested) out.push(el);
+          }
+          return out;
+        };
+        // ⚠ **对每个 table 分别判定** —— 页面可能有多个列表；
+        //   也不依赖「哪个 table 行数最多」（bootstrap-table fixed-header 形态下
+        //   表头与数据分属两个 table，数据行在后者 ⇒ 逐个判定天然覆盖）。
+        const tables = D.querySelectorAll('table');
+        for (let ti = 0; ti < tables.length; ti++) {
+          const rows = Array.from(tables[ti].querySelectorAll('tbody tr'));
+          // ⚠ **不设「行数 ≥ 2」门槛**：只有 1 行数据的表格里，
+          //   操作列按钮同样是真功能点（真实系统常见「搜索无结果」的单行表格）。
+          if (rows.length < 1) continue;
+          const maxCols = rows.reduce((m, tr) => Math.max(m, tr.children.length), 0);
+          for (let ci = 0; ci < maxCols; ci++) {
+            const ownTexts = [];
+            let rowsWithAct = 0;
+            let hasPartialText = false;   // 信号 A2：存在「元素文字 ≠ 整格文字」的行
+            let hasMultiAct = false;      // 信号 A1：存在「格子里有 ≥2 个动作」的行
+            const els = [];
+            for (let ri = 0; ri < rows.length; ri++) {
+              const td = rows[ri].children[ci];
+              if (!td) continue;
+              const cellText = (td.textContent || '').replace(/\\s+/g, ' ').trim();
+              const acts = directActs(td);
+              if (!acts.length) continue;
+              rowsWithAct++;
+              // 信号 A1：同一格里多个动作（编辑 / 删除 / 更多操作）
+              if (acts.length >= 2) hasMultiAct = true;
+              for (let ai = 0; ai < acts.length; ai++) {
+                const el = acts[ai];
+                const own = Array.from(el.childNodes)
+                  .filter((n) => n.nodeType === 3)
+                  .map((n) => n.textContent || '')
+                  .join('')
+                  .replace(/\\s+/g, ' ')
+                  .trim();
+                if (own) ownTexts.push(own);
+                els.push(el);
+                if (own && own !== cellText) hasPartialText = true;
+              }
+            }
+            if (rowsWithAct < 1) continue;
+            // **信号 B**：该列每行的动作文字**完全相同**（每行都是同一个动作）
+            //   ⚠ 只有 1 行时该信号退化（任何单链接都满足「文本全同」）⇒ 额外要求 ≥2 行。
+            const distinct = new Set(ownTexts);
+            const sameEveryRow =
+              rowsWithAct >= 2 && distinct.size === 1 && ownTexts.length >= rowsWithAct;
+            // **信号 A1 / A2 / B 任一成立** ⇒ 判为「操作列」
+            if (!hasMultiAct && !hasPartialText && !sameEveryRow) continue;
+            for (let ei = 0; ei < els.length; ei++) result.add(els[ei]);
+          }
+        }
+      } catch (e) { /* ignore */ }
+      return result;
+    };
+    /** 判为「行内操作」的元素集合（表格内可交互元素白名单） */
+    const rowActionEls = collectRowActionEls();
+    /**
+     * **表格内元素排除**（结构判据，零类名）：
+     *   表头/表体/数据行内的链与按钮**随每行数据重复**，不是页面级功能点；
+     *   **例外**：被判定为「操作列」的行内按钮（撤回/跟踪/查看…）**是真实功能点**，
+     *   用户明确要求必须采集（2026-10-29 实测反馈）。
+     */
+    const inTableButNotRowAction = (el) => {
+      if (!el.closest) return false;
+      if (!el.closest('table, thead, tbody, tfoot')) return false;
+      return !rowActionEls.has(el);
+    };
     const out = [];
     const seen = new Set();
     for (const h of D.querySelectorAll(SEL)) {
@@ -846,8 +997,10 @@ function __tpExtractActions(excludeGlobalNav, doc, viewControlSource) {
       // 页脚区域排除（标准语义）：版权/品牌/协议链接是全局构件，不是页面功能点
       if (inFooter(h)) continue;
       // 表格内元素排除（结构判据，零类名）：表头/表体/数据行内的链与按钮是
-      // **随每行数据重复**的操作，不是页面级功能点。表格外的工具栏照常采集。
-      if (h.closest('table, thead, tbody, tfoot')) continue;
+      // **随每行数据重复**的操作，不是页面级功能点。
+      // ⚠ **例外**：被判为「操作列」的行内按钮（撤回/跟踪/查看…）**是真实功能点**，
+      //   必须采集（2026-10-29 用户实测反馈：「列表的操作列 按钮未采集齐全」）。
+      if (inTableButNotRowAction(h)) continue;
       const role = h.getAttribute('role') || '';
       const clsLower = String(h.getAttribute('class') || '').toLowerCase();
       // 分页控件排除（结构语义 + 文本形态，零类名）：页码/首尾页/上下页/跳转条是翻页。
@@ -980,6 +1133,19 @@ function __tpExtractActions(excludeGlobalNav, doc, viewControlSource) {
       }
       const key = uniqueSel + '|' + text;
       if (seen.has(key)) continue;
+      // ⚠⚠ **行内操作按钮按「文本」去重**（2026-10-29 用户实测反馈新增）：
+      //   操作列的同一个动作（撤回/跟踪/查看…）在**每一行都重复**
+      //   （真实 OA：50 行 × 2 个动作 = 100 个同文本元素）。
+      //   若按 selector 去重 ⇒ 产出 **100 条同名功能点** ⇒ 功能点表被灌水。
+      //   ⇒ 行内操作按钮**按文本合并成一条**（selector 指向**第一行**的实例，
+      //      用例阶段照样能定位到并点击）。
+      //   ⚠ 只对**行内操作**按钮生效；表格外的工具栏按钮仍按 selector 去重
+      //     （同名不同位置的按钮是两个不同功能点，如两个「新增」）。
+      if (rowActionEls.has(h)) {
+        const rowKey = 'rowAction|' + text;
+        if (seen.has(rowKey)) continue;
+        seen.add(rowKey);
+      }
       seen.add(key);
       out.push({ text: text, selector: uniqueSel, tag: tag, href: tag === 'a' ? (h.getAttribute('href') || '') : '' });
     }
