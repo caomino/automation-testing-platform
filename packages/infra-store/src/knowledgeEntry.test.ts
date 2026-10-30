@@ -8,7 +8,10 @@
  * 正解：系统级条目以 system_id 为准，project_id 只是伴随信息 ⇒ 可独立定位。
  */
 import { describe, expect, it } from 'vitest';
-import { createStore } from '../index.js';
+// ⚠ 2026-10-30：本文件位于 `src/` 下，实现同在 `src/index.ts` ⇒ 相对路径应为 './index.js'。
+//   旧写法 '../index.js' 指向 `packages/infra-store/index.js`（不存在）
+//   ⇒ `tsc` 报 TS2307 ⇒ **infra-store 的 build 失败、dist 不更新**（阻塞产物重建）。
+import { createStore } from './index.js';
 
 describe('知识库条目定位', () => {
   it('系统级条目按 systemId 直接定位（不依赖系统是否归属项目）', async () => {
