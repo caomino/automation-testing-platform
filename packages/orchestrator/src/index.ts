@@ -1519,6 +1519,19 @@ export class PipelineOrchestrator {
         const output = await stageExplore.run(finalInput as ExploreInput, engine, {
           ...(exploreAi ? { ai: exploreAi } : {}),
         });
+        // ⛔ 2026-10-30 真机取证修正：**独立浏览器分支探索后必须回写 storageState**。
+        //   真实事故（OA，会话互踢的另一半）：
+        //     ① 接管浏览器随后端进程重启丢失 ⇒ explore 回落「独立浏览器 + storageState 恢复」
+        //        ⇒ 这一步会与系统**建立一个新的服务端会话**（同账号单会话 ⇒ 顶掉旧会话）；
+        //     ② 但**旧的 storageState 没有被更新**（`persistStorageStateFromEngine` 只在
+        //        接管浏览器分支调用）⇒ 随后的 case 阶段仍注入**已作废的 cookie**
+        //        ⇒ 落到登录页 ⇒ 「侧车浏览器未登录」⇒ 全量 needs_review。
+        //   正解：独立浏览器探索结束后也把它当前的 storageState 落盘
+        //   ⇒ 后续 case 阶段注入的是**本次探索刚建立的、有效的**会话。
+        //   ⚠ 判据是**数据事实**（浏览器当前 storageState），零系统指纹。
+        if (systemId && engine && !getTakeoverEngine(systemId)) {
+          await this.persistStorageStateFromEngine(systemId);
+        }
         this.logger.info('orchestrator', `runStage: explore finished: nodes=${output.moduleTree.length}`);
         return output;
       }
