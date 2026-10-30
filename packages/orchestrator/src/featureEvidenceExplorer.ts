@@ -978,30 +978,50 @@ async function hasVisibleText(engine: McpEngine, label: string): Promise<boolean
     //   ⇒ MCP 侧车进入异常态 ⇒ 后续所有调用全灭（实测 13/13 全灭）。
     //   正解：用 **innerText**（一次调用；且 innerText 只含**已渲染**文本，
     //   天然排除 display:none 的菜单项 ⇒ 与「可见」语义一致），零强制布局。
+    // ⚠ 2026-10-30 真机取证修正：**「可见」必须按「元素级文本 + 可见性」判定，不能用 body.innerText**。
+    //   真实事故（OA）：侧栏菜单项是 `LI.treeview`，其**文本不在 body.innerText 里**
+    //   （实测主文档 innerText 仅 80 字符：「JFT 导航切换 10 首页 Copyright …」），
+    //   但按元素 textContent 能精确匹配到「行政管理 / 我的办公」。
+    //   ⇒ innerText 判据恒为 false ⇒ 「下一段是否已可见」永远判否
+    //   ⇒ 逐级点击退化成「每次都从第一段点起」⇒ 切换式菜单被点成**收起**
+    //   ⇒ 后续段再也点不到 ⇒ 18 个真实页面功能点全灭（只有顶栏部件被采到）。
+    //   正解：在**顶层文档 + 可见同源 iframe** 内找「文本匹配且可见」的元素
+    //   （可见性用 offsetParent 判定，**不触发强制重排**，避免 evaluate 超时）。
     const hit = await engine.evaluate((text: string): number => {
       const g = globalThis as any;
-      // 同源时优先顶层文档：菜单在主文档，而 evaluate 可能落在功能页 iframe 内。
-      let doc: any = g.document;
+      const docs: any[] = [];
+      const pushDoc = (d: any): void => {
+        if (d && d.body && !docs.some((x) => x === d)) docs.push(d);
+      };
+      try { pushDoc(g.document); } catch { /* ignore */ }
       try {
         const topDoc = g.top && g.top.document;
-        if (topDoc) doc = topDoc;
-      } catch { /* 跨源：保持当前文档 */ }
-      if (!doc) return 0;
+        if (topDoc) {
+          pushDoc(topDoc);
+          for (const f of Array.from(topDoc.querySelectorAll('iframe')) as any[]) {
+            const r = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
+            if (!r || r.width === 0 || r.height === 0) continue;
+            try { pushDoc(f.contentDocument); } catch { /* 跨源 */ }
+          }
+        }
+      } catch { /* 跨源 */ }
       const norm = (s: string): string => (s || '').replace(/\s+/g, '');
+      const want = norm(text);
+      if (!want) return 0;
       let n = 0;
-      const countIn = (d: any): void => {
-        const body = d && d.body;
-        if (!body) return;
-        const t = norm(body.innerText || '');
-        if (t && t.includes(text)) n += 1;
-      };
-      countIn(doc);
-      for (const f of Array.from(doc.querySelectorAll('iframe')) as any[]) {
-        const r = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
-        if (!r || r.width === 0 || r.height === 0) continue;
-        let idoc: any = null;
-        try { idoc = f.contentDocument; } catch { continue; }
-        if (idoc && idoc.body) countIn(idoc);
+      for (const d of docs) {
+        const nodes = Array.from(d.querySelectorAll('a, li, span, div, p, button, label, [role="menuitem"], [role="tab"]')) as any[];
+        for (const el of nodes) {
+          // 自身文本（含后代）匹配 —— 与「按文本精确匹配定位点击」用的是同一口径
+          const t = norm(el.textContent || '');
+          if (!t || t !== want) continue;
+          // 可见性：offsetParent 非空（不触发重排）
+          if (el.offsetParent === null) continue;
+          const st = d.defaultView ? d.defaultView.getComputedStyle(el) : null;
+          if (st && (st.display === 'none' || st.visibility === 'hidden')) continue;
+          n += 1;
+          break;
+        }
       }
       return n;
     }, want);
