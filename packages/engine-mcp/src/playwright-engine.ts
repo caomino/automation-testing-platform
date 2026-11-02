@@ -1432,29 +1432,18 @@ export class PlaywrightEngine implements CaptureEngine {
   }
 
   /** 注入复用会话：将门户会话的 cookies/tokens 应用到当前上下文，实现跨子系统复用 */
-  async applySession(
-    state: { cookies: string[]; headers?: Record<string, string>; tokens?: string[] },
-    /** 目标系统 URL：用它推导 cookie 的 path（**关键**，见下方说明） */
-    targetUrl?: string,
-  ): Promise<void> {
+  async applySession(state: { cookies: string[]; headers?: Record<string, string>; tokens?: string[] }): Promise<void> {
     const page = this.currentPage();
     const currentUrl = page.url();
     // Playwright addCookies 要求合法 http(s) 页面上下文；about:blank 注入会抛异常
     if (!/^https?:\/\//i.test(currentUrl)) {
       throw new Error(`applySession 需先导航到 http(s) 页面（当前: ${currentUrl || 'about:blank'}）`);
     }
-    // ⚠⚠ **cookie 的 url 必须用「目标系统 URL」，不能用当前页 URL**（2026-10-30 真实 OA 取证）：
-    //   未带 cookie 的首次导航会被服务端 **302 到登录页** ⇒ 当前页变成 `/bpms/login`
-    //   ⇒ 若用当前页设 cookie，cookie 的 path 被定为 `/bpms/login`
-    //   ⇒ 对真正的目标页 `/bpms/index` **不生效** ⇒ 再次导航仍被弹回登录页
-    //   ⇒ 判定「未登录」⇒ 探索被拒绝（实测 loggedIn=false, method=anonymous）。
-    //   ⇒ 用目标 URL 设 cookie ⇒ path 落在目标路径上 ⇒ 会话生效。
-    const cookieBase = targetUrl && /^https?:\/\//i.test(targetUrl) ? targetUrl : currentUrl;
     const cookies = state.cookies.map((c) => {
       const idx = c.indexOf('=');
       const name = idx >= 0 ? c.slice(0, idx) : c;
       const value = idx >= 0 ? c.slice(idx + 1) : '';
-      return { name, value, url: cookieBase };
+      return { name, value, url: currentUrl };
     });
     if (cookies.length) await page.context().addCookies(cookies);
     if (state.tokens?.length) {
@@ -1610,14 +1599,11 @@ export class PlaywrightEngine implements CaptureEngine {
     if (sessionState?.cookies?.length || sessionState?.tokens?.length) {
       console.log(`[engine] 检测到登录表单，尝试应用保存的会话（${sessionState.cookies?.length ?? 0} cookies）`);
       try {
-        await this.applySession(
-          {
-            cookies: sessionState.cookies || [],
-            headers: sessionState.headers || {},
-            tokens: sessionState.tokens || [],
-          },
-          url, // ⚠ 用目标 URL 推导 cookie path（否则会话对目标页不生效）
-        );
+        await this.applySession({
+          cookies: sessionState.cookies || [],
+          headers: sessionState.headers || {},
+          tokens: sessionState.tokens || [],
+        });
         // 应用会话后重新导航以刷新页面状态
         await this.navigate(url);
         const stillHasForm = await this.hasLoginForm();

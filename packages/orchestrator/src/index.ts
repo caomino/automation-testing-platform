@@ -649,7 +649,7 @@ export class PipelineOrchestrator {
     const extractNoun = (text: string): string | undefined => {
       const cleaned = (text || '')
         .replace(/查询|新增|添加|创建|新建|修改|编辑|删除|批量|导出|导入|重置|刷新|查看|详情|分配|生成|下载|复制|同步|清理|清空|获取|列表|记录|保存|提交|立即执行|预览|监控/gi, '')
-        .replace(/[()（）[\]\s]/g, '');
+        .replace(/[()（）\[\]\s]/g, '');
       if (cleaned.length < 2) return undefined;
       // 优先 2 字核心词，避免过长串匹配不到子菜单
       return cleaned.slice(0, 2);
@@ -989,22 +989,9 @@ export class PipelineOrchestrator {
         await engine.launch();
 
         // 尝试复用会话（如果 login 没有返回有效会话，尝试从 Store 获取）
-        //
-        // ⚠⚠ **「没有可用凭据」也要回退**（2026-11-02 真实 OA 取证修复）：
-        //   login 阶段返回的 sessionHandle 可能是「**未过期但没有任何凭据**」
-        //   （前端传的 `system.sessionState.cookies` 对 SPA/Token 形态常为空）
-        //   ⇒ 原条件只看 expiresAt ⇒ 不回退 ⇒ 后面「注入会话」因无凭据而跳过
-        //   ⇒ 浏览器落到登录页 ⇒ 探索被直接拒绝（实测日志：「[未登录] 当前页面是登录页」）。
-        //   ⇒ 通用口径：**没有可用凭据（cookies/headers/tokens 都空）⇒ 用已持久化的会话**。
-        const hasCreds = (h?: { cookies?: string[]; headers?: Record<string, string>; tokens?: string[] }): boolean =>
-          !!h && (!!h.cookies?.length || !!h.headers || !!h.tokens?.length);
-        if (!sessionToUse || sessionToUse.expiresAt < Date.now() || !hasCreds(sessionToUse)) {
+        if (!sessionToUse || sessionToUse.expiresAt < Date.now()) {
           const storedSession = await this.tryReuseSession(input.login.systemId);
-          if (storedSession && hasCreds(storedSession)) {
-            this.logger.info(
-              'orchestrator',
-              `runStage: explore 会话回退：使用后端已持久化的会话（${storedSession.cookies?.length ?? 0} cookies）`,
-            );
+          if (storedSession) {
             sessionToUse = storedSession;
           }
         }
@@ -1434,32 +1421,6 @@ export class PipelineOrchestrator {
         const rawInput = input as Record<string, any>;
         const systemId: string = rawInput.sessionHandle?.systemId ?? rawInput.systemId ?? rawInput.subsystemId;
         const exploreAi = this.buildExploreAi(rawInput.aiConfig);
-
-        // ⚠⚠ **会话回退**（2026-11-02 真实 OA 取证修复）：
-        //   前端「开始/继续探索」传的是 `system.sessionState?.cookies`，而
-        //   **SPA / Token 形态的登录态常落在 localStorage** ⇒ 前端 cookies 往往为空
-        //   ⇒ 后端 applySession 注入不到任何内容 ⇒ 浏览器落到登录页
-        //   ⇒ 探索被直接拒绝（实测日志：「[未登录] 当前页面是登录页 → 拒绝探索」）。
-        //   ⇒ **传入会话没有 cookie 时，回退到后端已持久化的会话**（login stage 存过）。
-        //   ⚠ 通用口径（不针对任何系统）：「有持久化会话就用它」。
-        if (systemId && !(rawInput.sessionHandle?.cookies?.length)) {
-          const stored = await this.tryReuseSession(systemId);
-          if (stored?.cookies?.length) {
-            finalInput = {
-              ...rawInput,
-              sessionHandle: {
-                ...rawInput.sessionHandle,
-                cookies: stored.cookies,
-                headers: { ...(stored.headers ?? {}), ...(rawInput.sessionHandle?.headers ?? {}) },
-                tokens: stored.tokens?.length ? stored.tokens : rawInput.sessionHandle?.tokens,
-              },
-            };
-            this.logger.info(
-              'orchestrator',
-              `runStage: explore 会话回退：使用后端已持久化的会话（${stored.cookies.length} cookies）`,
-            );
-          }
-        }
 
         // ===== 第一优先级：复用登录阶段的人工接管浏览器（会话随浏览器存活） =====
         const takeoverEngine = systemId ? getTakeoverEngine(systemId) : undefined;
