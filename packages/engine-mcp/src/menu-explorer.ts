@@ -322,6 +322,35 @@ export function collectNavFn(args: {
   }
 
   /**
+   * 元素是否位于某个 **sidebar 形态的祖先**内（通用几何判据，零类名）。
+   *
+   * 背景（2026-11-02 真实 OA 取证）：OA 各一级菜单对应的侧栏组**项数不等**
+   * （行政管理/财务管理 = 7 项，**项目管理 = 2 项、客户管理 = 1 项**）。
+   * 若「菜单列表」一律要求「成组（≥2 项）」⇒ **小组组永远进不了采集** ⇒
+   * 点击该一级菜单时「侧栏容器整体消失」⇒ 换组信号丢失 ⇒ 一级菜单被误剔。
+   * ⇒ 侧栏形态的列表**允许只有 1 项**（侧栏已由几何确认为导航区）。
+   */
+  function isInsideSidebarZone(el: Element): boolean {
+    let p: Element | null = el.parentElement;
+    for (let d = 0; p && p !== document.body && d < 8; d++) {
+      const pr = (p as HTMLElement).getBoundingClientRect();
+      if (pr.width > 0 && pr.height > 0) {
+        const huggingSide = pr.left <= vw * edgeRatio || pr.right >= vw * (1 - edgeRatio);
+        if (
+          huggingSide &&
+          pr.width <= vw * sidebarMaxWRatio &&
+          pr.height >= vh * sidebarMinHRatio &&
+          (pr.top <= vh * edgeRatio || pr.bottom >= vh * (1 - edgeRatio))
+        ) {
+          return true;
+        }
+      }
+      p = p.parentElement;
+    }
+    return false;
+  }
+
+  /**
    * 浮层排除（通用结构判据）：菜单项位于文档流内；下拉/弹层/气泡面板是 `position:absolute` 的浮层。
    * 实测：ruoyi 顶栏「消息」的下拉面板项（通知/公告/全部已读）会被误当子菜单。
    * 只判 `absolute`，**不判 `fixed`** —— 固定侧栏常用 `fixed`，判它会误杀真菜单。
@@ -369,20 +398,86 @@ export function collectNavFn(args: {
   //   所以这里写 TS 标注是安全的；但**不能写运行时才有的语法**（如 `with`，严格模式下非法）。
   const inMenuStructure = (el: Element): boolean => {
     try {
-      // ⛔ **只认「列表结构」，不认裸 nav**（2026-10-29 真实系统取证）：
-      //   nav 是**导航外壳**（容器），不是菜单列表。把它当菜单结构 ⇒ 外壳里
-      //   **散落的部件控件**会被当成菜单项采集：
-      //     · OA 顶栏折叠开关（a[href="#"]，文案「导航切换」）→ 被当顶层菜单项；
-      //     · ruoyi 顶栏折叠开关（a[href="javascript:;"]，title「收起菜单」）→ 同上。
-      //   真机取证（两侧真实 DOM）：
-      //     · OA 一级菜单在 ul#topMenu（列表结构内）⇒ 保留 ✓
-      //     · ruoyi 侧栏菜单在 ul（列表结构内）⇒ 保留 ✓
-      //     · 两侧的折叠开关都**只在 nav 外壳内、不在任何列表结构内** ⇒ 剔除 ✓
-      //   ⇒ 裸 nav 不再作为菜单结构（它仍是几何上的导航区容器，见 navZoneShape）。
-      return !!el.closest(menuListSel);
+      // ⛔ **只认「成组的列表结构」，不认裸 nav、不认「只有它自己」的列表**：
+      //   nav 是**导航外壳**（容器），不是菜单列表 ⇒ 外壳里散落的部件控件会被当菜单项采集：
+      //     · OA 顶栏折叠开关（a[href="#"]，文案「导航切换」）
+      //     · ruoyi 顶栏折叠开关（a[href="javascript:;"]，title「收起菜单」）
+      //
+      //   ⚠⚠ **必须「逐级向上找『含 ≥2 个可点项』的列表祖先」**（2026-11-02 真实 OA 取证）：
+      //   真实事故：OA 折叠开关**不在任何列表内**（裸挂在 nav 下）⇒ 旧判据已能剔除；
+      //   但真实形态还有另一种：**折叠开关被包在一个「只有它自己 1 项」的 ul 里**
+      //   （实测：OA 顶栏那个只含 1 个控件的外壳 ul）⇒ 旧判据（只看「最近列表祖先存在」）
+      //   会把它放行 ⇒ 它被采集并**点击** ⇒ 侧栏被折叠（205→50px，项在 DOM 但点不到）
+      //   ⇒ 后续所有菜单点不到 ⇒ 一级菜单只剩 3 个、侧栏层级塌缩。
+      //
+      //   判据（**纯结构**，零类名、零文案）：
+      //     · 向上逐级找最近的**列表结构祖先**（ul/li/role=menu|tree|tablist|group|menubar）；
+      //     · 该祖先内的**可点项数 ≥ 2** ⇒ 它是一个**成组的菜单列表** ⇒ 收；
+      //     · 找不到这样的祖先 ⇒ 该项只是**外壳里散落的控件**（或独占一个列表）⇒ 不收。
+      //
+      //   ⚠ **为什么必须逐级向上找、不能只看最近的 li**：
+      //     `querySelectorAll` **不含元素自身** ⇒ 项自己的那个 `li` 里通常只有它自己（n=1）
+      //     ⇒ 直接用 `closest()` 会把**真菜单**也判成「不成组」（ruoyi 侧栏项即如此）。
+      //   ⚠ **为什么 ≥2 而不是 ≥3**：ruoyi 顶栏部件区 `ul` 里 3 项（消息/全屏/锁屏）⇒ ≥2 成立
+      //     ⇒ 「消息」不被误杀；OA 折叠开关所在 `ul` 仅 1 项 ⇒ 被剔除 ✓。
+      //     ⚠ 不能用「文本相似度/类名/文案」—— ruoyi 真菜单「系统管理」href 就是 `#`
+      //       （HARD RULE #0：按 href 排除会误杀真菜单，已踩 4 次）。
+      // ⚠ **侧栏形态的列表允许只有 1 项**（2026-11-02 真实 OA 取证）：
+      //   OA 一级菜单对应的侧栏组项数不等（7 / 7 / 7 / **2** / **1**）⇒
+      //   若一律要求「成组（≥2 叶子项）」⇒ **小组组永远采集不到**
+      //   ⇒ 点击该一级菜单时侧栏容器整体消失 ⇒ 换组信号丢失 ⇒ 一级菜单被误剔。
+      //   ⇒ 侧栏已由**几何**（贴边 + 窄 + 贯穿）确认为导航区 ⇒ 其内容不必再满足「成组」。
+      if (layoutAvailable && isInsideSidebarZone(el)) return true;
+      let node: Element | null = el.parentElement;
+      let guard = 0;
+      while (node && node.tagName !== 'BODY' && guard < 12) {
+        const isList =
+          typeof node.matches === 'function' ? node.matches(menuListSel) : false;
+        if (isList) {
+          if (countLeafItems(node) >= 2) return true;
+        }
+        node = node.parentElement;
+        guard++;
+      }
+      return false;
     } catch {
       return false;
     }
+  };
+  /**
+   * 统计容器内的**叶子可点项**数量（不含 `li` 这类包含子项的容器元素）。
+   *
+   * ⚠⚠ **必须数「叶子项」，不能数所有匹配项**（2026-11-02 真实 OA 取证）：
+   *   `itemSel` 同时含 `li` **和** `a[href]` ⇒ 一个 `<li><a>…</a></li>` 会被**数成 2**
+   *   （li + a）⇒ 「只含 1 项的 ul」实际计数是 2 ⇒ 「成组」门槛失效
+   *   ⇒ 外壳里的散落控件（折叠开关）被放行。
+   *   ⇒ 正确口径：**只数不含其它可点项的元素**（叶子项）—— li 是 a 的容器 ⇒ 排除。
+   *
+   * ⚠ 实现约束：`collectNavFn` 会被 `toString()` 注入浏览器执行 ⇒
+   *   本函数必须是**自包含**的（不引用模块级变量），且**不能定义在另一个函数体内**
+   *   （嵌套声明在序列化边界上不可靠 —— 实测会导致采集整块失效）。
+   */
+  const countLeafItems = (root: Element): number => {
+    const all = Array.from(root.querySelectorAll(itemSel));
+    let n = 0;
+    for (const it of all) {
+      // 「叶子项」= 自身**不包含**其它可点项（li 是 a 的容器 ⇒ li 不算）
+      let hasChild = false;
+      for (const c of all) {
+        if (c === it) continue;
+        let q: Element | null = c.parentElement;
+        while (q && q !== root) {
+          if (q === it) {
+            hasChild = true;
+            break;
+          }
+          q = q.parentElement;
+        }
+        if (hasChild) break;
+      }
+      if (!hasChild) n++;
+    }
+    return n;
   };
   const hasRealNavTarget = (el: Element): boolean => {
     try {
@@ -419,10 +514,24 @@ export function collectNavFn(args: {
   //    「侧栏二三级菜单」与「顶栏部件条」，避免把顶栏部件误挂成侧栏菜单的子级。
   const hostCandidates: Array<{ el: Element; zone: 'sidebar' | 'topbar' | null }> = [];
   for (const [el, n] of itemCount) {
-    if (n < minItemsPerContainer) continue;
     if (el === document.body || el.tagName === 'HTML') continue;
     const zone = layoutAvailable ? navZoneShape(el) : null;
     if (layoutAvailable && !zone) continue;
+    // ⚠⚠ **容器门槛按「形态」分别设定**（2026-11-02 真实 OA 取证修复）：
+    //   · **侧栏形态：允许只有 1 个可点项**。
+    //     真实事故：OA 各一级菜单对应的侧栏组**项数不等** ——
+    //       行政管理/财务管理/我的办公 = 7 项，**项目管理 = 2 项、客户管理 = 1 项**；
+    //       低于成组阈值(3) ⇒ **小组组压根不出现在采集结果里**
+    //       ⇒ 点击该一级菜单时「侧栏容器整体消失」（旧组没了、新组没出现）
+    //       ⇒ 换组信号丢失 ⇒ **一级菜单被误判成 UI 部件剔除**
+    //       ⇒ 其侧栏项**平铺到顶层**（层级塌缩）。
+    //     容器门槛的用途是**排除内容区/零散 ul**；而**侧栏形态**已由几何判据
+    //     （贴边 + 窄 + 贯穿）确认 ⇒ 不应再叠加项数门槛。
+    //   · **顶栏形态：仍要求成组**（≥ minItemsPerContainer）
+    //     ⇒ 顶栏里只含 1 个控件的零散 ul（如折叠开关所在的外壳 ul）不会成为容器
+    //       ⇒ 不会把外壳控件当成菜单列表。
+    const minItemsForZone = zone === 'sidebar' ? 1 : minItemsPerContainer;
+    if (n < minItemsForZone) continue;
     hostCandidates.push({ el, zone });
   }
   // 3) 祖孙去重：同一批项被祖孙两级同时框住时，保留结构更具体（更深）的那个
@@ -472,6 +581,28 @@ export function collectNavFn(args: {
       const html = el as HTMLElement;
       const hasNestedItem = allEls.some((c) => c !== el && el.contains(c));
       if (hasNestedItem && !html.getAttribute('href') && !html.querySelector('ul, ol, [role="menu"]')) {
+        continue;
+      }
+      // ⚠⚠⚠ **散落控件不采集 ⇒ 永不点击**（2026-11-02 真实 OA 取证修复，回归锁 collect-part-shield.test.ts）：
+      //   真实事故：OA 顶栏折叠开关（`a[href="#"]`，文案「导航切换」）**直接挂在 nav 外壳下、
+      //   不在任何列表结构内** ⇒ 旧实现里 `inMenuStructure` 只用于**统计容器**，
+      //   真正采集走 `container.querySelectorAll(itemSel)`（**无结构过滤**）
+      //   ⇒ 折叠开关被采进来并**点击** ⇒ 侧栏被折叠（205 → 50px，项在 DOM 但点不到）
+      //   ⇒ 后续所有菜单点不到 ⇒ **一级菜单只拿到 3 个**（要求 5 个）且侧栏层级塌缩。
+      //   ⇒ 此类控件有**不可逆副作用**（折叠开关污染全部后续采集、锁屏冻结会话）
+      //   ⇒ 「点了再补救」不成立 ⇒ 必须在**采集阶段**就挡住。
+      //
+      //   判据（**纯结构**，零类名、零文案、零系统名）：
+      //     · 非 li 的候选（a[href] / role=…）必须**落在某个列表结构内**
+      //       （ul / li / role=menu|tree|tablist|group|menubar），
+      //       **或**拥有**真实导航目标**（href 为 http(s)/相对路径）⇒ 才算菜单项；
+      //     · 否则它是**导航外壳里散落的控件** ⇒ 不是菜单项 ⇒ 不采集。
+      //   ⚠ 为什么不能用「href 是锚点」排除：ruoyi 的**真菜单**「系统管理」href 就是 `#`
+      //     ⇒ 按 href 排除会**误杀真菜单**（HARD RULE #0，已踩 4 次）。
+      //   ⚠ 为什么不能要求「成组列表结构内」：ruoyi 顶栏「消息」所在列表项数少
+      //     ⇒ 会**误杀**（实测）⇒ 只要求「落在某个列表结构内」（最保守口径）。
+      //   ⚠ li 本身即列表项（`li` 在 menuListSel 内）⇒ 天然满足，无需单独判。
+      if (el.tagName !== 'LI' && !inMenuStructure(el) && !hasRealNavTarget(el)) {
         continue;
       }
       // 说明（HARD RULE #0）：此处**不再有**「噪声区 / 内容区」类名黑名单。
@@ -1274,6 +1405,42 @@ async function safeClick(
   // 点击前的 frame 快照 —— 供「就地采集」定位承载内容的 frame（主 frame vs 新建的 tab iframe）
   const frameSnapshot = { mainUrlBefore: mainBefore, childUrlsBefore: framesBefore };
 
+  // ⚠⚠ **落地判定必须忽略「纯锚点变化」**（2026-11-02 真实 OA 取证修复）：
+  //   项目既定口径（`docs/首次探索模块-开发规范.md` §5 行为维度 + 项目记忆）：
+  //   「**`#` 锚点变化不算落地**」。
+  //   真实事故：OA 顶栏「全屏显示」href="#" ⇒ 点击后 URL 变成 `…/bpms/index#`
+  //   ⇒ 只看「URL 变了」会判定**落地** ⇒ 部件被当成真页面留下（进树）。
+  //   ⇒ 落地只看**路径/查询串**是否变化；纯 hash 变化（`#` 或 `#xxx`）不算。
+  //   ⚠ 注意：不能反过来「href 是锚点就排除该菜单」——ruoyi 真菜单「系统管理」href 就是 `#`
+  //     ⇒ 那样会**误杀真菜单**（HARD RULE #0）。此处只改**落地判定**，不改**采集/层级**。
+  // ⚠⚠ **落地判定必须排除「仅追加空锚点」**（2026-11-02 真实 OA 取证修复）：
+  //   项目既定口径（`docs/首次探索模块-开发规范.md` §5 行为维度 + 项目记忆）：
+  //   「**`#` 锚点变化不算落地**」。
+  //   真实事故：OA 顶栏「全屏显示」href="#" ⇒ 点击后 URL 变成 `…/bpms/index#`
+  //   ⇒ 只看「URL 变了」会判定**落地** ⇒ 部件被当成真页面留下（进树）。
+  //
+  //   ⚠⚠ **口径必须窄**（否则 hash 路由系统全灭 —— 本轮实测踩过）：
+  //     · 路径/查询串变了 ⇒ **真导航** ⇒ 落地 ✓
+  //     · 路径没变、hash **非空**（如 `#/system/user`）⇒ **hash 路由** ⇒ 落地 ✓
+  //     · 路径没变、hash 变成**空**（`…/index` → `…/index#`）⇒ 只是追加了空锚点
+  //       ⇒ **不是导航** ⇒ 不算落地 ✓
+  //   ⇒ 判据：`路径未变 && 新 hash 为空` ⇒ 不落地；其余按原逻辑。
+  //   ⚠ 注意：不能反过来「href 是锚点就排除该菜单」——ruoyi 真菜单「系统管理」href 就是 `#`
+  //     ⇒ 那样会**误杀真菜单**（HARD RULE #0，已踩 4 次）。此处只改**落地判定**。
+  const stripHash = (u: string): string => {
+    const h = u.indexOf('#');
+    return h >= 0 ? u.slice(0, h) : u;
+  };
+  /** URL 是否发生了「真实导航」（路径/查询串变化，或 hash 路由变化） */
+  const urlNavigated = (): boolean => {
+    const now = page.url();
+    if (stripHash(now) !== stripHash(mainBefore)) return true; // 路径/查询串变了 ⇒ 真导航
+    // 路径没变：hash 变成「空锚点」⇒ 只是追加锚点，不算导航
+    const h = now.indexOf('#');
+    if (h >= 0 && now.slice(h + 1).trim() === '') return false;
+    return now !== mainBefore; // hash 非空（如 #/route）⇒ hash 路由 ⇒ 算导航
+  };
+
   const tryClick = async (sel: string): Promise<boolean> => {
     const anyPage = page as unknown as { locator?: (s: string) => unknown };
     if (typeof anyPage.locator === 'function') {
@@ -1344,7 +1511,7 @@ async function safeClick(
   const deadline = Date.now() + 3000;
   let landed = false;
   for (;;) {
-    if (page.url() !== mainBefore) { landed = true; break; }
+    if (urlNavigated()) { landed = true; break; }
     const framesNow = await childFrameUrls(page);
     if (framesNow.some((u) => !framesBefore.includes(u))) { landed = true; break; }
     if ((await pageFingerprint(page)) !== before) {
@@ -1365,6 +1532,10 @@ async function safeClick(
   // 菜单 href 本身多为 javascript: 伪协议，不捕获 iframe 就永远拿不到 URL。
   let landedUrl: string | undefined;
   const mainAfter = page.url();
+  // ⚠ 同上：**纯锚点变化不算落地** ⇒ 落地 URL 也不取「只多了 hash」的地址。
+  // ⚠ 落地 URL 捕获用**原始比较**（不剥 hash）：
+  //   「忽略空锚点」只适用于**落地判定**（判定是否真的导航了），
+  //   而这里是要**记录落地地址** —— hash 路由（`#/system/user`）也必须被记下来。
   if (mainAfter && mainAfter !== mainBefore) {
     landedUrl = mainAfter;
   } else {
