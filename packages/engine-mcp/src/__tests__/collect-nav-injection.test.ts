@@ -43,9 +43,9 @@ const ARGS = {
 const HTML = `<!doctype html><html><body style="margin:0">
   <nav style="left:0px;top:0px;width:1600px;height:50px;">
     <ul style="left:0px;top:0px;width:1600px;height:50px;">
-      <li style="left:0px;top:0px;width:100px;height:50px;"><a href="#" style="left:0px;top:0px;width:100px;height:50px;">顶栏项一</a></li>
-      <li style="left:100px;top:0px;width:100px;height:50px;"><a href="#" style="left:100px;top:0px;width:100px;height:50px;">顶栏项二</a></li>
-      <li style="left:200px;top:0px;width:100px;height:50px;"><a href="#" style="left:200px;top:0px;width:100px;height:50px;">顶栏项三</a></li>
+      <li style="left:0px;top:0px;width:100px;height:50px;"><a href="javascript:" style="left:0px;top:0px;width:100px;height:50px;">顶栏项一</a></li>
+      <li style="left:100px;top:0px;width:100px;height:50px;"><a href="javascript:" style="left:100px;top:0px;width:100px;height:50px;">顶栏项二</a></li>
+      <li style="left:200px;top:0px;width:100px;height:50px;"><a href="javascript:" style="left:200px;top:0px;width:100px;height:50px;">顶栏项三</a></li>
     </ul>
   </nav>
   <div style="left:0px;top:50px;width:210px;height:850px;">
@@ -112,7 +112,8 @@ describe('collectNavFn 注入浏览器端到端', () => {
       texts.some((t) => t.includes('侧栏')),
       `未采到侧栏菜单，实际采到：${JSON.stringify(texts)}`,
     ).toBe(true);
-    // ⛔ 顶栏项（href="#" ⇒ **只能靠 inMenuStructure 保留**）
+    // ⛔ 顶栏项（href="javascript:" ⇒ **只能靠 inMenuStructure 保留**；
+    //   真实 OA 顶栏一级菜单正是 href="javascript:"）
     //   这条断言是本次事故（2026-10-29）的关键回归锁：
     //   若 inMenuStructure 因模块级常量未定义而恒 false ⇒ 顶栏项全灭 ⇒ 此断言失败。
     expect(
