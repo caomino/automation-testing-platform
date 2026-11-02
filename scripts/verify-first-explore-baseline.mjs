@@ -129,7 +129,45 @@ if (!loggedIn) {
   process.exit(2);
 }
 
+// ⚠⚠ **跑前必须复位**（2026-11-02 实测发现的关键不稳定性）：
+//   探索产出**高度依赖跑之前的页面状态** —— 上一次探索若把侧栏折叠了
+//   （AdminLTE 的 `a.sidebar-toggle` ⇒ 侧栏宽 205 → 50，项还在但点不到），
+//   下一轮就会大面积采不到菜单 ⇒ **同一份代码两次跑出 60 vs 119 的巨大差异**。
+//   ⇒ 复位方式用**通用**手段（刷新回系统首页），不写死任何系统选择器。
+try {
+  await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(3000);
+} catch (e) {
+  console.error('✗ 复位失败（导航到 ' + target.url + '）：' + (e?.message ?? e));
+}
 await page.setViewportSize({ width: 1600, height: 950 }).catch(() => {});
+await page.waitForTimeout(800);
+
+// ⚠ **侧栏被折叠 = 环境问题**（退出码 2，不是回归）：
+//   后台系统的侧栏折叠状态常是**持久化**的 ⇒ 上一次探索点过折叠开关后，
+//   侧栏会一直是窄条（实测 205 → 50px，项还在但**点不到**）⇒ 菜单大面积采不到。
+//   ⇒ 这不是代码问题 ⇒ 明确区分，避免误判成回归而去改判据。
+const sidebarWidth = await page
+  .evaluate(() => {
+    const cands = Array.from(document.querySelectorAll('ul'));
+    for (const el of cands) {
+      const r = el.getBoundingClientRect();
+      if (r.height >= window.innerHeight * 0.25 && r.width > 0 && r.width <= window.innerWidth * 0.15 && r.left <= window.innerWidth * 0.15) {
+        return Math.round(r.width);
+      }
+    }
+    return -1;
+  })
+  .catch(() => -1);
+if (sidebarWidth > 0 && sidebarWidth < 120) {
+  console.error(
+    `✗ 侧栏处于**折叠态**（宽 ${sidebarWidth}px）⇒ 菜单项点不到，产出必然偏低。\n` +
+      '  ⇒ 这是**环境问题**（退出码 2），不是代码回归 —— 请把侧栏展开后重跑。\n' +
+      '  ⚠ 后台系统的侧栏折叠状态常被持久化 ⇒ 探索过程中点过折叠开关后需手动展开。',
+  );
+  await browser.close();
+  process.exit(2);
+}
 
 const tree = await exploreViaMenus(page, { subsystemId: targetArg, systemId: targetArg });
 const flat = [];
