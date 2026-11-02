@@ -379,27 +379,6 @@ export function collectNavFn(args: {
       //     · ruoyi 侧栏菜单在 ul（列表结构内）⇒ 保留 ✓
       //     · 两侧的折叠开关都**只在 nav 外壳内、不在任何列表结构内** ⇒ 剔除 ✓
       //   ⇒ 裸 nav 不再作为菜单结构（它仍是几何上的导航区容器，见 navZoneShape）。
-      //
-      // ⚠⚠ **而且该列表结构必须是「成组」的**（2026-10-30 真实 OA 取证修复）：
-      //   OA 的折叠开关位于 `nav.navbar-static-top > ul.navbar-nav` 内 ——
-      //   这个 ul **确实在 menuListSel 里**，但它**只含 1 个可点项**（不成组）
-      //   ⇒ 「只要祖先里有 ul 就算菜单结构」这条判据失效 ⇒ 折叠开关被采集
-      //   ⇒ 探索时**真的点了它** ⇒ **侧栏被折叠** ⇒ 后续菜单全点不到
-      //   （实测：折叠开关成了树顶节点，「我的流程」被挂到它名下）。
-      //   ⇒ 判据升级为：**最近的列表结构祖先必须成组**（可点项数 ≥ minItemsPerContainer）
-      //     ——「成组的列表」才是菜单结构；「导航外壳里的零散 ul」不是。
-      // ⚠ 阈值取 2（不是 minItemsPerContainer=3）：
-      //   真实系统里「只有一个一级菜单」的列表是合法的，
-      //   而「导航外壳里的零散 ul」（OA 的 ul.navbar-nav 只含折叠开关 1 项）
-      //   靠「不成组」区分 ⇒ 阈值 2 既能排除 1 项的外壳 ul，又能容纳 2 项的真菜单。
-      //
-      // ⚠ 「在列表结构内」= **最近的列表结构祖先存在**（不再要求「成组」）。
-      //   曾经要求「成组」是想把 OA 顶栏外壳里的 `ul.navbar-nav`（只含折叠开关 1 项）
-      //   排除掉；但那会**误伤真菜单**（`querySelectorAll` 不含自身 ⇒ 项自己的 `li`
-      //   里只有 1 项 ⇒ 判成不成组 ⇒ 真菜单被丢）。
-      //   ⇒ 改用**更直接、零歧义**的两条判据排除部件（见下方 allItems 过滤）：
-      //     ① **纯锚点 href**（`#` / `#xxx`）：OA 折叠开关 href="#" ⇒ 排除；
-      //     ② **纯图标 + 无导航目标**：铃铛/头像一类 ⇒ 排除。
       return !!el.closest(menuListSel);
     } catch {
       return false;
@@ -410,28 +389,8 @@ export function collectNavFn(args: {
       const href = el.getAttribute('href');
       if (!href) return false;
       const h = href.trim();
-      if (!h) return false;
-      // ⛔ **锚点 href（`#` / `#xxx`）没有导航目标**（2026-10-30 真实 OA 取证）：
-      //   OA 顶栏折叠开关是 `a[href="#sidebar-toggle"]` ⇒ 之前只挡了 `href === '#'`
-      //   ⇒ 它被当成「有真实导航目标」⇒ **被采集 ⇒ 探索时真的点了它**
-      //   ⇒ **侧栏被折叠** ⇒ 后续所有侧栏项都点不到
-      //   （实测：点击失败 17 次，按钮只采到 1 个页面）。
-      //   ⚠ 但 `#/xxx` 是 **hash 路由**（vue-router 等 SPA）⇒ 那是真导航目标 ⇒ 必须保留。
-      if (h === '#' || (h.startsWith('#') && !h.startsWith('#/'))) return false;
-      if (/^javascript:/i.test(h)) return false;
+      if (!h || h === '#' || /^javascript:/i.test(h)) return false;
       return true;
-    } catch {
-      return false;
-    }
-  };
-  /** 元素自身（含后代）的**可见文本**是否为空 —— 用于识别纯图标控件。 */
-  const hasOwnVisibleText = (el: Element): boolean => {
-    try {
-      const t = (el.textContent || '').replace(/\s+/g, '');
-      if (t) return true;
-      // 无文本节点时，看 title / aria-label（可访问名）也算“有标识”
-      const label = el.getAttribute('title') || el.getAttribute('aria-label') || '';
-      return !!(label || '').trim();
     } catch {
       return false;
     }
@@ -440,26 +399,7 @@ export function collectNavFn(args: {
     .filter(isVisibleEl)
     .filter((el) => {
       // 非 li 的候选（a[href] / role=…）：需满足上述结构判据
-      if (el.tagName !== 'LI') {
-        // ⚠⚠ **「href 是锚点」不能作为排除依据**（2026-10-30 真实 ruoyi 取证）：
-        //   ruoyi 的**真菜单**「系统管理」「系统监控」href 就是 `"#"`
-        //   （点击后由 JS 展开子菜单）⇒ 「锚点 ⇒ 无导航目标 ⇒ 排除」会**误杀真菜单**
-        //   ⇒ 违反 HARD RULE #0（判据一旦可能误杀真菜单，必须先撤掉）。
-        //   ⇒ 锚点 href **只影响「有没有真实导航目标」这一条**（用于落地判定/剔除兜底），
-        //     **不用于采集阶段的排除**。
-        //     部件（OA 折叠开关等）改由**行为判定**剔除：点击后不落地、不换组 ⇒ UI 部件。
-        if (!inMenuStructure(el) && !hasRealNavTarget(el)) return false;
-        // ⛔⛔ **纯图标控件不是菜单项**（2026-10-30 真实 OA 取证修复）：
-        //   OA 的顶栏折叠开关（`a.sidebar-toggle`，**无文本、无导航目标**）在真实页面里
-        //   **落在了导航外壳内的 ul 里** ⇒ 「不在列表结构内」这条判据失效 ⇒ 它被采集
-        //   ⇒ 探索时**真的点了它** ⇒ **侧栏被折叠** ⇒ 后续所有侧栏项都点不到
-        //   （实测：点击失败 17 次，按钮只采到 1 个页面）。
-        //   ⇒ 通用判据：**既没有可见文本/可访问名，又没有真实导航目标** ⇒ 是图标按钮
-        //     （折叠开关、铃铛、头像…），不是菜单项 ⇒ 采集阶段就排除，**永不点击**。
-        //   ⚠ 真菜单项几乎总有文字（OA「我的办公」/ ruoyi「用户管理」）⇒ 不受影响。
-        if (!hasRealNavTarget(el) && !hasOwnVisibleText(el)) return false;
-        return true;
-      }
+      if (el.tagName !== 'LI') return inMenuStructure(el) || hasRealNavTarget(el);
       // li：必须是「项」而不是「容器」
       if (el.querySelectorAll(itemSel).length > 0) return false;
       return !!ownLabel(el);
@@ -1144,209 +1084,6 @@ export async function pageFingerprint(page: Page): Promise<string> {
 }
 
 /** 子 frame（tab iframe）URL 快照：用于点击后捕获「落地 URL」（仅 http/https） */
-/**
- * 统计页面上「可见的浮层面板」数量（**通用几何判据，零类名**）。
- *
- * 浮层 = `position` 为 absolute/fixed **且** 脱离文档流定位（不是普通流内元素）
- * 的可见容器。用于识别「点击后弹出了下拉面板」——
- * 顶栏的用户名/头像/铃铛点击后弹下拉，此时侧栏**不变**，
- * 若不排除，整棵侧栏菜单会被误挂到该部件名下（2026-10-29 真实 ruoyi 事故）。
- *
- * 判据（只依赖**计算样式**，任何系统都成立）：
- *   · `position` ∈ {absolute, fixed}
- *   · 有可见尺寸
- *   · `z-index` 明显高于普通流内容（≥ 10）—— 弹层几乎必然带高层级
- */
-async function countVisibleOverlays(page: Page): Promise<number> {
-  try {
-    return await page.evaluate(() => {
-      const els = Array.from(document.querySelectorAll('body *'));
-      let n = 0;
-      for (const el of els) {
-        const cs = window.getComputedStyle(el as HTMLElement);
-        if (cs.position !== 'absolute' && cs.position !== 'fixed') continue;
-        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-        const z = Number(cs.zIndex);
-        if (!Number.isFinite(z) || z < 10) continue;
-        const r = (el as HTMLElement).getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) continue;
-        n++;
-      }
-      return n;
-    });
-  } catch {
-    return 0;
-  }
-}
-
-/**
- * 点击后是否新出现了浮层面板（相对点击前的快照）。
- * 判据：可见浮层数量增加 ⇒ 弹出了下拉/面板 ⇒ 该项是 UI 部件而非目录。
- */
-async function popupPanelAppeared(page: Page, before: number): Promise<boolean> {
-  const after = await countVisibleOverlays(page);
-  return after > before;
-}
-
-/**
- * 按「**新增的可见项**」认领新菜单组（**不依赖容器 key**）。
- *
- * ## 为什么需要（2026-11-02 真实 OA 取证）
- *   OA 切组时侧栏是「每个一级菜单一个 `ul.tab-pane`」⇒ **容器 key 也变了**
- *   （`leftMenu-bpm` → `leftMenu-cus`）⇒ 按容器 key 比对可能判不出换组
- *   ⇒ 认领为空 ⇒ 真一级菜单（「客户管理」）被「未落地未换组」剔除。
- *   ⇒ 兜底口径：**文本差集**（新出现的可见项）+ **导航区形态**约束（排除内容区）
- *     ⇒ 取其中**同容器项最多**的一组作为新菜单组。
- *
- * ⚠ 收紧条件（防误认）：① 必须是**新出现**的文本；② 必须落在**导航区形态**容器；
- *   ③ 已被遍历过的项不重复认领。
- */
-function claimFreshNavGroup(
-  before: RawNavItem[],
-  after: RawNavItem[],
-  selfSelector: string,
-  visited: Set<string>,
-): RawNavItem[] {
-  const beforeTexts = new Set(before.map((c) => c.text));
-  const fresh = after.filter(
-    (c) =>
-      !beforeTexts.has(c.text) &&
-      c.selector !== selfSelector &&
-      isNavZoneContainer(c.containerKey),
-  );
-  if (fresh.length === 0) return [];
-  const byContainer = new Map<string, RawNavItem[]>();
-  for (const c of fresh) {
-    const k = c.containerKey ?? '';
-    const arr = byContainer.get(k);
-    if (arr) arr.push(c);
-    else byContainer.set(k, [c]);
-  }
-  let best: RawNavItem[] = [];
-  for (const arr of byContainer.values()) {
-    if (arr.length > best.length) best = arr;
-  }
-  return best.filter((c) => !visited.has(c.selector));
-}
-
-/**
- * 该容器是否属于**导航区形态**（侧栏 / 顶栏）。
- * ⚠ 只看**形态前缀**（几何判据给出的 sidebar/topbar），不看具体容器描述 ⇒ 通用、零类名。
- */
-function isNavZoneContainer(containerKey: string | undefined): boolean {
-  const k = containerKey ?? '';
-  return k.startsWith('sidebar|') || k.startsWith('topbar|');
-}
-
-/**
- * 统计**导航区**（侧栏 / 顶栏形态容器）里的可见项数量。
- */
-function countNavZoneItems(items: RawNavItem[]): number {
-  return items.filter((c) => isNavZoneContainer(c.containerKey)).length;
-}
-
-/**
- * 「点击后导航区可见项**骤减**」⇒ 该项把导航区**折叠**了 ⇒ 是折叠开关（UI 部件）。
- *
- * ## 为什么用行为判据（2026-10-30 真实 OA 取证）
- *   OA 顶栏折叠开关（`a.sidebar-toggle`）与 ruoyi 的真菜单（「系统管理」href=`#`）**结构同构**：
- *   都有文字、都可能 href="#" ⇒ **静态判据无法区分**（且按 href 排除会误杀 ruoyi 真菜单）。
- *   真正的区别只在**点击后的行为**：
- *   · 折叠开关 ⇒ 侧栏被折起来 ⇒ **导航区可见项骤减**
- *   · 真菜单   ⇒ 带出新的导航项 / 落地新页 ⇒ 导航区可见项不骤减
- *
- * @returns true = 判定为折叠开关（应剔除并恢复折叠）
- */
-function looksLikeCollapseToggle(before: RawNavItem[], after: RawNavItem[]): boolean {
-  const b = countNavZoneItems(before);
-  const a = countNavZoneItems(after);
-  if (b < 3) return false; // 导航项太少 ⇒ 统计噪声大，不判
-  return a < b * 0.5; // 骤减（至少一半消失）
-}
-
-/**
- * 合并两组功能点（**按「归一化标签 + 控件文本」去重**，不按 selector —— selector 会变）。
- * 同一页面被多次采集（DOM 重建 / 重试）时避免重复灌水。
- */
-function mergeActionSpecs(a: ActionSpec[], b: ActionSpec[]): ActionSpec[] {
-  const seen = new Set(a.map((x) => `${x.label}\u0000${x.text ?? ''}`));
-  const out = [...a];
-  for (const x of b) {
-    const k = `${x.label}\u0000${x.text ?? ''}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(x);
-  }
-  return out;
-}
-
-/**
- * 项的「**容器形态** + 文本」身份（用于剔除时按稳定维度标记，规避 selector 会变的问题）。
- *
- * ⚠ 只取**形态**（topbar / sidebar / 其它）而非完整 containerKey：
- *   完整 containerKey 里含元素描述（`topbar|UL#topMenu` / `topbar|nav.navbar-static-top`），
- *   同一项在不同帧/不同轮次可能被描述成不同容器 ⇒ 身份对不上 ⇒ 又漏掉。
- *   形态（几何判据）是稳定的，而同名 + 同形态基本就是同一个东西。
- */
-function itemIdentity(it: RawNavItem): string {
-  const key = it.containerKey ?? '';
-  const shape = key.startsWith('topbar|')
-    ? 'topbar'
-    : key.startsWith('sidebar|')
-      ? 'sidebar'
-      : 'other';
-  return `${shape}||${it.text}`;
-}
-
-/**
- * 该 selector 对应的元素**当前是否仍可见**（用于点击前判活）。
- *
- * ⛔ 为什么需要（2026-10-30 真实 OA 取证）：
- *   Vue 类应用在切换侧栏组时会**重建 DOM** ⇒ 采集时拿到的 selector 指向**旧节点**
- *   ⇒ 旧节点不可见（所属组被隐藏）⇒ 点击必然失败。
- *
- * 判据（通用）：Playwright 的 `isVisible()`（可见且有尺寸）；
- * 查不到元素时也返回 false（selector 已失效）。
- */
-async function elementStillVisible(page: Page, selector: string): Promise<boolean> {
-  try {
-    const loc = page.locator(selector).first();
-    // ⚠ **只阻断「明确不可见」**：查不到 / API 不可用 ⇒ 视为可见（保持原行为）。
-    //   否则一旦判定失效就会把所有点击都跳过 ⇒ 探索全灭（实测单测 18 条全挂）。
-    if (typeof loc.isVisible !== 'function') return true;
-    if ((await loc.count()) === 0) return true;
-    return await loc.isVisible();
-  } catch {
-    return true;
-  }
-}
-
-/**
- * 主 URL 的变化是否构成**真实导航**（`#` 锚点变化不算）。
- *
- * ⛔ **必须忽略 `#` 锚点**（2026-10-30 真实 OA 取证）：
- *   顶栏部件「全屏显示」href="#" ⇒ 点击后主 URL 从 `/bpms/index` 变成
- *   `/bpms/index#` ⇒ 字符串不等 ⇒ 被判成「落地」⇒ **部件被当成真菜单保留**
- *   （实测顶层多出「全屏显示」「曹敏」两个部件）。
- *   `#` 锚点不改变页面 ⇒ 不构成落地信号。
- */
-export function isRealNavigationChange(before: string, after: string): boolean {
-  const strip = (u: string): string => u.split('#')[0];
-  return strip(before) !== strip(after);
-}
-
-/**
- * 侧栏容器（几何形态判据：sidebar）可见项的**组指纹**（文本集合，排序后拼接）。
- * 用于比较「点击前后侧栏显示的是不是同一组」。
- */
-function sideGroupFingerprint(items: RawNavItem[]): string {
-  return items
-    .filter((c) => (c.containerKey ?? '').startsWith('sidebar|'))
-    .map((c) => c.text)
-    .sort()
-    .join('');
-}
-
 async function childFrameUrls(page: Page): Promise<string[]> {
   const urls: string[] = [];
   for (const f of page.frames()) {
@@ -1528,7 +1265,7 @@ async function safeClick(
   //   后果不可逆且会毁掉整轮验收：实测点「锁屏」→ 系统进锁屏页、会话冻结 →
   //   后续所有请求跳登录页（且锁屏通常不保活会话，解锁后仍需重新登录）。
   if (text && DANGEROUS_TEXT.test(text)) {
-    console.log(`[explore] 拒绝点击危险操作项: ${text}`);
+    console.warn(`[explore] 拒绝点击危险操作项: ${text}`);
     return { clicked: false, landed: false };
   }
   const before = await pageFingerprint(page);
@@ -1588,12 +1325,12 @@ async function safeClick(
   if (!clicked && (text || href)) {
     clicked = await tryFallback();
     if (clicked) {
-      console.log(`[explore] selector 失效，已按文本/href 重新定位点击: text="${text}" href="${href}"`);
+      console.warn(`[explore] selector 失效，已按文本/href 重新定位点击: text="${text}" href="${href}"`);
     }
   }
 
   if (!clicked) {
-    console.log(`[explore] 菜单点击失败（selector 可能已过期或被遮挡）: ${selector}`);
+    console.warn(`[explore] 菜单点击失败（selector 可能已过期或被遮挡）: ${selector}`);
     return { clicked: false, landed: false };
   }
 
@@ -1606,13 +1343,8 @@ async function safeClick(
   // 是点击后的即时因果信号，AdminLTE 类 tab-iframe 系统全靠它。
   const deadline = Date.now() + 3000;
   let landed = false;
-  // ⛔ **比较主 URL 时必须忽略 `#` 锚点**（2026-10-30 真实 OA 取证修复）：
-  //   顶栏部件「全屏显示」href="#" ⇒ 点击后主 URL 从 `/bpms/index` 变成
-  //   `/bpms/index#` ⇒ 字符串不等 ⇒ 被判成「落地」⇒ **部件被当成真菜单保留**
-  //   （实测顶层多出「全屏显示」「曹敏」两个部件）。
-  //   `#` 锚点不改变页面 ⇒ 不构成落地信号。
   for (;;) {
-    if (isRealNavigationChange(mainBefore, page.url())) { landed = true; break; }
+    if (page.url() !== mainBefore) { landed = true; break; }
     const framesNow = await childFrameUrls(page);
     if (framesNow.some((u) => !framesBefore.includes(u))) { landed = true; break; }
     if ((await pageFingerprint(page)) !== before) {
@@ -1624,7 +1356,7 @@ async function safeClick(
   }
 
   if (!landed) {
-    console.log(`[explore] 点击后页面未变化，跳过该叶子控件采集以防串页污染: ${selector}`);
+    console.warn(`[explore] 点击后页面未变化，跳过该叶子控件采集以防串页污染: ${selector}`);
     return { clicked: true, landed, urlBefore: mainBefore, urlAfter: page.url(), frameSnapshot };
   }
 
@@ -1633,7 +1365,7 @@ async function safeClick(
   // 菜单 href 本身多为 javascript: 伪协议，不捕获 iframe 就永远拿不到 URL。
   let landedUrl: string | undefined;
   const mainAfter = page.url();
-  if (mainAfter && isRealNavigationChange(mainBefore, mainAfter)) {
+  if (mainAfter && mainAfter !== mainBefore) {
     landedUrl = mainAfter;
   } else {
     const framesAfter = await childFrameUrls(page);
@@ -1642,11 +1374,7 @@ async function safeClick(
       landedUrl = fresh;
     } else {
       // 兜底：tab 复用（不新建 iframe、URL 未变）→ 取当前可见 iframe src
-      // ⚠ 用 Array.isArray 兜底（不是 `?? []`）：visibleIframeUrls 内部是**类型断言**
-      //   `as string[]`，运行时若宿主返回非数组（部分环境的 evaluate mock），
-      //   `?? []` 挡不住（对象不是 null）⇒ `.find` 直接抛错。
-      const rawVisible = await visibleIframeUrls(page);
-      const visible = Array.isArray(rawVisible) ? rawVisible : [];
+      const visible = await visibleIframeUrls(page);
       landedUrl = visible.find((u) => !framesBefore.includes(u)) ?? visible[0];
     }
   }
@@ -1678,7 +1406,7 @@ async function collectActionsAfterClick(
   const { frame, isMain } = await resolveContentFrame(page, mainUrlBefore, childUrlsBefore);
   const specs = await collectActionsInPlace(frame, isMain, landedUrl);
   if (specs.length > 0) {
-    console.log(`[explore] 就地采到 ${specs.length} 个功能点（${isMain ? '主 frame' : '子 iframe'}）: ${landedUrl ?? ''}`);
+    console.warn(`[explore] 就地采到 ${specs.length} 个功能点（${isMain ? '主 frame' : '子 iframe'}）: ${landedUrl ?? ''}`);
   }
   return specs;
 }
@@ -1842,40 +1570,10 @@ interface ExploreState {
    * 空数组表示该页采不到按钮（诚实留空，由颗粒度闸门标 needs_review，不按标题推断）。
    */
   actionsByKey: Map<string, ActionSpec[]>;
-  /**
-   * 功能点的**稳定身份**通道（2026-10-30 真实 OA 取证修复）：
-   *   · `actionsByUrl`  落地 URL → 功能点（URL 是功能的真实地址，**不随 DOM 重建变**）
-   *   · `actionsByText` 页面文本 → 功能点（兜底）
-   *   ⛔ selector 通道会失效：Vue 类应用切组时**重建 DOM** ⇒ 采集时的 selector 指向旧节点，
-   *   而最终组装的节点 key 来自另一轮采集 ⇒ 按钮挂不上（实测「就地采到 N」但 action=0）。
-   */
-  actionsByUrl: Map<string, ActionSpec[]>;
-  actionsByText: Map<string, ActionSpec[]>;
-  /**
-   * **顶层遍历序列**里的项 selector（= 第一层可见导航项）。
-   * ⛔ 未验证的项**不是一律剔除**（用户裁定：误杀真菜单的代价 > 留一个可疑项）——
-   *   但**深层采集噪声**（如顶栏折叠开关「导航切换」「全屏显示」：它们在某个
-   *   ul 深处被采集进 allItems，**却不在顶层遍历序列里** ⇒ 从未被点击、从未被验证）
-   *   必须剔除 ⇒ 否则部件会进树（2026-11-02 真实 OA：日志里它们一行都没有，树里却有）。
-   */
-  topLevelSelectors: Set<string>;
   visitedSelectors: Set<string>;
   allItems: Map<string, RawNavItem>;
   /** 自我验证判定为 UI 控件（点击无落地且无子菜单）的项，组装前剔除 */
   deadSelectors: Set<string>;
-  /**
-   * 被剔除项的「**容器 + 文本**」身份（组装阶段过滤用）。
-   *
-   * ⛔ 为什么不能只靠 selector（2026-10-30 真实 OA 取证）：
-   *   `collectNavAll` 会在**多次采集**中反复拿到同一项，而 cssPath 含
-   *   `nth-of-type` 等结构信息 ⇒ **DOM 重渲染后 selector 会变**
-   *   ⇒ 同一个「全屏显示」在 allItems 里可能有**两个 selector** 的条目
-   *   ⇒ 按 selector 剔除只杀掉其中一个 ⇒ 另一个照样进树
-   *   （实测：日志明确记录「判定为 UI 部件并剔除: 全屏显示」，但树里仍有它）。
-   *   ⇒ 剔除身份改用「容器形态 + 文本」这一**稳定维度**
-   *     （同一容器里的同名项是同一个东西；不同容器的同名项互不影响）。
-   */
-  deadIdentities: Set<string>;
   /**
    * 已被**行为验证**确认为真菜单的项（点击后落地，或点击后带出子菜单）。
    *
@@ -1890,22 +1588,6 @@ interface ExploreState {
   verifiedSelectors: Set<string>;
   /** 外链 / 危险词等**明确不该进树**的项（与 verifiedSelectors 互斥） */
   rejectedSelectors: Set<string>;
-  /**
-   * 顶层顶栏项 → 点击后**侧栏组指纹**（侧栏可见项文本集合，排序后拼接）。
-   *
-   * 用途（2026-10-30 真实 OA 取证）：识别「**当前激活的一级菜单**」。
-   * 点**非激活**的一级菜单 ⇒ 侧栏换组 ⇒ 换组认领生效；
-   * 点**已激活**的那一个 ⇒ 侧栏**不变**（本来就显示着它的那一组）
-   * ⇒ 换组信号为假 ⇒ 认领不到 ⇒ 该组侧栏项**平铺成顶层** ⇒ 「一级目录」缺失
-   * （实测 OA：侧栏 7 项全平铺，顶栏「我的办公」成了没有子节点的兄弟节点）。
-   */
-  topbarSideGroupFp: Map<string, string>;
-  /** 顶层顶栏项本体（selector → 项），供激活组收尾时重新点击 */
-  topbarItems: Map<string, RawNavItem>;
-  /** 初始侧栏组指纹（第一遍点击前的侧栏可见项文本集合） */
-  initialSideGroupFp: string | null;
-  /** 初始侧栏组的项（激活组收尾时需清掉它们的 visited 标记） */
-  initialSideGroupItems: RawNavItem[];
 }
 
 /**
@@ -1943,16 +1625,6 @@ function findSwitchedContainer(
   };
   const b = textsByContainer(before);
   const a = textsByContainer(after);
-  // ⚠⛔ **必须同时看「before 有、after 没有」的容器**（2026-10-30 真实 OA 取证）：
-  //   换组后**新组还没渲染出来**时，`after` 里侧栏容器**整体消失**
-  //   （一个项都没有）⇒ 只遍历 after 的容器就**看不到换组信号**
-  //   ⇒ 真一级菜单（「客户管理」）认领不到任何项 ⇒ 被「未落地未换组」剔除 ⇒ **丢失**。
-  //   ⇒ 容器从「有」变成「无」也是换组（旧组被清空、新组待渲染）。
-  for (const [k, prev] of b) {
-    if (k === selfKey) continue;
-    const now = a.get(k);
-    if (!now && prev.size > 0) return k; // 容器整体消失 ⇒ 换组（旧组被清空）
-  }
   for (const [k, set] of a) {
     if (k === selfKey) continue; // 自身容器（顶栏）自身重渲染不算换组
     const prev = b.get(k);
@@ -1973,12 +1645,7 @@ function findSwitchedContainer(
     //         全被挂到顶栏用户名「若依」下 ⇒ 真菜单丢失）。
     const added = Array.from(set).filter((t) => !prev.has(t)).length;
     const removed = Array.from(prev).filter((t) => !set.has(t)).length;
-    // ⚠⚠ **「换组」必须是「替换」：既有新增又有移除**（2026-11-02 真实 OA 取证修复）：
-    //   只看 removed 会把「**折叠**」也当成换组 —— 顶栏折叠开关点击后侧栏被收起
-    //   ⇒ 可见项 removed=7、added=0（**没有新增**）⇒ 被判成「换组」
-    //   ⇒ 于是「容器回退」把整个侧栏挂到折叠开关名下 ⇒ **部件进了树**。
-    //   ⇒ 真换组：一组换成另一组 ⇒ **必有新增**（added ≥ 1）。
-    if (added >= 1 && removed >= 1 && removed >= added) return k;
+    if (removed >= 1 && removed >= added) return k;
   }
   return undefined;
 }
@@ -2056,7 +1723,7 @@ async function exploreNavTree(
     //   也不作为「跨容器挂父子」的来源（否则会把另一容器的项误挂到它下面）。
     //   故此处只标记 visited（不再点击），**不进 rejectedSelectors**。
     if (item.href && isExternalHref(item.href, startUrl)) {
-      console.log(`[explore] 外链/外部菜单跳过，避免跳出目标系统: ${item.text} -> ${item.href}`);
+      console.warn(`[explore] 外链/外部菜单跳过，避免跳出目标系统: ${item.text} -> ${item.href}`);
       state.visitedSelectors.add(item.selector);
       continue;
     }
@@ -2130,11 +1797,10 @@ async function exploreNavTree(
           framesBeforeExpand.length !== framesAfterExpand.length ||
           framesBeforeExpand.some((u, i) => u !== framesAfterExpand[i]);
         if (!urlChanged && !iframeChanged && !switched) {
-          console.log(
+          console.warn(
             `[explore] 顶栏可展开项点击后未落地且未换组（仅弹出面板），判定为 UI 部件并剔除: ${item.text}`,
           );
           state.deadSelectors.add(item.selector);
-        state.deadIdentities.add(itemIdentity(item));
           // ⚠⛔ **不连带剔除它展开出来的子项**（2026-10-29 真实 ruoyi 实测教训）：
           //   「消息铃铛」的下拉里可能包含**真菜单**（如「全部消息」→ 功能页），
           //   连带剔除会一并杀掉（实测 ruoyi：侧栏一级菜单「系统管理/系统监控/
@@ -2162,35 +1828,7 @@ async function exploreNavTree(
       //   真正的「换组」（OA 一级菜单）带来的是**文本全新**的项，text 判定能正确识别。
       //   （与 expandAndCollect 的 causalNew 口径统一：那边本来就用 text。）
       const navBeforeTexts = new Set(navBefore.map((c) => c.text));
-      // 点击前的浮层面板快照（用于区分「一级菜单」与「弹出下拉的 UI 部件」）
-      const popupCountBefore = await countVisibleOverlays(page);
-      // ⛔⛔ **点击前必须确认元素仍然可见**（2026-10-30 真实 OA 取证修复）：
-      //   OA 是 Vue 应用：点顶栏一级菜单会**重建侧栏 DOM**
-      //   （旧的 `a[data-id]` 元素被替换成新节点）⇒ 采集时拿到的 selector **已失效**
-      //   ⇒ 点击必然失败（实测「菜单点击失败」28 次 ⇒ 按钮只采到 1 个页面）。
-      //   ⚠ 失效元素**不可见**（旧组被隐藏）⇒ 用可见性判据识别。
-      //   ⇒ 不可见就**跳过**（且**不标记 visited**）——
-      //     它属于别的侧栏组，等那个组被「换组认领」激活时会**重新采到并遍历**。
-      let clickSelector = item.selector;
-      if (!(await elementStillVisible(page, item.selector))) {
-        // ⚠⚠ **不可见 ≠ 要放弃**：Vue 类应用切组时会**重建 DOM** ⇒ 采集时拿到的
-        //   selector 指向**旧节点**（旧节点不可见，但**同名的新节点存在且可见**）。
-        //   ⇒ 直接跳过会**丢掉整批菜单**（实测一轮跳过 54 项 ⇒ 覆盖率 0/1 模块）。
-        //   ⇒ 正确做法：**按文本在「当前可见项」里重新定位**（collectNavAll 只返回可见项）
-        //     ⇒ 找到就照常点（落地判定/就地采按钮都照常进行）。
-        //   ⇒ 只有「当前可见项里也没有同名项」⇒ 真的点不到 ⇒ 才跳过。
-        const fresh = (await collectNavAll(page)).visible;
-        const hit = fresh.find((c) => c.text === item.text && c.selector !== item.selector);
-        if (!hit) {
-          console.log(
-            `[explore] 元素已不可见且当前可见项中无同名项，跳过本轮点击: ${item.text}`,
-          );
-          continue;
-        }
-        console.log(`[explore] 元素已不可见（DOM 重建），按文本重定位到当前可见项后点击: ${item.text}`);
-        clickSelector = hit.selector;
-      }
-      const outcome = await safeClick(page, clickSelector, cfg.settleMs, item.text, item.href);
+      const outcome = await safeClick(page, item.selector, cfg.settleMs, item.text, item.href);
       if (!outcome.clicked) continue;
       state.clicked += 1;
       state.visitedSelectors.add(item.selector);
@@ -2202,15 +1840,6 @@ async function exploreNavTree(
       //  ② 容器回退（仅顶层）：点击项与候选项分属不同菜单容器（顶部一级菜单 → 侧栏二三级菜单），
       //     DOM 节点被复用时（selector 未变、仅显隐变化）「另一容器的可见项」即本项子级。
       const navAfter = (await collectNavAll(page)).visible;
-      // 记录顶层顶栏项点击后的**侧栏组指纹**（用于识别「当前激活的一级菜单」）
-      // ⚠ 初始侧栏组指纹**必须���采集时**记录（见 exploreViaMenus 开头），
-      //   **不能**在「第一次点击时」记录 —— 那一次点击的项未必是激活组
-      //   （实测：第一次点是「我的办公」但当时激活组是「行政管理」⇒ 指纹记错
-      //     ⇒ 激活组识别失败 ⇒ 「我的办公」组 7 项全部被跳过）。
-      if (depth === 0 && (item.containerKey ?? '').startsWith('topbar|')) {
-        state.topbarItems.set(item.selector, item);
-        state.topbarSideGroupFp.set(item.selector, sideGroupFingerprint(navAfter));
-      }
       // ✅ **换组认领（优先于「逐项新增」认领）**（2026-10-29 真实 OA 取证修复）：
       //   「逐项新增」认领要求 `!navBeforeTexts.has(c.text)`（text 必须全新），
       //   但 OA 一级菜单换组时**新旧侧栏项的 text 会重叠**
@@ -2240,117 +1869,10 @@ async function exploreNavTree(
               c.selector !== item.selector &&
               !state.visitedSelectors.has(c.selector),
           );
-          // ⚠ **换组后新组可能还没渲染出来**（2026-10-30 真实 OA 取证）：
-          //   点最后一个一级菜单时，侧栏组切换了，但新组的项**尚未出现在 DOM**
-          //   ⇒ 认领到空 ⇒ 落进「未落地未换组」判据 ⇒ **真一级菜单被剔除**
-          //   （实测「客户管理」丢失）。⇒ 等一下重采一次再认领。
-          if (causal.length === 0) {
-            // ⚠ 新组可能是**懒渲染**（真实 OA 侧栏组切换后要几百 ms~秒级才进 DOM）
-            //   ⇒ 单次 700ms 重采不够（实测「财务管理/客户管理」换组后认领为空 ⇒ 被剔）
-            //   ⇒ 改为**多次递增等待**重采（累计 ~3s）。
-            for (const waitMs of [400, 800, 1600]) {
-              await page.waitForTimeout(waitMs);
-              const navAfterRetry = (await collectNavAll(page)).visible;
-              const switchedRetry = findSwitchedContainer(
-                navBefore,
-                navAfterRetry,
-                item.containerKey,
-              );
-              const container = switchedRetry ?? switchedContainer;
-              const retryItems = navAfterRetry.filter(
-                (c) =>
-                  c.containerKey === container &&
-                  c.selector !== item.selector &&
-                  !state.visitedSelectors.has(c.selector),
-              );
-              if (retryItems.length > 0) {
-                causal = retryItems;
-                console.log(
-                  `[explore] 换组后重采捕获到子菜单（${causal.length} 项，${waitMs}ms）: ${item.text}`,
-                );
-                break;
-              }
-              // ⛔ **容器口径兜底**（2026-10-30 真实 OA 取证修复）：
-              //   「客户管理」这类**最后一个**一级菜单，切组后新组是**懒渲染**的，
-              //   且**容器 key 也变了**（`leftMenu-bpm` → `leftMenu-cus`）⇒
-              //   按容器 key 过滤会**认领不到** ⇒ 真一级菜单被「未落地未换组」剔除。
-              //   ⇒ 兜底口径：**新增的可见项**（文本差集）且位于**导航区形态**容器内
-              //     ⇒ 取其中**同容器项最多**的一组作为新菜单组。
-              //   ⚠ 收紧条件（防误认）：① 必须是**新出现**的文本；
-              //     ② 必须落在**导航区形态**容器（sidebar/topbar）⇒ 排除内容区；
-              //     ③ 同组项数 ≥ 1。
-              const freshRetry = claimFreshNavGroup(
-                navBefore,
-                navAfterRetry,
-                item.selector,
-                state.visitedSelectors,
-              );
-              if (freshRetry.length > 0) {
-                causal = freshRetry;
-                console.log(
-                  `[explore] 换组后按「新增可见项」兜底认领新菜单组（${causal.length} 项，${waitMs}ms）: ${item.text}`,
-                );
-                break;
-              }
-            }
-          }
           if (causal.length > 0) {
-            console.log(
+            console.warn(
               `[explore] 检测到导航容器换组，认领该容器全部项为子菜单（${causal.length} 项）: ${item.text}`,
             );
-          }
-        } else {
-          // ⚠ **兜底：按「新增可见项」认领新菜单组**（2026-11-02 真实 OA 取证修复）：
-          //   切组时**容器 key 也变了** ⇒ findSwitchedContainer 判不出换组
-          //   ⇒ 认领为空 ⇒ 真一级菜单（「客户管理」）被「未落地未换组」剔除。
-          const freshGroup = claimFreshNavGroup(
-            navBefore,
-            navAfter,
-            item.selector,
-            state.visitedSelectors,
-          );
-          if (freshGroup.length > 0) {
-            causal = freshGroup;
-            console.log(
-              `[explore] 按「新增可见项」认领新菜单组（${causal.length} 项）: ${item.text}`,
-            );
-          }
-          // ⛔⛔ **激活组认领**（2026-10-30 真实 OA 取证修复）：
-          //   「换组认领」只覆盖「点击了**非激活**的一级菜单」——
-          //   点**当前已激活**的一级菜单时，侧栏组**不变**（本来就显示着它的那一组）
-          //   ⇒ 换组信号为假 ⇒ 认领不到 ⇒ **该组的侧栏项平铺成顶层**
-          //   ⇒ 「一级目录」缺失（主模块列拿不到目录名），实测 OA：
-          //     侧栏 7 项（我的流程/已办任务/待办任务/…）全部平铺，顶栏一级菜单
-          //     「我的办公」反而成了没有子节点的兄弟节点。
-          //
-          //   补充判据（行为维度，通用、零类名）：
-          //     · 本项是**顶层**且在**顶栏容器**（几何形态判据）；
-          //     · 点击后**没有出现新的浮层面板**（弹下拉的是 UI 部件，不是目录）；
-          //     · 本项**无 javascript: 伪协议**（那是纯控件，如「全屏/消息」）；
-          //     · 存在**侧栏容器**（几何形态判据：sidebar）且其可见项非空。
-          //   ⇒ 侧栏当前显示的这一组就是本项的子级。
-          //
-          //   ⚠ 排除「浮层面板」是关键：顶栏的用户名/头像/铃铛点击后弹下拉，
-          //     侧栏同样不变 —— 若不排除，整个侧栏菜单会被挂到该部件名下
-          //     （2026-10-29 真实 ruoyi 事故：「系统管理/系统监控/系统工具/首页」
-          //     全被挂到顶栏用户名「若依」下 ⇒ 真一级菜单丢失）。
-          const isTopbarTop = (item.containerKey ?? '').startsWith('topbar|');
-          const hrefRaw = (item.href ?? '').trim();
-          const hasPseudoHref = /^javascript:/i.test(hrefRaw);
-          const popupAppeared = await popupPanelAppeared(page, popupCountBefore);
-          if (causal.length === 0 && isTopbarTop && !hasPseudoHref && !popupAppeared) {
-            const sidebarItems = navAfter.filter(
-              (c) =>
-                (c.containerKey ?? '').startsWith('sidebar|') &&
-                c.selector !== item.selector &&
-                !state.visitedSelectors.has(c.selector),
-            );
-            if (sidebarItems.length > 0) {
-              causal = sidebarItems;
-              console.log(
-                `[explore] 顶层顶栏项点击后侧栏组未换组（当前激活组），认领侧栏可见项为子菜单（${causal.length} 项）: ${item.text}`,
-              );
-            }
           }
         }
       }
@@ -2384,26 +1906,6 @@ async function exploreNavTree(
             !(item.containerKey.startsWith('sidebar|') && c.containerKey.startsWith('topbar|')),
         );
       }
-      // ⛔⛔ **折叠开关判定（行为特征）**（2026-10-30 真实 OA 取证修复）：
-      //   点击后**导航区可见项骤减** ⇒ 该项把导航区折起来了 ⇒ 它是 UI 部件
-      //   （OA 顶栏折叠开关「导航切换」）。⚠ **必须当场恢复**（再点一次展开），
-      //   否则侧栏保持折叠 ⇒ **后续所有菜单项都点不到**（实测点击失败 28 次）。
-      //   ⛔ 不能用 href/文案判据：OA 折叠开关与 ruoyi 真菜单结构同构（href 都能是 "#"）。
-      if (looksLikeCollapseToggle(navBefore, navAfter)) {
-        console.log(
-          `[explore] 点击后导航区可见项骤减（折叠开关特征），判定为 UI 部件并恢复折叠: ${item.text}`,
-        );
-        try {
-          await safeClick(page, clickSelector, cfg.settleMs, item.text, item.href);
-          await page.waitForTimeout(400);
-        } catch {
-          /* 恢复失败不阻断：该项仍被剔除 */
-        }
-        state.deadSelectors.add(item.selector);
-        state.deadIdentities.add(itemIdentity(item));
-        continue;
-      }
-
       // ✅ **换组认领**（2026-10-29 真实 OA 取证修复）：
       //   上面的「新增项」认领要求 `!navBeforeTexts.has(c.text)`（text 必须是全新的），
       //   但 OA 一级菜单换组时**新旧侧栏项的 text 会重叠**
@@ -2423,21 +1925,16 @@ async function exploreNavTree(
         // AdminLTE 一级菜单 href=javascript: 点击只换侧栏组（不落地）→ 需要回退认领侧栏项；
         // 而 ruoyi「AI对话」这类真实链接点击后会落地到自己的页面，此时再认领「另一容器」的
         // 顶栏部件项就是误挂（实测：AI对话 被挂上 文档/全屏）→ 落地成功则不回退。
-        //
-        // ⚠⚠ **必须有「换组证据」才回退**（2026-11-02 真实 OA 取证修复）：
-        //   原实现「只要另一个容器有项就全认领」⇒ 顶栏**折叠开关**（点击不落地）
-        //   会把**整个侧栏**挂到自己名下 ⇒ 部件进树 + 侧栏层级错乱
-        //   （实测「导航切换」成了树顶节点，侧栏项挂它名下）。
-        //   ⇒ 收紧为：**另一个容器确实换组了**（集合变化 ⇒ findSwitchedContainer 有结果）。
-        const switchedContainer = findSwitchedContainer(navBefore, navAfter, item.containerKey);
-        if (switchedContainer) {
-          causal = navAfter.filter(
-            (c) =>
-              c.containerKey === switchedContainer &&
-              c.selector !== item.selector &&
-              !state.visitedSelectors.has(c.selector),
-          );
-        }
+        causal = navAfter.filter(
+          (c) =>
+            c.selector !== item.selector &&
+            !state.visitedSelectors.has(c.selector) &&
+            !!c.containerKey &&
+            !!item.containerKey &&
+            c.containerKey !== item.containerKey &&
+            // ⚠ 同上：**禁止「侧栏 → 顶栏」反向挂载**（顶栏是全站级部件区）
+            !(item.containerKey.startsWith('sidebar|') && c.containerKey.startsWith('topbar|')),
+        );
       }
       // ⚠ **认领项必须同属一个容器**（2026-10-23 真实 ruoyi 实测修复）。
       //
@@ -2451,7 +1948,7 @@ async function exploreNavTree(
       if (causal.length > 0) {
         const containers = new Set(causal.map((c) => c.containerKey ?? ''));
         if (containers.size > 1) {
-          console.log(
+          console.warn(
             `[explore] 认领项混着多个容器（${containers.size} 个），不作为子菜单: ${item.text}`,
           );
           causal = [];
@@ -2491,11 +1988,10 @@ async function exploreNavTree(
       // 点击前后**其它导航容器**的可见项集合是否变化（换组信号）
       const otherContainerChanged = containersChanged(navBefore, navAfter, item.containerKey);
       if (isTopbarItem && urlUnchanged && crossContainerCount < 2 && !otherContainerChanged) {
-        console.log(
+        console.warn(
           `[explore] 顶栏项点击后 URL 未变、其它导航容器内容未变、也未带出成组菜单，判定为 UI 部件并剔除: ${item.text}`,
         );
         state.deadSelectors.add(item.selector);
-        state.deadIdentities.add(itemIdentity(item));
         continue;
       }
 
@@ -2521,20 +2017,15 @@ async function exploreNavTree(
       const hasRealTarget = (() => {
         if (!item.href) return false;
         const h = item.href.trim();
-        // ⚠ 口径必须与浏览器端 `hasRealNavTarget` **完全一致**（2026-10-30 真实 OA 取证）：
-        //   锚点 href（`#` / `#xxx`）没有导航目标；但 `#/xxx` 是 **hash 路由**（SPA）⇒ 保留。
-        if (!h) return false;
-        if (h === '#' || (h.startsWith('#') && !h.startsWith('#/'))) return false;
-        if (/^javascript:/i.test(h)) return false;
+        if (!h || h === '#' || /^javascript:/i.test(h)) return false;
         return true;
       })();
       if (causal.length > 0 && !outcome.landed && !isGroupSwitch && !hasRealTarget) {
         // 未落地 + 没有换组 + 无真实导航目标 ⇒ 只是重渲染产生的零星变化 ⇒ UI 部件，剔除
-        console.log(
+        console.warn(
           `[explore] 点击未落地且未换组（仅零星重渲染变化），判定为 UI 部件并剔除: ${item.text}`,
         );
         state.deadSelectors.add(item.selector);
-        state.deadIdentities.add(itemIdentity(item));
         continue;
       }
 
@@ -2572,7 +2063,7 @@ async function exploreNavTree(
           !!hrefRaw && hrefRaw !== '#' && !/^javascript:/i.test(hrefRaw);
         if (hasRealTarget) {
           // 有真实导航目标 ⇒ 真菜单（哪怕本次点击没有视觉变化）
-          console.log(
+          console.warn(
             `[explore] 点击无落地但有真实导航目标（${hrefRaw}），判定为真菜单并保留: ${item.text}`,
           );
           state.verifiedSelectors.add(item.selector);
@@ -2584,9 +2075,8 @@ async function exploreNavTree(
           }
           continue;
         }
-        console.log(`[explore] 点击无落地且无子菜单，判定为 UI 控件并剔除: ${item.text}`);
+        console.warn(`[explore] 点击无落地且无子菜单，判定为 UI 控件并剔除: ${item.text}`);
         state.deadSelectors.add(item.selector);
-        state.deadIdentities.add(itemIdentity(item));
         continue;
       }
 
@@ -2624,85 +2114,6 @@ async function exploreNavTree(
         );
         if (specs.length > 0) {
           state.actionsByKey.set(item.selector, specs);
-          // ⚠ 同时按**稳定身份**登记（2026-10-30 真实 OA 取证修复）：
-          //   落地 URL = 该页真实功能地址（不随 DOM 重建变）⇒ 组装时按 URL 挂得上。
-          const landedKey = outcome.landedUrl ?? state.urlByKey.get(item.selector);
-          if (landedKey && landedKey.startsWith('http')) {
-            const prev = state.actionsByUrl.get(landedKey);
-            state.actionsByUrl.set(landedKey, prev ? mergeActionSpecs(prev, specs) : specs);
-          }
-          // 页面文本兜底（同名页面在树里可能有多个节点 ⇒ 合并而不是覆盖）
-          const prevText = state.actionsByText.get(item.text);
-          state.actionsByText.set(item.text, prevText ? mergeActionSpecs(prevText, specs) : specs);
-        }
-      }
-    }
-  }
-
-  // ═══════════════════════════════════════════════════════════════════════
-  // 激活组收尾（2026-10-30 真实 OA 取证修复）
-  //
-  // 问题：「换组认领」只覆盖「点击了**非激活**的一级菜单」——
-  //   点**当前已激活**的那一个时，侧栏组**不变**（本来就显示着它的那一组）
-  //   ⇒ 换组信号为假 ⇒ 认领不到 ⇒ 该组侧栏项**平铺成顶层**
-  //   ⇒ 「一级目录」缺失（主模块列拿不到目录名），实测 OA：
-  //     侧栏 7 项（我的流程/已办任务/待办任务/…）全平铺，顶栏一级菜单
-  //     「我的办公」反而成了没有子节点的兄弟节点，且被「未落地未换组」误剔除。
-  //
-  // 识别「激活组」的判据（**行为维度、通用、零类名**）：
-  //   遍历所有顶层顶栏项，记录每个点击后的**侧栏组指纹**；
-  //   其中**恰好一个**项的指纹 == **初始**侧栏组指纹 ⇒ 它就是当前激活的一级菜单。
-  //   · OA：点「我的办公」⇒ 侧栏仍是初始组（它是激活组）；点其它一级菜单 ⇒ 侧栏换组
-  //     ⇒ 唯一命中 ⇒ 识别成功。
-  //   · ruoyi：顶栏全是部件，点谁侧栏都不变 ⇒ **多个**项命中初始指纹
-  //     ⇒ 不唯一 ⇒ **不识别、不认领** ⇒ 侧栏菜单保持 DOM 原生层级（不会错挂）。
-  //
-  // 收尾动作：**再点它一次** —— 此时侧栏显示的是别的组，它会**换组**
-  //   ⇒ 复用的就是已经验证过的「换组认领」路径（零新增认领逻辑）。
-  //   同时要：① 从 deadSelectors 移除（它被误剔了）；② 清掉该组侧栏项的 visited
-  //   （第一遍它们作为顶层项被遍历过，否则认领时会被 visited 过滤掉）。
-  // ═══════════════════════════════════════════════════════════════════════
-  if (depth === 0 && state.initialSideGroupFp !== null && state.initialSideGroupItems.length > 0) {
-    const candidates = [...state.topbarSideGroupFp.entries()].filter(
-      ([, fp]) => fp === state.initialSideGroupFp,
-    );
-    if (candidates.length === 1) {
-      const actSel = candidates[0][0];
-      const actItem = state.topbarItems.get(actSel);
-      if (actItem) {
-        console.log(
-          `[explore] 识别到当前激活的一级菜单（唯一侧栏组未变项）: ${actItem.text}，直接建立父子关系`,
-        );
-        // ① 它被「未落地未换组」误剔了 ⇒ 恢复
-        state.deadSelectors.delete(actSel);
-        state.rejectedSelectors.delete(actSel);
-        // 同理要恢复「容器形态 + 文本」身份（它刚被误剔并登记了身份）
-        state.deadIdentities.delete(itemIdentity(actItem));
-        // ② 该组侧栏项在第一遍是作为顶层项被遍历的 ⇒ 清 visited，否则认领时会被过滤
-        for (const c of state.initialSideGroupItems) {
-          state.visitedSelectors.delete(c.selector);
-        }
-        // ③ **直接用「初始侧栏组」建立父子关系**（不再重新点击）：
-        //   ⛔ 重新点击**无效** —— 已激活的一级菜单点下去，侧栏切回**它自己**那一组
-        //     （组没变 ⇒ 仍无换组信号 ⇒ 依然认领不到）。真实 OA 亦如此。
-        //   ⇒ 激活组的侧栏项**本来就属于它**（点它时侧栏显示的正是它的那一组）
-        //     ⇒ 直接挂上即可。
-        const claimed = state.initialSideGroupItems.filter(
-          (c) => c.selector !== actItem.selector,
-        );
-        if (claimed.length > 0) {
-          console.log(
-            `[explore] 激活组侧栏项归入该一级菜单（${claimed.length} 项）: ${actItem.text}`,
-          );
-          for (const c of claimed) {
-            c.parentSelector = actItem.selector;
-            state.allItems.set(c.selector, c);
-          }
-          state.verifiedSelectors.add(actItem.selector);
-          // ⛔ **不再递归遍历**（2026-10-30 真实 OA 取证）：
-          //   这些项在第一遍已作为顶层项被遍历过（按钮也已在「就地采集」时采到），
-          //   而此时侧栏已切到别的组 ⇒ 再点一次**必然失败**（实测 28 次「菜单点击失败」）。
-          //   这里只需要**改父子关系**（parentSelector），内容与按钮保持第一遍的结果。
         }
       }
     }
@@ -2720,26 +2131,6 @@ export async function exploreViaMenus(
 ): Promise<ModuleNode[]> {
   const cfg = { ...DEFAULT_LIMITS, ...opts.limits };
   const startUrl = page.url();
-
-  // ⚠⚠ **探索前把视口拉到足够宽**（2026-10-30 真实 OA 取证修复）：
-  //   后台系统普遍用**响应式布局**（侧栏在窄视口下折叠成图标、菜单文字隐藏）。
-  //   实测：侧车浏览器默认视口 **929px** ⇒ OA 的侧栏 `ul.tab-pane` 组被折叠、
-  //   菜单项高度变 0 ⇒ **采集到折叠态菜单项 → 点击全部失败**
-  //   （实测「菜单点击失败」28 次、按钮只采到 1 个页面）。
-  //   ⇒ 探索前统一设一个宽视口，让布局展开、菜单项真实可见可点。
-  //   ⚠ 只在「当前视口更窄」时放大（不缩小用户已有的大视口）；失败不阻断。
-  try {
-    const vp = page.viewportSize();
-    if (!vp || vp.width < 1600) {
-      await page.setViewportSize({
-        width: 1600,
-        height: vp && vp.height > 950 ? vp.height : 950,
-      });
-    }
-  } catch {
-    /* 宿主不允许改视口时按原视口继续 */
-  }
-
   const ctx = {
     subsystemId: opts.subsystemId,
     systemId: opts.systemId ?? opts.subsystemId,
@@ -2762,40 +2153,17 @@ export async function exploreViaMenus(
       clicked: 0,
       urlByKey: new Map(),
       actionsByKey: new Map(),
-      actionsByUrl: new Map(),
-      actionsByText: new Map(),
-      topLevelSelectors: new Set(),
       visitedSelectors: new Set(),
       allItems: new Map(),
       deadSelectors: new Set(),
-      deadIdentities: new Set(),
       verifiedSelectors: new Set(),
       rejectedSelectors: new Set(),
-      topbarSideGroupFp: new Map(),
-      topbarItems: new Map(),
-      initialSideGroupFp: null,
-      initialSideGroupItems: [],
     };
 
     // 只把**可见项**放进遍历队列；未展开的子菜单候选（hidden）不参与遍历
     //（点不到，遍历只会把它误判成 UI 控件），由 expandAndCollect 在父项展开后取用。
     const topItems = (await collectNavAll(page)).visible;
-    for (const it of topItems) {
-      state.allItems.set(it.selector, it);
-      state.topLevelSelectors.add(it.selector);
-    }
-
-    // ⚠ **初始侧栏组在「采集时」记录**（2026-10-30 真实 OA 取证修复）：
-    //   它代表「页面当前激活的那个侧栏组」⇒ 它属于**当前激活的一级菜单**
-    //   ⇒ 遍历结束时用「唯一指纹」识别出那个一级菜单，把这组项挂到它名下。
-    //   ⛔ 不能在「第一次点击时」记录：那一次点击的项未必是激活组。
-    {
-      const sideItems = topItems.filter((c) => (c.containerKey ?? '').startsWith('sidebar|'));
-      if (sideItems.length > 0) {
-        state.initialSideGroupFp = sideGroupFingerprint(topItems);
-        state.initialSideGroupItems = sideItems;
-      }
-    }
+    for (const it of topItems) state.allItems.set(it.selector, it);
 
     await exploreNavTree(page, topItems, cfg, ctx, state, 0, startUrl);
 
@@ -2810,32 +2178,9 @@ export async function exploreViaMenus(
     //        真实功能页就属于此类），误杀代价（丢失真菜单）大于留一个可疑项。
     //   ⛔ 不做「顶栏 = 部件」的形态剔除：ruoyi 顶栏装部件、OA 顶栏装一级菜单，
     //      两者 DOM 同构，静态判据必然在其中一个上出错（实测会把 OA 一级菜单全部抹掉）。
-    const aliveItems = Array.from(state.allItems.values()).filter((it) => {
-      if (state.deadSelectors.has(it.selector)) return false;
-      if (state.rejectedSelectors.has(it.selector)) return false;
-      // ⚠ 还要按「容器形态 + 文本」身份过滤（2026-10-30 真实 OA 取证）：
-      //   DOM 重渲染会让同一项的 selector 变化 ⇒ allItems 里可能有多个
-      //   同名条目 ⇒ 只按 selector 剔除会漏掉其中一个（实测「全屏显示」
-      //   日志已记录剔除，树里却仍在）。
-      if (state.deadIdentities.has(itemIdentity(it))) return false;
-      // ⚠⚠ **剔除「未验证的深层采集噪声」**（2026-11-02 真实 OA 取证修复）：
-      //   采集阶段会把**所有**看起来像导航的元素塞进 allItems（含顶栏部件
-      //   「导航切换」「全屏显示」）。这些项**不在顶层遍历序列里**（它们在某个
-      //   ul 深处被采集到）⇒ **从未被点击、从未被行为验证** ⇒ 却因为「没被剔除」
-      //   而进了树（实测：日志里它们一行都没有，树里却有）。
-      //   ⇒ 剔除口径（**只针对深层项**，顶层项一律保留）：
-      //     ① 行为验证通过（落地 / 带出子菜单）⇒ 保留
-      //     ② 挂在已验证项下（是它的子菜单）⇒ 保留
-      //     ③ 有**真实落地地址**（页面级功能点）⇒ 保留
-      //     ④ **在顶层遍历序列里** ⇒ 保留（⚠ 宁可留噪声，也不误杀真菜单）
-      //     ⑤ 其余（**深层且未验证**）⇒ 采集噪声 ⇒ 剔除。
-      if (state.verifiedSelectors.has(it.selector)) return true;
-      const parent = it.parentSelector;
-      if (parent && state.verifiedSelectors.has(parent)) return true;
-      const u = state.urlByKey.get(it.selector);
-      if (u && /^https?:\/\//i.test(u)) return true;
-      return state.topLevelSelectors.has(it.selector);
-    });
+    const aliveItems = Array.from(state.allItems.values()).filter(
+      (it) => !state.deadSelectors.has(it.selector) && !state.rejectedSelectors.has(it.selector),
+    );
     if (aliveItems.length === 0) return [];
     const nav = buildNavHierarchy(aliveItems);
 
@@ -2852,14 +2197,7 @@ export async function exploreViaMenus(
     //   「就地采按钮」等于白做（树里仍然只有菜单层级）。
     //   `nav-tree.toModuleNodes` 的 `actionsByKey` 通道会把它们挂成 `type='action'` 子节点
     //   （与 stage-explore 的 `pageActionExplorer` 产出的节点同构）。
-    const tree = toModuleNodes(
-      nav,
-      ctx,
-      state.actionsByKey,
-      state.urlByKey,
-      state.actionsByUrl,
-      state.actionsByText,
-    );
+    const tree = toModuleNodes(nav, ctx, state.actionsByKey, state.urlByKey);
     return normalizeModuleTree(mergeRollupModules(dedupModuleTree(tree)));
   } finally {
     page.off('dialog', onDialog);

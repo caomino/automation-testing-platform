@@ -147,35 +147,24 @@ export function resolveNavUrl(href: string | undefined, baseUrl?: string): strin
 
 /** 层级树 → ModuleNode 树：正确回填 parentId/depth/subsystemId，顶层即模块/页面（不再强制包 system 根）。
  *  actionsByKey：菜单项 key（= 采集时的 selector）→ 该页**就地采集**到的功能点，挂为 action 子节点。
- *  actionsByUrl / actionsByText：**稳定身份**通道（2026-10-30 真实 OA 取证修复）——
- *    selector 通道会失效：Vue 类应用切组时**重建 DOM** ⇒ 采集时拿到的 selector 指向旧节点，
- *    而最终组装的节点 key 来自另一轮采集的 selector ⇒ **按钮挂不上**
- *    （实测日志「就地采到 N」但树里 action=0）。
- *    ⇒ 页面身份改用**落地 URL**（真实功能地址，不随 DOM 重建变）+ **页面文本**兜底。
  *  系统归属由 subsystemId 承载，与下游 feature 阶段主/子模块推导契约一致。 */
 export function toModuleNodes(
   nav: NavNode[],
   ctx: ToModuleCtx,
   actionsByKey?: Map<string, ActionSpec[]>,
   urlByKey?: Map<string, string>,
-  actionsByUrl?: Map<string, ActionSpec[]>,
-  actionsByText?: Map<string, ActionSpec[]>,
 ): ModuleNode[] {
   let counter = 0;
   const build = (nodes: NavNode[], parentId: string | null, depth: number): ModuleNode[] =>
     nodes.map((n) => {
       const id = `n_${counter++}`;
       const hasNavChildren = n.children.length > 0;
-      const url = urlByKey?.get(n.key) ?? resolveNavUrl(n.href, ctx.baseUrl);
       // 颗粒度修复：即使节点有子菜单，也允许挂 actions（识别出的页面功能点），不再因 hasNavChildren 丢弃
-      // ⚠ 查找顺序：**落地 URL（稳定）→ selector（易变）→ 页面文本（兜底）**
-      const actions =
-        (actionsByUrl && url ? actionsByUrl.get(url) : undefined) ??
-        (actionsByKey ? actionsByKey.get(n.key) : undefined) ??
-        (actionsByText ? actionsByText.get(n.label) : undefined);
+      const actions = actionsByKey ? actionsByKey.get(n.key) : undefined;
       const type: ModuleNode['type'] = hasNavChildren ? 'module' : 'page';
       const navChildren = build(n.children, id, depth + 1);
       const actionChildren = (actions ?? []).map((a) => actionToModule(a, id, ctx.subsystemId, depth + 1));
+      const url = urlByKey?.get(n.key) ?? resolveNavUrl(n.href, ctx.baseUrl);
       // 状态口径：**采到实采功能点 → covered**（浏览器实采确认）；
       // 否则按「是否真实导航到页面（拿到可导航 URL）」判定。
       const navigable = !!url && (/^https?:\/\//i.test(url) || url.startsWith('click:'));
