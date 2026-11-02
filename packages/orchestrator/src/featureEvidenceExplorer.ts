@@ -1976,6 +1976,7 @@ export async function exploreFeatureEvidenceMap(
     for (const id of inScopeIds) {
       const u = featurePaths?.[id] ?? profilesById.get(id)?.pageUrl;
       if (!u || u.startsWith('click:')) continue;
+      if (!/^https?:\/\//i.test(u.trim())) continue; // 伪 URL（javascript: 等）不参与域名统计
       const h = hostOf(norm(u));
       if (h) hostCounts.set(h, (hostCounts.get(h) ?? 0) + 1);
     }
@@ -2014,10 +2015,28 @@ export async function exploreFeatureEvidenceMap(
   let lastPageUrl = '';
   for (const id of inScopeIds) {
     const profile = profilesById.get(id);
-    const loc = featurePaths?.[id] ?? profile?.pageUrl ?? ((profile?.sourceSelector || profile?.clickSelector) ? baseUrl : undefined);
+    // ⚠ 2026-10-30 真机取证修正：**「可导航入口」只认 http(s) URL 或 click: 定位器**。
+    //   真实事故（OA）：菜单 href 是 `javascript:;` ⇒ profile.pageUrl 落盘为该伪 URL
+    //   ⇒ 旧实现把它当「页面地址」⇒ 归一化后仍非 http ⇒ 命中 `!/^https?:\/\//i.test(nu)` 的
+    //   **静默 continue** ⇒ 该功能点**根本没进到下方的 `menu:` 菜单路径点击逻辑**
+    //   ⇒ 27 个功能点里 26 个（pageUrl 全是 `javascript:;`）全部采不到证据
+    //   ⇒ needs_review 占比 70%+，只剩少数「顶栏部件」能命中。
+    //   正解：伪 URL（javascript: / # / mailto: 等）**视为「没有页面 URL」**，
+    //   回落到「有 sourceSelector(菜单路径) / clickSelector 就用系统入口 baseUrl」。
+    //   判据是**URL 结构事实**（协议 + 形态），零系统指纹（HARD RULE #0）。
+    const isNavigableLoc = (u: string | undefined): u is string =>
+      !!u && (u.startsWith('click:') || /^https?:\/\//i.test(u.trim()));
+    const rawLoc = featurePaths?.[id] ?? profile?.pageUrl ?? undefined;
+    const loc = isNavigableLoc(rawLoc)
+      ? rawLoc
+      : ((profile?.sourceSelector || profile?.clickSelector) ? baseUrl : undefined);
     if (!loc) {
       evidence[id] = needsReviewEvidence({ featureId: id, actionKind: profile?.actionKind }, '缺少安全页面 URL，无法采集功能点证据').evidence;
       continue;
+    }
+    if (rawLoc && !isNavigableLoc(rawLoc)) {
+      // 保留可观测性：伪 URL 不再静默吞掉（否则线上完全看不出为何整批零采集）。
+      log.info('orchestrator', `feature ${id} 页面地址为非可导航形式（${String(rawLoc).slice(0, 24)}），改用菜单路径入口`);
     }
 
     let nu = '';
