@@ -1757,6 +1757,38 @@ interface ExploreState {
    * 故最终组装时只保留「行为验证通过」的项 + 明确应保留的顶层项。
    */
   verifiedSelectors: Set<string>;
+  /**
+   * **顶层顶栏项的重试候选**（2026-11-02 真实 OA 取证）：
+   *
+   * ## 为什么需要
+   *   OA 的「我的办公」是**初始激活的一级菜单** ⇒ 点击它时侧栏**不变**（本来就是它那组）
+   *   ⇒ 「未落地 + 未换组」信号把它误判成 UI 部件剔除 ⇒ **5 个一级菜单只剩 4 个**
+   *   ⇒ 且它那 7 个侧栏项**平铺到顶层**（层级塌缩）。
+   *
+   * ## 通用解法（行为维度，二轮重试）
+   *   「激活组点它无效，但**换到别的组之后**再点它就会换组」⇒
+   *   ⇒ 第一轮：**不立即判死**，记入本列表；
+   *   ⇒ 第一轮跑完（侧栏已切到别的组）：**再点一次** ⇒
+   *     · 产生换组 ⇒ 它是真一级菜单 ⇒ 认领该组 ✓
+   *     · 仍无变化 ⇒ 它是真正的 UI 部件 ⇒ 这时才判死 ✓
+   *   ⇒ 该重试对**任何系统**都成立（不依赖具体系统名/类名）。
+   */
+  retryCandidates: RawNavItem[];
+  /**
+   * **第二轮重试模式**（2026-11-02 真实 OA 取证）：
+   *
+   * ## 为什么需要
+   *   「我的办公」是**初始激活组** ⇒ 它的 7 个侧栏项在**第一轮**就作为**顶层项**被遍历
+   *   （当时它们正显示在侧栏里）⇒ `visitedSelectors` 已含它们。
+   *   第二轮点「我的办公」时，**换组信号完全成立**（侧栏 2 项 → 7 项），
+   *   但认领过滤 `!state.visitedSelectors.has(c.selector)` 会把它们**全部滤掉**
+   *   ⇒ causal 为空 ⇒ 认领失败 ⇒ 「我的办公」无子项、且被误判为 UI 部件。
+   *
+   * ## 口径
+   *   第二轮里**允许重新认领已访问项** ⇒ 它们能挂到正确的父级（一级菜单）之下
+   *   ⇒ 层级不再塌缩 ✓（第一轮它们是「平铺在顶层」的，因为那时父级还没建立）。
+   */
+  revisitMode: boolean;
   /** 外链 / 危险词等**明确不该进树**的项（与 verifiedSelectors 互斥） */
   rejectedSelectors: Set<string>;
 }
@@ -1806,7 +1838,6 @@ function findSwitchedContainer(
     // ⚠⛔ **「换组」= 替换，不是扩展**（2026-10-29 真实 ruoyi 取证修复）：
     //   两者都会让「集合不同」，但语义完全相反：
     //     · **替换**（OA 一级菜单）：旧的一组菜单消失、换成新的一组
-    //       ⇒ removed ≈ added（两组大小相同时恒等）
     //       ⇒ 这是「一级菜单带出子菜单组」的信号 ⇒ 认领该容器全部项。
     //     · **扩展**（ruoyi 侧栏重渲染 + 子菜单展开 / 顶栏部件点击后整页重渲染）：
     //       旧项**一个都没消失**，只是多了子项
@@ -1814,9 +1845,17 @@ function findSwitchedContainer(
     //       ⇒ 若误判为换组，顶栏部件（如用户名下拉）会把**整个侧栏菜单**
     //         认领到自己名下（实测 ruoyi：「系统管理/系统监控/系统工具/首页」
     //         全被挂到顶栏用户名「若依」下 ⇒ 真菜单丢失）。
+    //
+    // ⚠⚠ **判据是「既有消失又有新增」，不是「removed ≥ added」**（2026-11-02 真实 OA 取证修复）：
+    //   OA **相邻两组的项会文本重叠**（实测：「项目管理」组含「工时管理」，
+    //   「行政管理」组也含「工时管理」）⇒ 从 pms 切到 oa 时
+    //   **removed=1（仅「项目管理」消失）而 added=6** ⇒ 旧的 `removed >= added` **不成立**
+    //   ⇒ 换组被漏判 ⇒ 「行政管理」这个**真一级菜单**被剔除。
+    //   ⇒ 正确口径：**removed ≥ 1 且 added ≥ 1**（替换）；
+    //     而「扩展」的特征是 **removed = 0**（旧项一个都没消失）⇒ 仍被正确排除 ✓。
     const added = Array.from(set).filter((t) => !prev.has(t)).length;
     const removed = Array.from(prev).filter((t) => !set.has(t)).length;
-    if (removed >= 1 && removed >= added) return k;
+    if (removed >= 1 && added >= 1) return k;
   }
   return undefined;
 }
@@ -2038,7 +2077,10 @@ async function exploreNavTree(
             (c) =>
               c.containerKey === switchedContainer &&
               c.selector !== item.selector &&
-              !state.visitedSelectors.has(c.selector),
+              // ⚠ **第二轮允许重新认领已访问项**（2026-11-02 真实 OA 取证）：
+              //   激活组的侧栏项在第一轮已作为顶层项被遍历 ⇒ 若仍排除 visited
+              //   ⇒ 换组认领到 0 项 ⇒ 一级菜单无子项（层级塌缩）。
+              (!state.visitedSelectors.has(c.selector) || state.revisitMode),
           );
           if (causal.length > 0) {
             console.warn(
@@ -2159,9 +2201,19 @@ async function exploreNavTree(
       // 点击前后**其它导航容器**的可见项集合是否变化（换组信号）
       const otherContainerChanged = containersChanged(navBefore, navAfter, item.containerKey);
       if (isTopbarItem && urlUnchanged && crossContainerCount < 2 && !otherContainerChanged) {
+        // ⚠⚠ **顶层顶栏项不立即判死**（2026-11-02 真实 OA 取证）：
+        //   「我的办公」是**初始激活的一级菜单** ⇒ 点它侧栏**不变**（本来就是它那组）
+        //   ⇒ 落到这条判据被剔除 ⇒ 5 个一级菜单只剩 4 个、其侧栏项平铺到顶层。
+        //   ⇒ 改为**记入重试候选**，等第一轮跑完（侧栏已切到别的组）**再点一次**：
+        //     · 这次若产生换组 ⇒ 它是真一级菜单（激活组）⇒ 认领成功 ✓
+        //     · 仍无变化 ⇒ 它才是真正的 UI 部件 ⇒ 第二轮才判死 ✓
         console.warn(
-          `[explore] 顶栏项点击后 URL 未变、其它导航容器内容未变、也未带出成组菜单，判定为 UI 部件并剔除: ${item.text}`,
+          `[explore] 顶栏项点击后 URL 未变、其它导航容器内容未变、也未带出成组菜单，记入重试候选: ${item.text}`,
         );
+        if (depth === 0) {
+          state.retryCandidates.push(item);
+          continue;
+        }
         state.deadSelectors.add(item.selector);
         continue;
       }
@@ -2194,8 +2246,13 @@ async function exploreNavTree(
       if (causal.length > 0 && !outcome.landed && !isGroupSwitch && !hasRealTarget) {
         // 未落地 + 没有换组 + 无真实导航目标 ⇒ 只是重渲染产生的零星变化 ⇒ UI 部件，剔除
         console.warn(
-          `[explore] 点击未落地且未换组（仅零星重渲染变化），判定为 UI 部件并剔除: ${item.text}`,
+          `[explore] 点击未落地且未换组（仅零星重渲染变化），记入重试候选: ${item.text}`,
         );
+        // ⚠ 同上：**顶层顶栏项不立即判死**（激活组点它侧栏不变 ⇒ 误剔真一级菜单）
+        if (depth === 0 && isTopbarItem) {
+          state.retryCandidates.push(item);
+          continue;
+        }
         state.deadSelectors.add(item.selector);
         continue;
       }
@@ -2328,6 +2385,8 @@ export async function exploreViaMenus(
       allItems: new Map(),
       deadSelectors: new Set(),
       verifiedSelectors: new Set(),
+      retryCandidates: [],
+      revisitMode: false,
       rejectedSelectors: new Set(),
     };
 
@@ -2337,6 +2396,54 @@ export async function exploreViaMenus(
     for (const it of topItems) state.allItems.set(it.selector, it);
 
     await exploreNavTree(page, topItems, cfg, ctx, state, 0, startUrl);
+
+    // ⚠⚠ **第二轮：重试「第一轮无变化」的顶层顶栏项**（2026-11-02 真实 OA 取证）：
+    //   「我的办公」是**初始激活的一级菜单** ⇒ 第一轮点它时侧栏**不变**（本来就是它那组）
+    //   ⇒ 被「未落地 + 未换组」判据剔除 ⇒ 5 个一级菜单只剩 4 个、其侧栏项平铺到顶层。
+    //   ⇒ 第一轮跑完后，**侧栏已切到别的组** ⇒ 此时再点它就会换组 ⇒ 认领成功 ✓
+    //   ⇒ 仍无变化的（如「全屏显示」「便签」）⇒ 这才是真正的 UI 部件 ⇒ 判死 ✓
+    //   ⇒ 该重试对**任何系统**都成立（纯行为，不依赖系统名/类名）。
+    if (state.retryCandidates.length > 0) {
+      const retry = state.retryCandidates;
+      state.retryCandidates = [];
+      console.log(
+        `[explore] 第二轮重试 ${retry.length} 个「第一轮无变化」的顶层项（激活组需要换组后才能体现）`,
+      );
+      // ⚠⚠ **必须清除「已访问」标记**（2026-11-02 真实 OA 取证）：
+      //   第一轮已把候选加入 `visitedSelectors` ⇒ 第二轮会被
+      //   「已访问 ⇒ 跳过」直接跳过 ⇒ 重试永远不发生（实测：激活组仍被剔除）。
+      for (const r of retry) state.visitedSelectors.delete(r.selector);
+
+      // ⚠⚠ **重试前必须先把侧栏「切走」**（2026-11-02 真实 OA 取证）：
+      //   候选里若包含**当前激活组**（「我的办公」—— 它的组此刻正显示着），
+      //   点它侧栏**不变** ⇒ 仍然没有换组信号 ⇒ 依旧被剔除。
+      //   ⇒ 先点一个**第一轮已验证「会换组」的顶层项**，把侧栏切到别的组，
+      //     再点候选 ⇒ 激活组此时点它就会换组 ⇒ 认领成功 ✓
+      //   ⇒ 通用做法（不依赖系统名/类名）：用「已验证会换组的项」做基线。
+      const baseline = Array.from(state.allItems.values()).find(
+        (it) =>
+          state.verifiedSelectors.has(it.selector) &&
+          (it.containerKey ?? '').startsWith('topbar|') &&
+          !retry.some((r) => r.selector === it.selector),
+      );
+      if (baseline) {
+        console.log(`[explore] 第二轮重试前先切换到已验证的组: ${baseline.text}`);
+        await safeClick(page, baseline.selector, cfg.settleMs, baseline.text, baseline.href);
+      }
+
+      // 第二轮里若仍无变化 ⇒ 真正判死（清掉第一轮「未判死」的宽容）
+      const before = new Set(state.deadSelectors);
+      // ⚠ 第二轮：**允许重新认领已访问项**（激活组的侧栏项第一轮已遍历过）
+      state.revisitMode = true;
+      await exploreNavTree(page, retry, cfg, ctx, state, 0, startUrl);
+      state.revisitMode = false;
+      for (const r of retry) {
+        if (!state.verifiedSelectors.has(r.selector) && !before.has(r.selector)) {
+          // 第二轮仍无验证通过 ⇒ 判死（UI 部件）
+          state.deadSelectors.add(r.selector);
+        }
+      }
+    }
 
     if (state.allItems.size === 0) return [];
 

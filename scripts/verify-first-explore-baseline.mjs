@@ -56,12 +56,19 @@ function log(...a) {
   if (!jsonOnly) console.log(...a);
 }
 
-function resolveCdp() {
+async function resolveCdp() {
   if (cdpArg) return cdpArg;
   // 依次尝试：本机自起的浏览器（9333）/ agent-browser 的 CDP
   // ⚠ 用 127.0.0.1 而不是 localhost：Windows 上 localhost 会解析到 ::1，
   //   而浏览器只监听 127.0.0.1 ⇒ 连接失败（2026-11-02 实测踩坑）
-  const candidates = ['http://127.0.0.1:9333'];
+  // ⚠ 端点候选顺序：**独立验证浏览器优先**（2026-11-02 改进）：
+  //   在**用户自己的窗口**里跑探索会污染他的会话（点折叠开关 ⇒ 侧栏折起；
+  //   会话被踢 ⇒ 他下次用就是登录页）⇒ 验证必须跑在一次性独立浏览器里。
+  const candidates = [
+    'http://127.0.0.1:9411', // 一次性独立验证浏览器（推荐）
+    'http://127.0.0.1:9333',
+    'http://127.0.0.1:50687',
+  ];
   try {
     const ab = execSync(
       'C:/Users/caomi/.workbuddy/binaries/node/versions/22.22.2/agent-browser get cdp-url',
@@ -71,15 +78,59 @@ function resolveCdp() {
   } catch {
     /* agent-browser 不可用 */
   }
+  // ⚠ **必须挑「目标系统已登录」的那个端点**（2026-11-02 踩坑）：
+  //   机器上可能同时开着多个浏览器实例（我的调试窗口 / agent-browser / 用户自己的窗口），
+  //   它们的登录态**互不相同** ⇒ 随机取第一个会拿到**未登录**的那个 ⇒
+  //   报「目标系统未登录（环境问题）」而误以为代码坏了。
+  //   ⇒ 遍历所有候选，逐个检查「是否存在目标系统 URL 的页面且已登录」，取第一个满足的。
+  const targetHost = (() => {
+    try {
+      return new URL(BASELINE[targetArg].url).host;
+    } catch {
+      return '';
+    }
+  })();
+  const reachable = [];
   for (const c of candidates) {
     try {
       const out = execSync(`curl -s -m 4 ${c.replace(/^ws/, 'http')}/json/version`, { encoding: 'utf8' });
-      if (out.includes('webSocketDebuggerUrl')) return out.match(/"webSocketDebuggerUrl"\s*:\s*"([^"]+)"/)?.[1] ?? c;
+      if (out.includes('webSocketDebuggerUrl')) {
+        reachable.push(out.match(/"webSocketDebuggerUrl"\s*:\s*"([^"]+)"/)?.[1] ?? c);
+      }
     } catch {
       /* 试下一个 */
     }
   }
-  return null;
+  if (reachable.length === 0) return null;
+  if (targetHost) {
+    for (const ws of reachable) {
+      try {
+        const { chromium } = await import('playwright');
+        const b = await chromium.connectOverCDP(ws);
+        const ctx = b.contexts()[0];
+        let found = false;
+        for (const p of ctx.pages()) {
+          if (!p.url().includes(targetHost)) continue;
+          const logged = await p
+            .evaluate(() => !!document.querySelector('#topMenu, .el-menu, .sidebar-menu, ul.treeview'))
+            .catch(() => false);
+          if (logged) {
+            found = true;
+            break;
+          }
+        }
+        await b.close();
+        if (found) {
+          console.log(`已选端点（目标系统已登录）: ${ws}`);
+          return ws;
+        }
+      } catch {
+        /* 试下一个 */
+      }
+    }
+  }
+  console.log(`⚠ 所有端点的目标系统均未登录，仍使用第一个: ${reachable[0]}`);
+  return reachable[0];
 }
 
 const target = BASELINE[targetArg];
@@ -88,7 +139,7 @@ if (!target) {
   process.exit(2);
 }
 
-const cdp = resolveCdp();
+const cdp = await resolveCdp();
 if (!cdp) {
   console.error(
     '✗ 找不到可连接的已登录浏览器。\n' +
