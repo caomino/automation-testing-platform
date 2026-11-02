@@ -66,6 +66,41 @@
 
 ---
 
+## ⛔ HARD RULE #2 — 首次探索模块：先读模块文档，再改；一次只改一处；必须做基线 A/B
+
+> **适用范围（仅这几个文件）**：`packages/engine-mcp/src/menu-explorer.ts`、`nav-tree.ts`、`page-probe.ts`、
+> `packages/stage-explore/**`。
+> **不适用**（由其他模块负责，**不得越界修改**）：二次探索（`featureEvidenceExplorer.ts` / `manualSupplement.ts`）、
+> 用例生成（`stage-case/**`）、`packages/contracts`（@frozen）。
+
+### 铁律（任一条缺失即违规）
+
+1. **改前必读**：修改上述文件前，**必须先完整阅读 [`docs/首次探索模块-开发规范.md`](docs/首次探索模块-开发规范.md)**。
+   该文档写明了：模块职责与边界、**验收标准与基线快照**、判据白名单、**部件屏蔽链**、
+   真机验收 SOP、已知未闭环。**没读过就不许动手。**
+2. **先找基线**：动手前用 `git log --oneline -- packages/engine-mcp/src/menu-explorer.ts`
+   找到**最后一次真机验收通过**的 commit 作为 **A/B 对照组**。
+   **不要凭记忆判断「之前是好的」**，也不要在没有基线的情况下叠加新判据。
+3. **一次只改一处**：一个 commit 只改**一条**判据/一个函数。禁止一次性堆叠多条「排除/剔除」逻辑。
+4. **必须做基线 A/B**：改完必须用**已登录的真实浏览器**跑一遍，与基线**逐项对比**
+   （节点数 / 按钮数 / URL 真实率 / 部件数）。
+   **节点或按钮减少、或部件增加 ⇒ 判定为回归 ⇒ 立即回滚**，不许「再加一条判据试试」。
+5. **先证明「验证跑的是新代码」**：真机验证前必须确认 dist 已重建、后端 PID 是刚起的那个、
+   日志行数在增长。⛔ **禁只看 `curl /health`**（旧进程也会响应）——
+   2026-11-02 曾连续三轮「真机验证」实际执行的是旧代码（3001 端口被旧进程占用），
+   导致误判「改了没生效」并继续叠加判据，**把功能改坏**。
+6. **新增排除类判据前必须过三问**（详见模块文档 §3.1）：
+   ① 会不会**误杀真菜单**？② 是不是用**静态特征**代替**行为**？③ 对**未知系统**成立吗？
+   任一为否 ⇒ 不得进主干。
+7. **两系统交叉验证**：OA 与 ruoyi **各跑一遍**；只在单一系统上通过的判据不得进主干。
+
+> **事故背景（2026-11-02）**：在已验收通过的版本之上连续叠加 10 处新判据，
+> 真机产出反而从「按钮 25 / URL 真实 / 三级层级 / 部件 0」退化为
+> 「按钮 0 / URL 伪协议 / 层级塌缩 / 部件混入」，且**三轮验证实际跑的是旧代码**。
+> 根因与对策见模块文档 §6.1「越改越离谱的四个已知触发点」。
+
+---
+
 pnpm monorepo (ESM, TypeScript strict, Node >=20, pnpm 9.15.9). A commercial automated-testing platform: a pipeline turns a logged-in system into feature tables, test cases, execution reports, and defect tables.
 
 ## Architecture (contracts-first, stages decoupled)

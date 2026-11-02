@@ -1,0 +1,31 @@
+{
+  "_comment": "首次探索模块的基线快照（真机验证）。改动本模块后用 scripts/verify-first-explore-baseline.mjs 做 A/B：节点/按钮不得低于基线，部件不得多于基线。",
+  "_verifiedAt": "2026-10-30（ruoyi，commit 0b3e473）/ 2026-11-02（OA，回退后基线 commit fd0f5b1）",
+  "targets": {
+    "oa": {
+      "label": "OA bpms（AdminLTE 顶栏一级菜单 + 侧栏 + tab-iframe）",
+      "url": "http://116.204.98.203:8082/bpms/index",
+      "minNodes": 60,
+      "minActions": 25,
+      "maxParts": 0,
+      "mustKeepMenus": ["我的办公", "项目管理", "行政管理", "财务管理", "客户管理"],
+      "partKeywords": ["导航切换", "锁屏", "全屏显示", "便签", "消息", "收起菜单"],
+      "_actual": { "nodes": 60, "modules": 5, "pages": 30, "actions": 25, "parts": 0 },
+      "_knownGaps": [
+        "「项目管理」「客户管理」被『顶栏项点击后 URL 未变、其它导航容器内容未变、也未带出成组菜单』剔除 ⇒ 一级菜单只拿到 3 个（AGENTS.md 要求 5 个）",
+        "部分侧栏二级项『菜单点击失败』（a[data-id=...]）：Vue 重建 DOM 后 selector 失效 ⇒ 覆盖率受损"
+      ]
+    },
+    "ruoyi": {
+      "label": "ruoyi demo（Vue2 侧栏纯菜单 + 顶栏部件）",
+      "url": "https://demo.ruoyi.vip/index",
+      "minNodes": 171,
+      "minActions": 126,
+      "maxParts": 0,
+      "mustKeepMenus": ["系统管理", "系统监控", "系统工具", "首页"],
+      "partKeywords": ["锁屏", "消息", "搜索", "收起菜单", "导航切换", "全屏"],
+      "_actual": { "nodes": 171, "modules": 10, "pages": 36, "actions": 126, "parts": 0 },
+      "_verifiedAt": "2026-10-30 commit 0b3e473；落库读回 171 == 171；耗时 269.6s"
+    }
+  }
+}
