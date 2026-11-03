@@ -1366,6 +1366,38 @@ async function dismissOverlay(page: Page): Promise<boolean> {
 }
 
 /**
+ * 主 frame 的正文长度（用于识别「视图模式切换」而非「导航」）。
+ * ⚠ 只取**主 frame**（功能页常在子 iframe 里 ⇒ 子 frame 变化才是真导航）。
+ */
+async function mainFrameTextLength(page: Page): Promise<number> {
+  try {
+    const main = page.mainFrame();
+    return await main.evaluate(() => {
+      const t = (document.body && (document.body.innerText || document.body.textContent)) || '';
+      return t.replace(/\s+/g, ' ').trim().length;
+    });
+  } catch {
+    return -1;
+  }
+}
+
+/**
+ * URL 是否**仅追加了空锚点**（路径/查询串未变，只多了 `#`）。
+ * ⚠ `#/route` 这类 **hash 路由不算**（那是真导航）。
+ */
+function appendsEmptyAnchor(before: string, after: string): boolean {
+  if (!before || !after) return false;
+  const strip = (u: string): string => {
+    const i = u.indexOf('#');
+    return i >= 0 ? u.slice(0, i) : u;
+  };
+  if (strip(before) !== strip(after)) return false; // 路径/查询串变了 ⇒ 不是「仅追加锚点」
+  const i = after.indexOf('#');
+  if (i < 0) return false; // 没有 hash
+  return after.slice(i + 1).trim() === ''; // hash 为空 ⇒ 仅追加空锚点
+}
+
+/**
  * 点击「第一个可见且可交互」的匹配元素。
  * 为什么必须逐个尝试（OA bpms 实证）：同一菜单项常同时存在于顶栏下拉与侧栏（DOM 两份），
  * Playwright `page.click(sel)` 默认严格模式遇多匹配直接报错，`.first()` 又可能命中隐藏那份而超时
@@ -1438,6 +1470,11 @@ async function safeClick(
   const before = await pageFingerprint(page);
   const mainBefore = page.url();
   const framesBefore = await childFrameUrls(page);
+  // ⚠⚠ **主 frame 正文长度**（点击前）—— 用于识别「视图模式切换」而非「导航到新页面」：
+  //   真实 OA 点顶栏「全屏显示」⇒ 主 frame 的**导航区被隐藏** ⇒ 正文**变短**
+  //   （实测 265 → 189 字符）⇒ 这是**切换视图模式**，不是「导航到另一个功能页」
+  //   ⇒ 不应算「落地」⇒ 否则该部件会被当成真页面留在树里（用户要求：部件 0）。
+  const mainLenBefore = await mainFrameTextLength(page);
   // 点击前的 frame 快照 —— 供「就地采集」定位承载内容的 frame（主 frame vs 新建的 tab iframe）
   const frameSnapshot = { mainUrlBefore: mainBefore, childUrlsBefore: framesBefore };
 
@@ -1569,6 +1606,21 @@ async function safeClick(
     const framesNow = await childFrameUrls(page);
     if (framesNow.some((u) => !framesBefore.includes(u))) { landed = true; break; }
     if ((await pageFingerprint(page)) !== before) {
+      // ⚠⚠⚠ **排除「视图模式切换」（2026-11-03 真实 OA 取证修复）：
+      //   「URL 仅追加空锚点」+「主 frame 正文**变短**」⇒ 是**视图切换**（如全屏）
+      //   ⇒ **不是导航到新页面** ⇒ 不算落地 ⇒ 该项由行为判定剔除（部件 0）。
+      //   ⚠ 口径**很窄**（两个条件同时成立）⇒ 误伤风险低；
+      //     「URL 仅追加空锚点不算落地」本身是**项目既定口径**
+      //     （`docs/首次探索模块-开发规范.md` §5 + 项目记忆），此处只是补齐它的最后一环。
+      const onlyAnchor = appendsEmptyAnchor(mainBefore, page.url());
+      const mainLenAfter = await mainFrameTextLength(page);
+      if (onlyAnchor && mainLenAfter < mainLenBefore) {
+        console.log(
+          `[explore] 内容变化但主 frame 正文变短（${mainLenBefore} → ${mainLenAfter}）且 URL 仅追加空锚点` +
+            ' ⇒ 判为视图模式切换，不算落地',
+        );
+        break;
+      }
       landed = true;
       break;
     }
@@ -1811,6 +1863,23 @@ interface ExploreState {
    * 故最终组装时只保留「行为验证通过」的项 + 明确应保留的顶层项。
    */
   verifiedSelectors: Set<string>;
+  /**
+   * **顶层遍历序列**里的项 selector（= 第一轮采集到的全部可见导航项）。
+   *
+   * ⚠⚠ **为什么需要**（2026-11-03 真实 OA 取证）：
+   *   `state.allItems` 会被**后续每次采集**覆盖（DOM 重建 ⇒ selector 变化）
+   *   ⇒ 深层采集通道会抓到**顶栏部件区**的项（「全屏显示」「曹敏」…），
+   *     它们**不在第一轮的顶层遍历序列里** ⇒ **从未被点击、从未被行为判定**
+   *     ⇒ 却因为「没被 dead/rejected 剔除」而**进了树**（实测真实 OA：
+   *        顶层出现 `[page] 全屏显示 url=…/index#` 与 `[page] 曹敏`）。
+   *   ⇒ 修法：**只有「顶层遍历序列里」的项才能作为根节点进树**
+   *     （深层采集噪声即便同名、selector 也已变 ⇒ 天然不在序列里 ⇒ 被剔除；
+   *      真菜单**一定**在序列里 ⇒ **不会误杀**）。
+   *   ⚠ 这与 2026-11-02 那次「只保留行为验证通过的项」的**关键区别**：
+   *     那次用「verifiedSelectors」判 ⇒ **顶层项的 verified 标记可能未设** ⇒ 误杀真菜单；
+   *     这次用「顶层遍历序列」⇒ 顶层项**必然在内** ⇒ 零误杀风险。
+   */
+  topLevelSelectors: Set<string>;
   /**
    * **顶层顶栏项的重试候选**（2026-11-02 真实 OA 取证）：
    *
@@ -2079,7 +2148,13 @@ async function exploreNavTree(
       }
     } else {
       // 叶子：点击进入页面
-      if (state.clicked >= cfg.maxLeafClicks) return;
+      // ⚠⚠⚠ **预算用尽 ⇒ `continue`（跳过这个叶子），绝不能 `return`**（2026-11-03 真实 OA 取证）：
+      //   原实现是 `return` ⇒ **终止整个遍历** ⇒ 排在后面的**顶层项**永远轮不到
+      //   ⇒ 顶栏部件（「全屏显示」「便签」「曹敏」…）**从未被遍历、从未被行为判定**
+      //   ⇒ 却留在树里（用户要求：「除了菜单之外的东西都要屏蔽」被违反）。
+      //   ⇒ 真实 OA：侧栏叶子很多 ⇒ 很快耗尽 60 的预算 ⇒ 顶层项全部落空。
+      //   ⚠ 顶层项（导航入口）的点击**不计入**叶子预算 ⇒ 它们总是会被遍历 ⇒ 部件必被判定。
+      if (state.clicked >= cfg.maxLeafClicks) continue;
       // 点击前导航快照：支撑叶子级「点击因果」子菜单发现（expandable 判定依赖 DOM 子树，
       // AdminLTE 类系统子菜单在别处刷新，DOM 上不可展开但点击后会出现新导航项）
       const navBefore = (await collectNavAll(page)).visible;
@@ -2470,6 +2545,7 @@ export async function exploreViaMenus(
       allItems: new Map(),
       deadSelectors: new Set(),
       verifiedSelectors: new Set(),
+      topLevelSelectors: new Set(),
       retryCandidates: [],
       revisitMode: false,
       rejectedSelectors: new Set(),
@@ -2478,7 +2554,11 @@ export async function exploreViaMenus(
     // 只把**可见项**放进遍历队列；未展开的子菜单候选（hidden）不参与遍历
     //（点不到，遍历只会把它误判成 UI 控件），由 expandAndCollect 在父项展开后取用。
     const topItems = (await collectNavAll(page)).visible;
-    for (const it of topItems) state.allItems.set(it.selector, it);
+    for (const it of topItems) {
+      state.allItems.set(it.selector, it);
+      // ⚠ 记录「顶层遍历序列」⇒ 组装时用它区分「真菜单」与「深层采集噪声」
+      state.topLevelSelectors.add(it.selector);
+    }
 
     await exploreNavTree(page, topItems, cfg, ctx, state, 0, startUrl);
 
@@ -2559,8 +2639,30 @@ export async function exploreViaMenus(
     const aliveItems = Array.from(state.allItems.values()).filter(
       (it) => !state.deadSelectors.has(it.selector) && !state.rejectedSelectors.has(it.selector),
     );
-    if (aliveItems.length === 0) return [];
-    const nav = buildNavHierarchy(aliveItems);
+    // ⚠⚠⚠ **剔除「从未被遍历验证」的根节点**（2026-11-03 真实 OA 取证修复）：
+    //   真实 OA：顶栏部件区（「全屏显示」「曹敏」…）会被**深层采集通道**抓到
+    //   （DOM 重建 ⇒ selector 已变 ⇒ 不在第一轮的顶层遍历序列里）
+    //   ⇒ **从未被点击、从未被行为判定** ⇒ 却因「没被 dead/rejected 剔除」而进了树
+    //   ⇒ 用户要求「除了菜单之外的东西都要屏蔽」被违反（实测真实 OA 顶层出现
+    //      `[page] 全屏显示 url=…/index#` 与 `[page] 曹敏`）。
+    //   ⇒ 判据（**通用、零类名、零文案**）：
+    //     **一个项若要成为树的根节点（无父），它必须在「顶层遍历序列」里**
+    //     （= 第一轮采集到、被真正遍历过的那些）
+    //     ⇒ 深层采集噪声（selector 已变）天然不在序列里 ⇒ 被剔除；
+    //     **真菜单一定在序列里 ⇒ 零误杀风险**。
+    //   ⚠ 挂在已验证项下的深层项**不受影响**（它们有父 ⇒ 不是根）。
+    const aliveItems2 = aliveItems.filter(
+      (it) => it.parentSelector || state.topLevelSelectors.has(it.selector),
+    );
+    const droppedRoots = aliveItems.length - aliveItems2.length;
+    if (droppedRoots > 0) {
+      console.log(
+        `[explore] 剔除 ${droppedRoots} 个「未被遍历验证」的根节点（深层采集噪声，非菜单）`,
+      );
+    }
+    const aliveFinal = aliveItems2;
+    if (aliveFinal.length === 0) return [];
+    const nav = buildNavHierarchy(aliveFinal);
 
     // 回到起点页（清理浏览器状态）
     if (startUrl) {
