@@ -157,6 +157,13 @@ async function handleStore(
       return jsonResponse(res, 204, true);
     }
 
+    // DELETE /api/store/projects/:id/case-data → 清空项目全部子系统的用例数据（只删用例三表）
+    m = pathname.match(/^\/api\/store\/projects\/([^/]+)\/case-data$/);
+    if (method === 'DELETE' && m) {
+      await store.clearProjectCaseData(m[1]);
+      return jsonResponse(res, 204, true);
+    }
+
     // POST /api/store/projects/:id/systems → addSystem
     m = pathname.match(/^\/api\/store\/projects\/([^/]+)\/systems$/);
     if (method === 'POST' && m) {

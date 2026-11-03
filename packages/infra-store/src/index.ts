@@ -121,6 +121,12 @@ export interface ProjectStore {
   saveCaseGenerationResults(systemId: string, batchId: string, featureResults: unknown[]): Promise<void>;
   /** 读取某次批次的功能点处理结果明细（无则返回空数组） */
   getCaseGenerationResults(systemId: string, batchId: string): Promise<unknown[]>;
+  /**
+   * 清空某项目**全部子系统**的用例数据（case_tables / case_generations / case_generation_results）。
+   * 不影响功能点表、执行结果、模块树、会话等其他数据。
+   * 用于「清空当前项目生成的测试用例」按钮（用户主动发起，非管线自动）。
+   */
+  clearProjectCaseData(projectId: string): Promise<void>;
   saveSession(systemId: string, session: SessionHandle): Promise<void>;
   getSession(systemId: string): Promise<SessionHandle | null>;
   invalidateSession(systemId: string): Promise<void>;
@@ -419,6 +425,30 @@ class SqliteProjectStore implements ProjectStore {
       this.ready().run('DELETE FROM executions WHERE system_id = ?', [sys.id]);
     }
     this.flush();
+  }
+
+  async clearProjectCaseData(projectId: string): Promise<void> {
+    await this.initPromise;
+    const cur = await this.getProject(projectId);
+    if (!cur) throw new Error(`project not found: ${projectId}`);
+    const db = this.ready();
+    db.run('BEGIN');
+    try {
+      for (const sys of cur.systems) {
+        db.run('DELETE FROM case_tables WHERE system_id = ?', [sys.id]);
+        db.run('DELETE FROM case_generations WHERE system_id = ?', [sys.id]);
+        db.run('DELETE FROM case_generation_results WHERE system_id = ?', [sys.id]);
+      }
+      db.run('COMMIT');
+      this.flush();
+    } catch (error) {
+      try {
+        db.run('ROLLBACK');
+      } catch {
+        // Ignore rollback failure; propagate the original error.
+      }
+      throw error;
+    }
   }
 
   // --- System ---

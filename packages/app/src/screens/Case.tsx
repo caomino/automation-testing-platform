@@ -57,6 +57,7 @@ export function Case() {
     caseQualityGateIssues,
     caseGenerations,
     runPipelineCase,
+    clearCaseData,
     getFeatureModules,
     caseGroupAdd,
     caseGroupRemove,
@@ -80,6 +81,7 @@ export function Case() {
     groupId: string;
     stepId?: string;
   } | null>(null);
+  const [confirmClear, setConfirmClear] = useState<{ open: boolean } | null>(null);
   const [editingCell, setEditingCell] = useState<{
     groupId: string;
     stepId?: string;
@@ -350,6 +352,15 @@ export function Case() {
 
   const handleDeleteStep = (groupId: string, stepId: string) => {
     setConfirmDelete({ open: true, groupId, stepId });
+  };
+
+  const handleClearCaseData = () => {
+    setConfirmClear({ open: true });
+  };
+
+  const confirmClearAction = async () => {
+    setConfirmClear(null);
+    await clearCaseData();
   };
 
   const confirmDeleteAction = () => {
@@ -634,6 +645,14 @@ export function Case() {
             onClick={handleGenerateAll}
           >
             {pipelineLoading ? "⏳ 全部生成中..." : "全部生成"}
+          </Button>
+          <Button
+            variant="dng"
+            disabled={pipelineLoading}
+            onClick={handleClearCaseData}
+            title="清空当前项目下所有子系统已生成的测试用例数据（功能点、执行结果不受影响）"
+          >
+            🧹 清空本项目用例
           </Button>
           <Button onClick={() => caseGroupAdd()} title="添加新用例分组">
             + 新用例
@@ -969,6 +988,15 @@ export function Case() {
         onConfirm={confirmDeleteAction}
         title="删除确认"
         message="确定要删除此步骤吗？如果是最后一个步骤，整个用例分组将被移除。"
+        danger
+      />
+
+      <ConfirmDialog
+        open={confirmClear?.open ?? false}
+        onClose={() => setConfirmClear(null)}
+        onConfirm={confirmClearAction}
+        title="清空用例数据确认"
+        message="将清空当前项目下所有子系统已生成的测试用例数据（case_tables / case_generations / case_generation_results）。功能点表、执行结果、模块树不受影响。此操作不可恢复，确定继续？"
         danger
       />
     </>

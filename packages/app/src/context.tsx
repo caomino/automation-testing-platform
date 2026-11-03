@@ -1837,6 +1837,26 @@ export function useApp() {
       }
     },
 
+    clearCaseData: async () => {
+      const identity = captureActiveSystem();
+      if (!identity.projectId) {
+        showToast('未选择项目，无法清空用例数据');
+        return false;
+      }
+      try {
+        await dataApi.clearProjectCaseData(identity.projectId);
+        if (isActiveSystem(identity)) {
+          dispatch({ type: 'PIPELINE_UPDATE_CASE', rows: [], groups: [], meta: state.metaHeader, workbook: [] });
+          dispatch({ type: 'PIPELINE_SET_CASE_GENERATIONS', generations: [] });
+        }
+        showToast('已清空当前项目的测试用例数据');
+        return true;
+      } catch (e: any) {
+        showToast(`清空失败：${e.message}`);
+        return false;
+      }
+    },
+
     getFeatureModules: () => {
       const subModules = new Set<string>();
       const mainModules = new Set<string>();

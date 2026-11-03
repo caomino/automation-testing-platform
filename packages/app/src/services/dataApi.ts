@@ -97,6 +97,11 @@ export async function deleteProject(id: string): Promise<void> {
   return apiCall(`/projects/${id}`, { method: 'DELETE' });
 }
 
+/** 清空某项目全部子系统的用例数据（只删用例三表，不动功能点/执行/模块树）。 */
+export async function clearProjectCaseData(projectId: string): Promise<void> {
+  return apiCall(`/projects/${projectId}/case-data`, { method: 'DELETE' });
+}
+
 // ===== System CRUD =====
 
 export async function addSystem(projectId: string, input: {

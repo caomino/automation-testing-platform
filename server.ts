@@ -336,6 +336,16 @@ async function startServer() {
     }
   });
 
+  // 清空某项目全部子系统的用例数据（只删用例三表，不动功能点/执行/模块树）。
+  app.delete('/api/store/projects/:id/case-data', async (req: Request, res: Response) => {
+    try {
+      await store.clearProjectCaseData(req.params.id);
+      res.status(204).json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   app.post('/api/store/projects/:id/systems', async (req: Request, res: Response) => {
     try {
       const sys = await store.addSystem(req.params.id, req.body);
