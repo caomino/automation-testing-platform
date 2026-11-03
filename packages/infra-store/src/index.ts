@@ -5,7 +5,7 @@
  *   接口冻结，实现可替换。
  */
 import type { Project, System, FeatureArtifact, FeatureRow, CaseSheet, ExecutionResult, SystemType, SessionHandle, CaseGenerationContext } from '@test-platform/contracts';
-import { FeatureArtifactSchema } from '@test-platform/contracts';
+import { FeatureArtifactSchema, DEFAULT_FEATURE_COLUMNS } from '@test-platform/contracts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -538,12 +538,128 @@ class SqliteProjectStore implements ProjectStore {
   async saveFeatureArtifact(systemId: string, artifact: FeatureArtifact): Promise<void> {
     await this.initPromise;
     const validated = FeatureArtifactSchema.parse(artifact);
-    this.ready().run(
-      `INSERT INTO feature_tables (system_id, data) VALUES (?, ?)
-       ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
-      [systemId, JSON.stringify(validated)]
+    const db = this.ready();
+    // ⛔ 2026-11-03 真机取证修正：**功能点换代 ⇒ 旧代用例产物必须原子失效**。
+    //   真实事故：功能点表换代（86→78→32 行，ID 全变）后，旧代用例产物与明细**滞留库中**
+    //   （用例 ID ∩ 当前功能点 ID = 0）⇒ 屏③「测试用例」显示的是上一代用例 + 上一代阻塞问题
+    //   ⇒ 屏②「功能点审核」显示的是当前代 ⇒ **两屏完全对不上**。
+    //   根因：`stage-case` 的代际守卫只在**跑 case 时**触发；换代后没再跑 case ⇒ 守卫从未执行。
+    //   正解：写功能点表的这一刻就**原子**做掉旧代失效（同一事务）。
+    //   ⚠ 人工编辑行（`manualEdited` / `origin==='user_edited'`）是人的劳动成果，
+    //   **绝不因功能点换代而丢失**（与 `stage-case/merge.ts` 的 `isCanonicalRow` 同口径）。
+    const incomingIds = new Set<string>(
+      (Array.isArray(validated) ? validated : (validated.table ?? []))
+        .flat()
+        .map((row: unknown[]) => String(row?.[DEFAULT_FEATURE_COLUMNS.testPointId] ?? ''))
+        .filter(Boolean),
     );
-    this.flush();
+    const previousStmt = db.prepare('SELECT data FROM feature_tables WHERE system_id = ?');
+    previousStmt.bind([systemId]);
+    const previous = this.one(previousStmt) as { data?: string } | null;
+    let previousIds = new Set<string>();
+    if (previous?.data) {
+      try {
+        const parsed = JSON.parse(previous.data);
+        const prevTable = Array.isArray(parsed) ? parsed : parsed?.table;
+        previousIds = new Set<string>(
+          (Array.isArray(prevTable) ? prevTable.flat() : [])
+            .map((row: unknown[]) => String(row?.[DEFAULT_FEATURE_COLUMNS.testPointId] ?? ''))
+            .filter(Boolean),
+        );
+      } catch {
+        // 旧数据不可解析 ⇒ 视为「无法判定」⇒ 不做失效（保守，避免误删人工成果）
+      }
+    }
+    // 仅在「两代都有 ID 且交集为空」时判定为换代（同代则不动，避免误伤历史产物）。
+    const isGenerationChanged =
+      previousIds.size > 0 && incomingIds.size > 0 && ![...incomingIds].some((id) => previousIds.has(id));
+
+    db.run('BEGIN');
+    try {
+      db.run(
+        `INSERT INTO feature_tables (system_id, data) VALUES (?, ?)
+         ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
+        [systemId, JSON.stringify(validated)],
+      );
+      if (isGenerationChanged) {
+        this.invalidateStaleCaseArtifacts(db, systemId, incomingIds);
+      }
+      db.run('COMMIT');
+      this.flush();
+    } catch (error) {
+      try {
+        db.run('ROLLBACK');
+      } catch {
+        // Preserve the original write error if rollback itself fails.
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * 原子失效「与当前功能点表不同代」的用例产物（保留人工编辑行）。
+   *
+   * - `case_tables`：剔除系统生成行中 caseNo 不在当前功能点 ID 集合内的行；人工编辑行保留。
+   * - `case_generations`：批次元数据描述的是某一代的功能点 ⇒ 换代后全部失效。
+   * - `case_generation_results`：明细逐条对应功能点 ⇒ 只保留当前代 ID 的记录。
+   *
+   * 判据是**行 ID 集合比对**（零系统指纹，符合 HARD RULE #0）。
+   */
+  private invalidateStaleCaseArtifacts(db: any, systemId: string, currentIds: Set<string>): void {
+    const caseStmt = db.prepare('SELECT data FROM case_tables WHERE system_id = ?');
+    caseStmt.bind([systemId]);
+    const caseRow = this.one(caseStmt) as { data?: string } | null;
+    if (caseRow?.data) {
+      try {
+        const sheets = JSON.parse(caseRow.data) as CaseSheet[];
+        if (Array.isArray(sheets)) {
+          const isManual = (row: any): boolean => row?.manualEdited === true || row?.origin === 'user_edited';
+          const nextSheets = sheets
+            .map((sheet) => ({
+              ...sheet,
+              rows: (sheet.rows ?? []).filter(
+                (row: any) => isManual(row) || currentIds.has(row?.caseNo ?? ''),
+              ),
+            }))
+            .filter((sheet) => (sheet.rows ?? []).length > 0);
+          db.run(
+            `INSERT INTO case_tables (system_id, data) VALUES (?, ?)
+             ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
+            [systemId, JSON.stringify(nextSheets)],
+          );
+        }
+      } catch {
+        // 旧数据不可解析 ⇒ 保持原样（保守）
+      }
+    }
+    db.run('DELETE FROM case_generations WHERE system_id = ?', [systemId]);
+    // ⚠ sql.js：必须用 step()/getAsObject() 逐行取，`prepare().all()` 不可用。
+    const resultsStmt = db.prepare('SELECT batch_id, data FROM case_generation_results WHERE system_id = ?');
+    resultsStmt.bind([systemId]);
+    const resultsRow: Array<{ batch_id: string; data: string }> = [];
+    while (resultsStmt.step()) {
+      resultsRow.push(resultsStmt.getAsObject() as { batch_id: string; data: string });
+    }
+    resultsStmt.free();
+    for (const row of resultsRow) {
+      try {
+        const list = JSON.parse(row.data) as Array<{ featureId?: string }>;
+        if (!Array.isArray(list)) continue;
+        const kept = list.filter((item) => currentIds.has(item?.featureId ?? ''));
+        if (kept.length === list.length) continue;
+        if (kept.length === 0) {
+          db.run('DELETE FROM case_generation_results WHERE system_id = ? AND batch_id = ?', [systemId, row.batch_id]);
+        } else {
+          db.run('UPDATE case_generation_results SET data = ? WHERE system_id = ? AND batch_id = ?', [
+            JSON.stringify(kept),
+            systemId,
+            row.batch_id,
+          ]);
+        }
+      } catch {
+        // 不可解析 ⇒ 跳过该批次（保守）
+      }
+    }
   }
 
   async saveCaseTable(systemId: string, sheets: CaseSheet[]): Promise<void> {

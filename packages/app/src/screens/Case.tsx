@@ -104,6 +104,26 @@ export function Case() {
     return `批次: ${gen.batchId}\n模式: ${gen.mode === 'ai' ? 'AI 辅助' : '无 AI'}\nAI 配置: ${gen.aiConfigId ?? '无'}\nscope: ${gen.scope}${gen.regenerateSelected ? ' · 定点重生成' : ''}`;
   };
 
+  // ⛔ 2026-11-03 真机取证修正：**用例产物与当前功能点表「不同代」必须显式提示**。
+  //   真实事故：功能点表换代（78 → 32 行，ID 全变）后，旧代用例产物与旧代明细滞留库中
+  //   ⇒ 屏③显示上一代用例 + 上一代阻塞问题，屏②显示当前代功能点 ⇒ **两屏完全对不上**。
+  //   判据是**行 ID 集合比对**（零系统指纹，符合 HARD RULE #0）：
+  //   当前功能点 ID 集合与用例 caseNo 集合**无交集** ⇒ 判定为不同代。
+  const currentFeatureIds = useMemo(
+    () => new Set(featureRows.map((r) => String(r.testPointId ?? "")).filter(Boolean)),
+    [featureRows],
+  );
+  const staleCaseCount = useMemo(() => {
+    if (currentFeatureIds.size === 0) return 0;
+    let stale = 0;
+    for (const group of caseGroups) {
+      const no = String(group.caseNo ?? "");
+      if (no && !currentFeatureIds.has(no)) stale += 1;
+    }
+    return stale;
+  }, [caseGroups, currentFeatureIds]);
+  const isStaleGeneration = staleCaseCount > 0 && caseGroups.length > 0;
+
   const moduleTreeData = useMemo(() => {
     const mainMap = new Map<string, { mainName: string; subModules: { name: string; count: number }[] }>();
     for (const row of featureRows) {
@@ -666,6 +686,7 @@ export function Case() {
         {needsReviewCount > 0 && <Tag tone="warn">待复核 {needsReviewCount}</Tag>}
         <span style={{ marginLeft: "auto" }} />
         {caseAiOn && <Tag tone="info">AI 辅助已开启</Tag>}
+        {isStaleGeneration && <Tag tone="warn">用例产物已失效 {staleCaseCount}</Tag>}
         {blockingMessages.length > 0 && <Tag tone="warn">阻塞问题 {blockingMessages.length}</Tag>}
         {isExecutable && <Tag tone="ok">可执行</Tag>}
         {caseGenerations.length > 0 && (
@@ -674,6 +695,29 @@ export function Case() {
           </Button>
         )}
       </div>
+
+      {/* ⛔ 2026-11-03：代际失效提示（用例产物与当前功能点表不是同一代）——
+          真实事故：功能点表换代后旧代用例滞留，用户看到「用例与功能点对不上」却无任何说明。 */}
+      {isStaleGeneration && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: "10px 12px",
+            borderRadius: 8,
+            border: "1px solid rgba(217, 119, 6, 0.35)",
+            background: "rgba(217, 119, 6, 0.08)",
+            color: "var(--mut, #64748b)",
+            fontSize: 12,
+            lineHeight: 1.7,
+          }}
+        >
+          <div style={{ fontWeight: 600, color: "#b45309", marginBottom: 2 }}>
+            ⚠ 当前用例产物与「功能点审核」不是同一代，已失效
+          </div>
+          有 {staleCaseCount} 个用例组的编号不在当前功能点表中（功能点已重新生成）。
+          请回到「功能点审核」页重新确认功能点，然后点击「全部生成」重新生成用例。
+        </div>
+      )}
 
       {showGenHistory && caseGenerations.length > 0 && (
         <Card title="生成批次记录（每组用例可追溯其生成来源）" style={{ marginBottom: 16 }}>

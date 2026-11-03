@@ -1461,8 +1461,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const rawResults = latest?.featureResults;
           if (Array.isArray(rawResults) && rawResults.length > 0) {
             const restoredPaths = artifact && !Array.isArray(artifact) ? (artifact.featurePaths ?? {}) : {};
+            // ⛔ 2026-11-03 真机取证修正：**只恢复与「当前功能点表」同代的明细**。
+            //   真实事故：功能点表换代（78 → 32 行，ID 全变）后，最近一批明细仍是**旧代**
+            //   （78 条）⇒ 恢复出的阻塞问题全部指向旧代功能点
+            //   ⇒ 屏③刷出几十行 `OA_XXX needs_review`，与屏②的功能点完全对不上。
+            //   判据是**行 ID 集合比对**（零系统指纹，符合 HARD RULE #0）。
+            const currentFeatureIds = new Set(
+              toFeatureView(artifact && !Array.isArray(artifact) ? (artifact.table ?? []) : [])
+                .map((r) => String(r.testPointId ?? ''))
+                .filter(Boolean),
+            );
             const restoredIssues = rawResults
               .filter((r: any) => r && !['generated', 'skipped_existing'].includes(String(r.status)))
+              // 同代过滤：当前功能点表有 ID 集合时，旧代明细一律不恢复。
+              .filter((r: any) => currentFeatureIds.size === 0 || currentFeatureIds.has(String(r.featureId ?? '')))
               .map((r: any) => {
                 // ⚠ 2026-10-30：失败原因分类（与生成时同口径）。
                 const noPath = !restoredPaths[r.featureId ?? ''];
