@@ -1330,6 +1330,42 @@ async function collectActionsInPlace(
  * 会重新渲染子菜单 DOM，原先记录的 `:nth-of-type(N)` selector 会失效，但菜单文本稳定。
  */
 /**
+ * 尝试**关闭可能遮挡页面的浮层**（下拉 / 弹层 / 抽屉 / 对话框）。
+ *
+ * ## 为什么需要（2026-11-03 真实 OA 取证）
+ *   真实 OA 顶栏的「便签」这类部件被点后会**打开一个浮层** ⇒ **遮住顶栏**
+ *   ⇒ 之后所有顶栏项的 Playwright click 都因**遮挡**超时失败
+ *   ⇒ 「切走（换组）」点不到 ⇒ 激活组仍无换组信号 ⇒ **激活组被误判成部件** ⇒ 子菜单全丢。
+ *   ⇒ 真机取证证明：被点的 selector **全程有效**（count=1 / visible=true / 文本不变）
+ *     ⇒ 失败原因**不是 selector 失效**，而是**遮挡**。
+ *
+ * ## 通用性（零类名、零系统名、零文案清单 —— HARD RULE #0）
+ *   · 「点部件可能打开浮层」是**通用形态**（任何后台系统的下拉/弹层/抽屉都可能）；
+ *   · 关闭方式用**通用键盘动作**（ESC）⇒ 不依赖任何系统的选择器。
+ *   · 只在「点击失败」后作为**重试前的补救**⇒ 不改变正常路径行为。
+ *
+ * @returns true = 已尝试关闭（可能有关闭动作）
+ */
+async function dismissOverlay(page: Page): Promise<boolean> {
+  const anyPage = page as unknown as {
+    keyboard?: { press?: (k: string) => Promise<void> };
+    evaluate?: (fn: unknown) => Promise<unknown>;
+  };
+  try {
+    if (typeof anyPage.keyboard?.press === 'function') {
+      await anyPage.keyboard.press('Escape');
+      // ⚠ **不在这里等待**：ESC 是同步按键，Playwright 会在 press 返回时已完成。
+      //   （若在此处 setTimeout/waitForTimeout ⇒ 精简桩环境会累积阻塞 ⇒ 测试超时；
+      //     且真实环境每个失败点击多等 200ms 也是性能浪费。）
+      return true;
+    }
+  } catch {
+    /* 忽略：ESC 失败不算致命 */
+  }
+  return false;
+}
+
+/**
  * 点击「第一个可见且可交互」的匹配元素。
  * 为什么必须逐个尝试（OA bpms 实证）：同一菜单项常同时存在于顶栏下拉与侧栏（DOM 两份），
  * Playwright `page.click(sel)` 默认严格模式遇多匹配直接报错，`.first()` 又可能命中隐藏那份而超时
@@ -1493,6 +1529,24 @@ async function safeClick(
     clicked = await tryFallback();
     if (clicked) {
       console.warn(`[explore] selector 失效，已按文本/href 重新定位点击: text="${text}" href="${href}"`);
+    }
+  }
+
+  // ⚠⚠⚠ **点击失败 ⇒ 先关掉可能遮挡的浮层，再重试一次**（2026-11-03 真实 OA 取证修复）：
+  //   真实事故：OA 顶栏的「便签」这类部件被点后**打开一个浮层/面板** ⇒ **遮住顶栏**
+  //   ⇒ 之后**所有**顶栏项的 Playwright click 都因**遮挡**而超时失败
+  //   ⇒ 「切走（换组）」点不到 ⇒ 激活组仍无换组信号 ⇒ **激活组被误判成部件**
+  //     ⇒ 其子菜单全丢（用户复测原话：「依旧不点击我的办公中的子菜单」）。
+  //   ⇒ 真机取证证明：该 selector 在整个探索过程中**始终有效**
+  //     （`count=1 / visible=true / 文本不变`）⇒ 失败原因**不是 selector 失效，而是遮挡**。
+  //   ⇒ 通用修法：**先按 ESC 关闭浮层**（任何系统的下拉/弹层都可能被 ESC 关闭）⇒ 再试一次。
+  //   ⚠ 这是**行为维度**的通用处理，零类名、零系统名、零文案清单（HARD RULE #0）。
+  if (!clicked) {
+    const dismissed = await dismissOverlay(page);
+    if (dismissed) {
+      console.log('[explore] 点击失败疑似被浮层遮挡，已关闭浮层后重试');
+      clicked = await tryClick(selector);
+      if (!clicked && (text || href)) clicked = await tryFallback();
     }
   }
 
@@ -2038,7 +2092,38 @@ async function exploreNavTree(
       //   真正的「换组」（OA 一级菜单）带来的是**文本全新**的项，text 判定能正确识别。
       //   （与 expandAndCollect 的 causalNew 口径统一：那边本来就用 text。）
       const navBeforeTexts = new Set(navBefore.map((c) => c.text));
-      const outcome = await safeClick(page, item.selector, cfg.settleMs, item.text, item.href);
+      // ⚠⚠⚠ **顶层项必须用「当前」的 selector**（2026-11-03 真实 OA 取证修复）：
+      //   真实 OA 顶栏 `li` 会被 Vue **重排**（真机连续采样证实：
+      //   `active` 那个 `li` 在索引 0 / 1 / 2 之间来回移动）
+      //   ⇒ 采集时记录的 `:nth-of-type(N)` 是**位置型**身份 ⇒ 重排后**指向别的菜单**
+      //   ⇒ 「点了」但**点的是别的项**（点击成功 ⇒ 不走兜底 ⇒ **静默点错**）
+      //   ⇒ 换组信号落到错误的菜单上 ⇒ **激活组被误判成部件 ⇒ 其子菜单全丢**
+      //     （用户复测原话：「依旧不点击我的办公中的子菜单」）。
+      //
+      //   ⇒ 正解：**重新采集「当前可见项」**，按「容器形态 + 文本」精确匹配
+      //     ⇒ 拿到**此刻正确**的 selector（位置型也没关系 ⇒ 此刻是对的）。
+      //   ⚠ **不能改用「全局按文本定位」**：同名歧义 ——
+      //     真实 OA 顶栏「项目管理」与**侧栏组首项同名** ⇒ 全局文本定位会命中侧栏项
+      //     ⇒ 点了侧栏项 ⇒ 侧栏不变 ⇒ 「切走」失败（实测）。
+      //   ⚠ 只对**顶层项**做：顶层项在**同一形态容器内**文本唯一；
+      //     深层项文本可能重复（多组同名）⇒ 仍用原 selector + 文本兜底。
+      const isTopLevelItem = (item.containerKey ?? '').startsWith('topbar|');
+      let clickSelector = item.selector;
+      if (isTopLevelItem) {
+        const fresh = (await collectNavAll(page)).visible.find(
+          (c) =>
+            (c.containerKey ?? '').startsWith('topbar|') &&
+            c.text === item.text &&
+            c.selector !== item.selector,
+        );
+        if (fresh) {
+          console.log(
+            `[explore] 顶层项 selector 已因列表重排而失效，改用当前可见项: "${item.text}"`,
+          );
+          clickSelector = fresh.selector;
+        }
+      }
+      const outcome = await safeClick(page, clickSelector, cfg.settleMs, item.text, item.href);
       if (!outcome.clicked) continue;
       state.clicked += 1;
       state.visitedSelectors.add(item.selector);
@@ -2428,7 +2513,22 @@ export async function exploreViaMenus(
       );
       if (baseline) {
         console.log(`[explore] 第二轮重试前先切换到已验证的组: ${baseline.text}`);
-        await safeClick(page, baseline.selector, cfg.settleMs, baseline.text, baseline.href);
+        // ⚠⚠ **必须用「当前」的 selector**（2026-11-03 真实 OA 取证修复）：
+        //   baseline 的 selector 是**第一轮采集时**记录的 `:nth-of-type(N)`（**位置型**）
+        //   ⇒ 而真实 OA 顶栏 `li` 会被 Vue **重排**（真机采样：`active` 在 0/1/2 间移动）
+        //   ⇒ 重排后该 selector **指向别的菜单** ⇒ 「切走」这一步**切错了组**
+        //   ⇒ 接着点激活组仍无换组信号 ⇒ **激活组被误判成部件 ⇒ 其子菜单全丢**
+        //     （用户复测原话：「依旧不点击我的办公中的子菜单」）。
+        //   ⇒ 重新采集「当前可见项」，按「容器形态 + 文本」精确匹配 ⇒ 此刻正确的 selector。
+        //   ⚠ 不能改用「全局按文本定位」：同名歧义（顶栏「项目管理」与侧栏组首项同名）。
+        const freshBaseline = (await collectNavAll(page)).visible.find(
+          (c) =>
+            (c.containerKey ?? '').startsWith('topbar|') &&
+            c.text === baseline.text &&
+            c.selector !== baseline.selector,
+        );
+        const baselineSelector = freshBaseline?.selector ?? baseline.selector;
+        await safeClick(page, baselineSelector, cfg.settleMs, baseline.text, baseline.href);
       }
 
       // 第二轮里若仍无变化 ⇒ 真正判死（清掉第一轮「未判死」的宽容）

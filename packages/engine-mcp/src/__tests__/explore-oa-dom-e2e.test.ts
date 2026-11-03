@@ -220,6 +220,45 @@ function makePage(): Harness {
     async hover() {},
   };
 
+  /**
+   * 统一的「点击语义」（**mock 忠实度的关键**）：
+   *   · 点一级菜单 ⇒ 切到它自己的侧栏组（**不落地**：真实 OA 功能页在 iframe 里）
+   *   · 点顶栏部件 ⇒ 什么都不发生（URL/内容都不变）
+   *   · 点侧栏叶子 ⇒ **落地**（URL 变 + 指纹变 + 有功能点）
+   * ⚠ 三条点击路径（selector / locator / getByText）必须**共用**它 ⇒ 行为一致。
+   */
+  const applyClick = (el: Element | null | undefined): void => {
+    if (!el) return;
+    // 元素可能不是 a（如 li / span）⇒ 取它内部真正的可点元素
+    const target =
+      el.tagName === 'A' ? el : ((el.querySelector('a') as HTMLElement | null) ?? el);
+    const text = (target.textContent || '').replace(/\s+/g, ' ').trim();
+    const group = GROUP_OF[text];
+    if (group) {
+      // 真实换组：目标组可见，其余不可见（单容器内可见项集合整体替换）
+      // ⚠ 点一级菜单**不落地**（真实 OA：功能页在 iframe 里，主 frame 不变）
+      state.landed = false;
+      state.activeGroup = group;
+      for (const li of Array.from(doc.querySelectorAll('#leftMenu li'))) {
+        const g = li.getAttribute('data-g');
+        li.setAttribute(
+          'style',
+          (li.getAttribute('style') || '').replace(
+            /display:\w+/,
+            `display:${g === group ? 'block' : 'none'}`,
+          ),
+        );
+      }
+      return;
+    }
+    // 顶栏部件 ⇒ 什么都不发生（不导航、不换组）
+    // ⚠ 真实部件点击后 URL 不变、内容不变（实测 OA「全屏显示」只把 URL 变成 `…#`）
+    if (target.closest('#top-navbar-menu')) return;
+    // 侧栏叶子 ⇒ 模拟落地（URL 变化 + **指纹变化** + 有功能点）
+    state.currentUrl = `http://oa.test/bpms/bpm/leaf/${text}`;
+    state.landed = true;
+  };
+
   const page = {
     url: () => state.currentUrl,
     frames: () => [frame],
@@ -227,30 +266,7 @@ function makePage(): Harness {
     evaluate: (_fn: unknown, arg?: unknown) => frame.evaluate(_fn, arg),
     click: async (sel: string) => {
       clicks.push(sel);
-      const el = doc.querySelector(sel);
-      if (!el) return;
-      const text = (el.textContent || '').trim();
-      const group = GROUP_OF[text];
-      if (group) {
-        // 真实换组：目标组可见，其余不可见（单容器内可见项集合整体替换）
-        // ⚠ 点一级菜单**不落地**（真实 OA：功能页在 iframe 里，主 frame 不变）
-        state.landed = false;
-        state.activeGroup = group;
-        for (const li of Array.from(doc.querySelectorAll('#leftMenu li'))) {
-          const g = li.getAttribute('data-g');
-          li.setAttribute(
-            'style',
-            (li.getAttribute('style') || '').replace(/display:\w+/, `display:${g === group ? 'block' : 'none'}`),
-          );
-        }
-        return;
-      }
-      // 顶栏部件（全屏/锁屏/便签/头像）⇒ **什么都不发生**（不导航、不换组）
-      // ⚠ 真实部件点击后 URL 不变、内容不变（实测 OA「全屏显示」只把 URL 变成 `…#`）
-      if (el.closest('#top-navbar-menu')) return;
-      // 侧栏叶子 ⇒ 模拟落地（URL 变化 + **指纹变化** + 有功能点）
-      state.currentUrl = `http://oa.test/bpms/bpm/leaf/${text}`;
-      state.landed = true;
+      applyClick(doc.querySelector(sel));
     },
     hover: async () => {},
     goto: async (u: string) => {
@@ -260,7 +276,36 @@ function makePage(): Harness {
     waitForLoadState: async () => {},
     on: () => {},
     off: () => {},
-    getByText: () => ({ click: async () => {} }),
+    // ⚠ getByText（Playwright 真实 API）：**按文本定位**（菜单文本是稳定身份）
+    //   ⚠ 必须与 selector 点击**同一语义**（否则 mock 不忠实 ⇒ 测不到真实行为）
+    getByText: (t: string, o?: { exact?: boolean }) => {
+      const exact = o?.exact !== false;
+      const matches = Array.from(doc.querySelectorAll('a, li, span')).filter((el) => {
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        return exact ? txt === t : txt.includes(t);
+      });
+      const n = matches.length;
+      const mk = (i: number) => ({
+        isVisible: async () => {
+          const el = matches[i];
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        },
+        scrollIntoViewIfNeeded: async () => {},
+        click: async () => {
+          const el = matches[i];
+          if (!el) return;
+          clicks.push(`byText:${(el.textContent || '').trim().slice(0, 8)}`);
+          applyClick(el);
+        },
+      });
+      return {
+        count: async () => n,
+        nth: (i: number) => mk(i),
+        first: () => mk(0),
+      };
+    },
   };
   return { page: page as unknown as Page, clicks, state };
 }

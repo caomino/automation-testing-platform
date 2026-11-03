@@ -16,12 +16,39 @@
  */
 import { chromium } from 'playwright';
 import { execSync } from 'child_process';
-import { existsSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import { pathToFileURL } from 'url';
 import path from 'path';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const BASELINE_FILE = path.join(ROOT, 'docs', '首次探索模块-基线快照.json');
+
+/**
+ * 找到「加载了 engine-mcp dist 的后端进程」的启动时间。
+ *
+ * ⚠ 为什么需要（2026-11-03 实测踩坑第 4 次）：
+ *   `engine-mcp` 的 `exports` 指向 **`dist/`** ⇒ 后端进程**启动时**就把 dist 加载进内存
+ *   ⇒ **源码改完不重启 = 改动从未生效**。
+ *   ⇒ 症状极具误导性（日志「没变化」）⇒ 极易误判成「修复无效」⇒ 继续加判据 ⇒ 越改越离谱。
+ *
+ * @returns {{ pid: number; startMs: number } | null} 拿不到时返回 null（不误报）
+ */
+function findBackendProcess() {
+  // 用后端自己的 /health 返回的 uptime 反推启动时间
+  //   => 零跨进程调用（不依赖 netstat / PowerShell —— 跨 shell 在 CI 上不可靠）
+  for (const port of [3001, 3000]) {
+    try {
+      const raw = execSync('curl -s -m 4 http://127.0.0.1:' + port + '/health', { encoding: 'utf8' });
+      const j = JSON.parse(raw);
+      const uptime = Number(j && j.uptime);
+      if (!Number.isFinite(uptime) || uptime <= 0) continue;
+      return { startMs: Date.now() - uptime * 1000, port };
+    } catch {
+      /* 试下一个端口 */
+    }
+  }
+  return null;
+}
 
 /** 基线（已真机验证，见 docs/首次探索模块-开发规范.md §1） */
 const BASELINE = {
@@ -158,6 +185,41 @@ if (!existsSync(distEntry)) {
 // ⚠ Windows 上绝对路径必须转 file:// URL 才能被 ESM loader 加载
 const { exploreViaMenus } = await import(pathToFileURL(distEntry).href);
 
+// ⚠⚠⚠ **闸三：dist 构建时间 vs 后端进程启动时间**（2026-11-03 实测踩坑第 4 次）
+//   事故：`engine-mcp` 的 `exports` 指向 **`dist/`** ⇒ 后端进程**启动时**就把 dist
+//   加载进内存 ⇒ **源码改完不重启 = 改动从未生效**。
+//   ⇒ 症状极具误导性：日志「没变化」⇒ 我误判成「修复无效」⇒ **继续加判据**
+//     ⇒ 越改越离谱（已发生 4 次，2026-11-02/03）。
+//   ⇒ 本闸把这件事变成**机器可判**：
+//     · dist 的 mtime **晚于** 3001 进程的启动时间 ⇒ 进程必然加载的是**旧 dist**
+//       ⇒ 提示「先重启后端」。
+//   ⚠ **重要**：本脚本是**直调 dist 的 exploreViaMenus**（不经后端 3001）
+//     ⇒ 后端进程的新旧**与本次验证无关** ⇒ 默认只**提示**不拦；
+//     ⇒ 只有当验证**经由后端**（前端点按钮 / API 触发）时才需要拦
+//       ⇒ 用 `--strict-backend` 开启（此时退出码 3 = 明确区别于 1=回归 / 2=环境问题）。
+const distMtime = statSync(distEntry).mtimeMs;
+const backendProc = findBackendProcess();
+const strictBackend = args.includes('--strict-backend');
+if (backendProc && backendProc.startMs < distMtime) {
+  const msg =
+    '⚠ **后端进程加载的是旧代码**（若本次验证经由后端，则结果无效，勿据此改判据）\n' +
+    `  · dist 构建时间: ${new Date(distMtime).toLocaleString('zh-CN')}\n` +
+    `  · 后端（端口 ${backendProc.port}）启动时间: ${new Date(backendProc.startMs).toLocaleString('zh-CN')}\n` +
+    '  ⇒ dist 比进程新 ⇒ 该进程**不可能**加载到新代码。\n' +
+    '  ⇒ 若验证经由后端，请**重启后端**（3001）后重跑。\n' +
+    '  ⚠ 本脚本直调 dist ⇒ 本次结果本身**不受**影响。';
+  if (strictBackend) {
+    console.error(msg.replace('⚠', '✗✗') + '\n  ⇒ --strict-backend 模式 ⇒ 退出码 3（既不是回归 1，也不是未登录 2）');
+    process.exit(3);
+  }
+  console.warn(msg);
+} else if (backendProc) {
+  log(
+    `✓ 进程/构建一致性：dist(${new Date(distMtime).toLocaleString('zh-CN')}) ≤ ` +
+      `进程(${new Date(backendProc.startMs).toLocaleString('zh-CN')}) ⇒ 后端加载的是新代码`,
+  );
+}
+
 const browser = await chromium.connectOverCDP(cdp);
 const ctx = browser.contexts()[0];
 const page = ctx.pages().find((p) => p.url().includes(target.host));
@@ -193,6 +255,27 @@ try {
 }
 await page.setViewportSize({ width: 1600, height: 950 }).catch(() => {});
 await page.waitForTimeout(800);
+
+// ⚠⚠⚠ **复位后必须重新检查登录态**（2026-11-03 实测踩坑第 5 次的根因）：
+//   浏览器里 cookie 还在，但**服务端 session 可能已过期**（OA 约 30 分钟）
+//   ⇒ 「跑前复位」的 `page.goto(首页)` 会被 **302 到登录页**
+//   ⇒ 探索在**登录页**上跑 ⇒ 产出 0 节点 ⇒ **被误判成「代码改坏了」**
+//     （今天已因此误判 2 次：一次误回滚了正确改动、一次误加了无用判据）。
+//   ⇒ **复位后立刻重查**：未登录 ⇒ **退出码 2（环境问题）**，不是回归（1）。
+const loggedInAfterReset = await page
+  .evaluate(() => !!document.querySelector('#topMenu, .el-menu, .sidebar-menu, ul.treeview'))
+  .catch(() => false);
+if (!loggedInAfterReset) {
+  console.error(
+    `✗ 复位后目标系统**未登录**（${page.url()}）⇒ 服务端会话已过期。\n` +
+      '  请在该浏览器里重新登录目标系统后重跑。\n' +
+      '  ⚠ 这是**环境问题**（退出码 2），不是代码回归 —— 不要据此去改判据。\n' +
+      '  ⚠ 现象：浏览器里 cookie 还在，但服务端 session 已过期 ⇒ 复位导航被 302 到登录页。',
+  );
+  await browser.close();
+  process.exit(2);
+}
+log(`复位后仍已登录: ${page.url()}`);
 
 // ⚠ **侧栏被折叠 = 环境问题**（退出码 2，不是回归）：
 //   后台系统的侧栏折叠状态常是**持久化**的 ⇒ 上一次探索点过折叠开关后，
