@@ -1989,6 +1989,58 @@ function findSwitchedContainer(
  * containerKey 的形态前缀由浏览器侧 `navZoneShape` 给出（sidebar / topbar），
  * 用于区分「侧栏菜单树」与「顶栏部件区」—— 两者 DOM 同构但语义相反。
  */
+/**
+ * 从「已通过行为判定的存活项」里筛出**可以进树**的项（2026-11-03 真实 OA 生产事故修复）。
+ *
+ * ## 背景：两层「凭空造出一级菜单」的事故
+ *   真实 OA（AdminLTE + tab-iframe）生产探索的树顶层出现：
+ *     · 「全屏显示」「便签」「曹敏」 ← 顶栏部件（用户要求：除了菜单之外的东西都要屏蔽）
+ *     · **两个「客户管理」**           ← 重复的一级菜单
+ *   ⇒ 这些都不是真一级菜单，而是**深层采集噪声**。
+ *
+ * ## 成因（结构性，零类名 / 零文案清单 / 零系统名）
+ *   深层采集通道（`expandAndCollect` 等）在 **DOM 重建**后抓到的项：
+ *     ① 它的 `selector` 已变（不再是第一轮记录的那个）⇒ 不在「顶层遍历序列」里
+ *        ⇒ 若它没有 `parentSelector`，就会被当成**顶层项**放进树；
+ *     ② 它的 `parentSelector` 指向的父级**已在行为判定中被剔除**（判死 / 拒绝）
+ *        ⇒ `buildNavHierarchy` 找不到父级 ⇒ **把它提升为根节点**（孤儿兜底）
+ *        ⇒ 等于凭空造出一个一级菜单。
+ *
+ * ## 判据（结构维度）
+ *   · **根节点**：必须在「顶层遍历序列」里（= 第一轮采集到、被真正遍历过的那些）
+ *     ⇒ 深层采集噪声（selector 已变）天然不在序列里 ⇒ 被剔除；
+ *     ⇒ **真菜单一定在序列里 ⇒ 零误杀**。
+ *   · **孤儿项**：声明了父级、但父级已不在存活集合里 ⇒ 无主的残留
+ *     ⇒ **不得作为顶层菜单出现**。
+ *     ⚠ 两条例外（避免误杀真菜单）：
+ *       ① 它**自己**被当作顶层项遍历过 ⇒ 它是独立入口；
+ *       ② 它**自己**通过了行为验证 ⇒ 它是真菜单。
+ *   ⚠ 父级存活时**不受影响**（正常挂在父级下）⇒ 真菜单的层级不会塌缩。
+ */
+export function selectAliveItems<T extends { selector: string; parentSelector: string | null }>(
+  aliveItems: T[],
+  topLevelSelectors: Set<string>,
+  verifiedSelectors: Set<string>,
+): { alive: T[]; droppedRoots: number; droppedOrphans: number } {
+  // 第一层：根节点必须在「顶层遍历序列」里（深层采集噪声 selector 已变 ⇒ 被剔除）
+  const withParent = aliveItems.filter(
+    (it) => it.parentSelector || topLevelSelectors.has(it.selector),
+  );
+  const droppedRoots = aliveItems.length - withParent.length;
+
+  // 第二层：孤儿项（父级已消失）不得提升为顶层
+  const aliveSelectorSet = new Set(withParent.map((it) => it.selector));
+  const alive = withParent.filter(
+    (it) =>
+      !it.parentSelector ||
+      aliveSelectorSet.has(it.parentSelector) ||
+      topLevelSelectors.has(it.selector) ||
+      verifiedSelectors.has(it.selector),
+  );
+  const droppedOrphans = withParent.length - alive.length;
+  return { alive, droppedRoots, droppedOrphans };
+}
+
 function isTopbarContainer(item: RawNavItem): boolean {
   return (item.containerKey ?? '').startsWith('topbar|');
 }
@@ -2243,8 +2295,29 @@ async function exploreNavTree(
               (!state.visitedSelectors.has(c.selector) || state.revisitMode),
           );
           if (causal.length > 0) {
+            // ⭐⭐⭐ **换组认领成功 ⇒ 撤销这批项此前「判死 / 已访问」的结论**（2026-11-03 真实 OA 取证修复）：
+            //   真实事故（用户复测原话：「**第一个菜单下子菜单依旧未点击**」）：
+            //   ① **第一轮采集时**，**当前激活组**（如「我的办公」）的侧栏子项是**可见**的
+            //      ⇒ 它们被当作**顶层项**进了遍历序列（此时尚不知它们属于谁）；
+            //   ② 遍历到它们时，侧栏**已切到别的组** ⇒ 这些项已不可见 ⇒ 点击不落地
+            //      ⇒ 被判「无落地且无子菜单 ⇒ UI 控件」⇒ 记入 `deadSelectors`；
+            //   ③ **第二轮换组认领成功**（容器整组随本项切换 ⇒ 它们确为本项的子菜单），
+            //      但**判死标记仍在** ⇒ 组装时被整批过滤 ⇒ **「我的办公」成了空节点**
+            //      （真机树里该节点没有子项）。
+            //   ⇒ 判据（**行为维度、零类名 / 零文案清单 / 零系统名**）：
+            //     **「容器整组换组」是比「单项点击未落地」更强的正向证据** ——
+            //     整组随本项切换 ⇒ 该容器当前的全部项就是本项的**子级**（真菜单）。
+            //   ⇒ 故认领成功即**撤销**它们先前的判死结论，并允许**以子项身份重新遍历**
+            //     （否则虽进了树，却采不到按钮与真实 URL ⇒ 功能点为空）。
+            //   ⚠ 只撤销「判死 / 已访问」这类**遍历结论**；`rejectedSelectors`
+            //     （危险词 / 外链）**不撤销** —— 那些是采集层拒绝，与认领无关。
+            for (const c of causal) {
+              state.deadSelectors.delete(c.selector);
+              state.visitedSelectors.delete(c.selector);
+            }
             console.warn(
-              `[explore] 检测到导航容器换组，认领该容器全部项为子菜单（${causal.length} 项）: ${item.text}`,
+              `[explore] 检测到导航容器换组，认领该容器全部项为子菜单（${causal.length} 项）: ${item.text}` +
+                '（并撤销它们此前作为顶层项遍历时的判死结论）',
             );
           }
         }
@@ -2639,28 +2712,21 @@ export async function exploreViaMenus(
     const aliveItems = Array.from(state.allItems.values()).filter(
       (it) => !state.deadSelectors.has(it.selector) && !state.rejectedSelectors.has(it.selector),
     );
-    // ⚠⚠⚠ **剔除「从未被遍历验证」的根节点**（2026-11-03 真实 OA 取证修复）：
-    //   真实 OA：顶栏部件区（「全屏显示」「曹敏」…）会被**深层采集通道**抓到
-    //   （DOM 重建 ⇒ selector 已变 ⇒ 不在第一轮的顶层遍历序列里）
-    //   ⇒ **从未被点击、从未被行为判定** ⇒ 却因「没被 dead/rejected 剔除」而进了树
-    //   ⇒ 用户要求「除了菜单之外的东西都要屏蔽」被违反（实测真实 OA 顶层出现
-    //      `[page] 全屏显示 url=…/index#` 与 `[page] 曹敏`）。
-    //   ⇒ 判据（**通用、零类名、零文案**）：
-    //     **一个项若要成为树的根节点（无父），它必须在「顶层遍历序列」里**
-    //     （= 第一轮采集到、被真正遍历过的那些）
-    //     ⇒ 深层采集噪声（selector 已变）天然不在序列里 ⇒ 被剔除；
-    //     **真菜单一定在序列里 ⇒ 零误杀风险**。
-    //   ⚠ 挂在已验证项下的深层项**不受影响**（它们有父 ⇒ 不是根）。
-    const aliveItems2 = aliveItems.filter(
-      (it) => it.parentSelector || state.topLevelSelectors.has(it.selector),
+    const { alive: aliveFinal, droppedRoots, droppedOrphans } = selectAliveItems(
+      aliveItems,
+      state.topLevelSelectors,
+      state.verifiedSelectors,
     );
-    const droppedRoots = aliveItems.length - aliveItems2.length;
     if (droppedRoots > 0) {
       console.log(
         `[explore] 剔除 ${droppedRoots} 个「未被遍历验证」的根节点（深层采集噪声，非菜单）`,
       );
     }
-    const aliveFinal = aliveItems2;
+    if (droppedOrphans > 0) {
+      console.log(
+        `[explore] 剔除 ${droppedOrphans} 个「父级已消失」的孤儿项（不作为顶层菜单出现）`,
+      );
+    }
     if (aliveFinal.length === 0) return [];
     const nav = buildNavHierarchy(aliveFinal);
 

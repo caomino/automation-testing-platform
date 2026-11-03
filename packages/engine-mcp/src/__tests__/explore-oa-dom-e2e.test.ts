@@ -232,6 +232,14 @@ function makePage(): Harness {
     // 元素可能不是 a（如 li / span）⇒ 取它内部真正的可点元素
     const target =
       el.tagName === 'A' ? el : ((el.querySelector('a') as HTMLElement | null) ?? el);
+    // ⚠⚠⚠ **必须忠实模拟「不可见元素点得动、但什么都不会发生」**（真实浏览器行为）：
+    //   真实 OA 的侧栏组是**整组替换**（display:none 切换）⇒ 遍历到**已被换走的那一组**时，
+    //   它的元素**仍在 DOM 里但不可见** ⇒ Playwright 的 click **会成功**（点到了那个隐藏元素）
+    //   ⇒ 但**页面不会变化** ⇒ 落地判定失败 ⇒ 该项被判「无落地且无子菜单 ⇒ UI 控件」而**判死**。
+    //   ⚠ 若 mock 忽略可见性 ⇒ 这些项会「假落地」⇒ **第一轮就不会判死**
+    //     ⇒ 第二轮的「换组认领」无需复活 ⇒ **测不到真实事故**（假绿）。
+    //   ⇒ 这里显式实现：**隐藏 ⇒ 不改变 URL / 不产生落地**。
+    if (isHiddenByAncestor(target)) return;
     const text = (target.textContent || '').replace(/\s+/g, ' ').trim();
     const group = GROUP_OF[text];
     if (group) {
