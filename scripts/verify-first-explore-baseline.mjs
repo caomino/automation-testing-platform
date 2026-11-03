@@ -316,6 +316,27 @@ const labels = flat.map((n) => n.label);
 const actions = flat.filter((n) => n.type === 'action');
 const parts = flat.filter((n) => target.partKeywords.some((k) => n.label.includes(k)));
 const missingMenus = target.mustKeepMenus.filter((m) => !labels.some((l) => l.includes(m)));
+// ⭐⭐⭐ **「一级菜单必须带子菜单」断言**（2026-11-03 真实 OA 生产事故修复）：
+//   事故：真实 OA 生产探索的树里「我的办公」**没有子菜单**（节点存在但无展开箭头），
+//         而当时的守卫**只检查「一级菜单名是否保留」** ⇒ **假绿放行**（本次元教训）。
+//   ⇒ 必须额外断言：**每个一级菜单下至少有 1 个子节点**（层级不塌缩）。
+//   ⚠ 用「祖先链」而非「父指针」判定（一级菜单可能在树里有多层嵌套）。
+const childCountOf = (label) => {
+  let n = 0;
+  const walk = (nodes, under) => {
+    for (const x of nodes) {
+      const kids = x.children ?? [];
+      const isUnder = under || x.label === label;
+      if (isUnder) n += kids.length;
+      walk(kids, isUnder);
+    }
+  };
+  walk(tree, false);
+  return n;
+};
+const emptyMenus = target.mustKeepMenus
+  .filter((m) => labels.some((l) => l.includes(m)))
+  .filter((m) => childCountOf(m) === 0);
 const realUrls = flat.filter((n) => n.url && /^https?:\/\//i.test(n.url)).length;
 const urlTotal = flat.filter((n) => n.type === 'page').length;
 
@@ -328,6 +349,7 @@ const actual = {
   parts: parts.length,
   partLabels: parts.map((p) => p.label),
   missingMenus,
+  emptyMenus,
   realUrls,
   urlTotal,
 };
@@ -337,6 +359,7 @@ if (actual.nodes < target.minNodes) problems.push(`节点数 ${actual.nodes} < �
 if (actual.actions < target.minActions) problems.push(`按钮数 ${actual.actions} < 基线 ${target.minActions}`);
 if (actual.parts > target.maxParts) problems.push(`顶栏部件 ${actual.parts} > 基线 ${target.maxParts}（${actual.partLabels.join(',')}）`);
 if (missingMenus.length > 0) problems.push(`一级目录缺失：${missingMenus.join(',')}`);
+if (emptyMenus.length > 0) problems.push(`一级菜单下无子菜单（层级塌缩）：${emptyMenus.join(',')}`);
 
 const report = { target: targetArg, label: target.label, baseline: target, actual, problems, pass: problems.length === 0 };
 if (jsonOnly) {
@@ -349,6 +372,7 @@ if (jsonOnly) {
   console.log(`  按钮    ${actual.actions}   带 selector ${actual.actionsWithSelector}   (基线 ≥ ${target.minActions})`);
   console.log(`  部件    ${actual.parts}   (基线 ≤ ${target.maxParts})`);
   console.log(`  一级目录缺失: ${missingMenus.length ? missingMenus.join(',') : '无'}`);
+  console.log(`  无子菜单的一级菜单: ${emptyMenus.length ? emptyMenus.join(',') : '无'}`);
   console.log(problems.length === 0 ? '\n✅ 未低于基线' : `\n❌ 回归：\n   - ${problems.join('\n   - ')}`);
 }
 await browser.close();
