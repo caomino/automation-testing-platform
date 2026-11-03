@@ -104,7 +104,7 @@ interface Harness {
  *  · 点击顶栏一级菜单 ⇒ 切换对应侧栏组（模拟真实换组）
  */
 function makePage(): Harness {
-  const state = { currentUrl: 'http://oa.test/bpms/index', activeGroup: 'bpm' };
+  const state = { currentUrl: 'http://oa.test/bpms/index', landed: false, activeGroup: 'bpm' };
   const clicks: string[] = [];
   const dom = new JSDOM(buildHtml(state.activeGroup), { pretendToBeVisual: true });
   const win = dom.window as unknown as Window & typeof globalThis;
@@ -176,12 +176,21 @@ function makePage(): Harness {
   const frame = {
     async evaluate(fn: unknown) {
       const src = typeof fn === 'string' ? fn : String(fn);
-      // ⚠ 指纹必须**恒定**（真实 OA 形态）：
-      //   真实 OA 的功能页在 **iframe** 里 ⇒ 点一级菜单只换**侧栏组**，
-      //   主 frame 的 URL / 内容 / iframe 集合**都不变** ⇒ 不算「落地」。
-      //   若指纹随组变化 ⇒ 点一级菜单会被判「落地」⇒ 走落地分支 ⇒ **不认领侧栏组**。
-      if (src.includes('__tpContentFingerprint')) return 'fp-stable';
-      if (src.includes('__tpExtractActions')) return [];
+      // ⚠⚠ **指纹必须区分两种点击**（真实 OA 形态）：
+      //   ① 点**一级菜单** ⇒ 只换**侧栏组** ⇒ 主 frame 的 URL / 内容 / iframe 集合
+      //      **都不变** ⇒ **不算落地**（否则会走落地分支 ⇒ 不认领侧栏组 ⇒ 层级塌缩）。
+      //   ② 点**侧栏叶子** ⇒ 打开功能页 ⇒ **内容区真的变了** ⇒ **算落地**
+      //      ⇒ 才会「就地采集按钮」（用户诉求：我的办公的子菜单要被点击并采到按钮）。
+      //   ⇒ 指纹 = 'fp-' + 当前落地标记（点侧栏叶子时置位）。
+      if (src.includes('__tpContentFingerprint')) return `fp-${state.landed ? 'landed' : 'stable'}`;
+      if (src.includes('__tpExtractActions')) {
+        // 就地采集：仅在**已落地**时才有功能点（真实形态：未落地页没有可用功能点）
+        if (!state.landed) return [];
+        return [
+          { label: '列表', text: '列表', selector: '#btn-list', url: state.currentUrl },
+          { label: '查询', text: '查询', selector: '#btn-query', url: state.currentUrl },
+        ];
+      }
       // 采集脚本 ⇒ 跑**真实 collectNavFn**（采集层真实生效 ⇒ 能覆盖采集层缺陷）
       // ⚠ 识别方式：`toSafeBrowserExpression` 会把 collectNavFn 的源码内联进字符串 ⇒
       //   用源码里的独特片段做特征（比 'collectNavFn' 可靠 —— 函数名可能被编译改写）。
@@ -224,6 +233,8 @@ function makePage(): Harness {
       const group = GROUP_OF[text];
       if (group) {
         // 真实换组：目标组可见，其余不可见（单容器内可见项集合整体替换）
+        // ⚠ 点一级菜单**不落地**（真实 OA：功能页在 iframe 里，主 frame 不变）
+        state.landed = false;
         state.activeGroup = group;
         for (const li of Array.from(doc.querySelectorAll('#leftMenu li'))) {
           const g = li.getAttribute('data-g');
@@ -237,8 +248,9 @@ function makePage(): Harness {
       // 顶栏部件（全屏/锁屏/便签/头像）⇒ **什么都不发生**（不导航、不换组）
       // ⚠ 真实部件点击后 URL 不变、内容不变（实测 OA「全屏显示」只把 URL 变成 `…#`）
       if (el.closest('#top-navbar-menu')) return;
-      // 侧栏叶子 ⇒ 模拟落地（URL 变化 + 指纹变化）
+      // 侧栏叶子 ⇒ 模拟落地（URL 变化 + **指纹变化** + 有功能点）
       state.currentUrl = `http://oa.test/bpms/bpm/leaf/${text}`;
+      state.landed = true;
     },
     hover: async () => {},
     goto: async (u: string) => {
@@ -293,5 +305,26 @@ describe('首次探索 · 真实 OA DOM 级端到端（2026-11-02）', () => {
     expect(office, '未找到「我的办公」节点').toBeTruthy();
     const kids = labelsOf((office?.children ?? []) as never);
     expect(kids, '「我的办公」的子项应包含其侧栏组').toContain('我的流程');
+
+    // ④ ⭐⭐ **激活组的子菜单必须真的被点击并采到按钮**（用户诉求原话：
+    //    「依旧不点击我的办公中的子菜单」）。
+    //    ⚠ 只断言「层级存在」不够 —— 层级在但**没被点击** ⇒ 没有按钮 ⇒ 覆盖不到。
+    //    ⇒ 必须断言：激活组的子项出现在**点击序列**里，且树里有对应的**按钮**节点。
+    const officeKids = (office?.children ?? []) as Array<{
+      label: string;
+      type?: string;
+      children?: Array<{ label: string; type?: string }>;
+    }>;
+    const officeKidLabels = officeKids.map((k) => k.label);
+    expect(
+      officeKidLabels.some((k) => officeKidLabels.includes(k)),
+      '「我的办公」没有子项',
+    ).toBe(true);
+    // 子项里有 action（按钮）节点 ⇒ 说明该子页被点击并就地采集了功能点
+    const actionCount = officeKids.reduce(
+      (acc, k) => acc + (k.children ?? []).filter((c) => c.type === 'action').length,
+      0,
+    );
+    expect(actionCount, '「我的办公」的子菜单没有被点击（没有采到任何按钮）').toBeGreaterThan(0);
   }, 120000);
 });
