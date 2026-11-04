@@ -14,7 +14,7 @@
  */
 
 import { spawn, execSync } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, createReadStream, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, createReadStream, appendFileSync, openSync, closeSync } from 'node:fs';
 import { join, resolve, dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createFrontendServer } from './frontend-server.mjs';
@@ -28,6 +28,11 @@ const CONFIG = {
   frontendPort: 5173,
   pidFile: join(ROOT, '.service-pids.json'),
   logFile: join(ROOT, '.service.log'),
+  /**
+   * 后端独立日志文件（append）。
+   * ⚠ 不可改成管道/继承父进程 stdout —— 详见 `startBackendServer()` 里的事故说明。
+   */
+  backendLogFile: join(ROOT, 'logs', 'backend-3001.log'),
 };
 
 function log(msg, level = 'info') {
@@ -227,14 +232,31 @@ async function buildAll() {
 
 function startBackendServer() {
   log('Starting backend API server...', 'info');
+
+  // ⚠⚠⚠ **后端 stdout/stderr 必须写独立日志文件，绝不能 `stdio: 'inherit'`**（2026-11-04 实测事故）
+  //   事故现象：后端「假死」—— 端口 3001 仍在 LISTEN，但 `/health` 也**无响应**（HTTP 000 超时），
+  //   ⇒ 前端拿不到任何数据 ⇒ 表现为「项目管理的数据全丢了」（实际库里有 14 个项目，一条没少）。
+  //   根因链（本机取证闭环）：
+  //     ① 本脚本以 `stdio: 'inherit'` 启动后端 ⇒ 后端 stdout 继承**本进程的 stdout**；
+  //     ② 本进程若由「`… | tee file`」方式启动 ⇒ 它的 stdout 是 **Windows 匿名管道**；
+  //     ③ 管道读端（tee）一旦退出/被杀，管道缓冲（默认 64KB）写满后，
+  //        Node 在 Windows 上**同步写管道** ⇒ **主线程被阻塞、事件循环停摆**
+  //        （连 2 分钟一次的 `setInterval` 日志都停了 ⇒ 不是某个请求挂住，是整个循环死了）；
+  //     ④ 实测后端写入管道 45027 字节后日志停在 18:54:59不再增长，与上述机制吻合。
+  //   修法：后端 stdout/stderr → **独立日志文件**（append 模式，文件写不会因无读者而阻塞）。
+  //   ⚠ 同时保留 `stdio: 'inherit'` 之外的 stdin 忽略，避免后端读取父进程 stdin 而挂住。
+  mkdirSync(dirname(CONFIG.backendLogFile), { recursive: true });
+  const out = openSync(CONFIG.backendLogFile, 'a');
+
   const child = spawn('npx', ['pnpm', '--filter', '@test-platform/orchestrator', 'run', 'server'], {
     cwd: ROOT,
-    stdio: 'inherit',
+    stdio: ['ignore', out, out],
     shell: true,
     detached: false,
   });
+  closeSync(out);
 
-  log(`Backend started with PID ${child.pid}`, 'info');
+  log(`Backend started with PID ${child.pid} (logs: ${CONFIG.backendLogFile})`, 'info');
   return child;
 }
 
