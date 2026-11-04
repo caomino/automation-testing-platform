@@ -42,6 +42,9 @@ const BACKEND = argOf('backend', 'http://localhost:3001');
 const PROJECT_NAME = argOf('project', '');
 const SYSTEM_ID = argOf('system-id', '');
 const OUT = argOf('out', 'D:/newTest/tmp');
+const PROJECT_ID = argOf('project-id', '');
+const SYSTEM_URL = argOf('system-url', '');
+const SYSTEM_NAME = argOf('system-name', '');
 const DB = argOf('db', 'D:/newTest/.data/store/projects.db');
 
 if (!PROJECT_NAME) {
@@ -80,6 +83,82 @@ if (!(await projRow.count())) {
 await projRow.click();
 await page.waitForTimeout(2000);
 log('   ✓ 已切换项目');
+
+// ②b **登录（人工接管两步式）** —— 必须先登录，否则探索会自开**无登录态**的浏览器 ⇒ 产出 0。
+//   ⚠ 2026-11-04 事故：曾用 `TEST_PLATFORM_CDP_URL` 让后端「复用已登录窗口」，
+//     但那个 env 是**全局**开关 ⇒ **登录阶段也去连那个 CDP 端点** ⇒ 端点不在就
+//     `ECONNREFUSED` ⇒ 登录直接失败。⇒ **正确做法是走平台原生流程**：
+//     「登录系统」(launch) → 用户在弹出的浏览器登录 → 「确认登录」(confirm)
+//     → 探索阶段用 takeoverEngine **复用同一个浏览器**。
+log('②b 工作台 → 「登录系统」→ 「启动登录」(launch)…');
+const navWork = page.locator('button.nav', { hasText: '工作台' }).first();
+if (await navWork.count()) {
+  await navWork.click();
+  await page.waitForTimeout(1200);
+}
+const loginBtn = page.locator('button', { hasText: '登录系统' }).first();
+if (!(await loginBtn.count())) {
+  log('   ⚠ 没找到「登录系统」按钮（可能系统已登录）');
+} else {
+  await loginBtn.click();
+  await page.waitForTimeout(1500);
+  // Modal 里点「🚀 启动登录」⇒ 后端 launch ⇒ 平台弹出可见浏览器
+  const launchBtn = page.locator('button', { hasText: '启动登录' }).first();
+  if (await launchBtn.count()) {
+    await launchBtn.click();
+    log('   ✓ 已点「启动登录」⇒ 平台应弹出可见浏览器（请在弹窗里登录）');
+  } else {
+    log('   ⚠ 没找到「启动登录」按钮');
+  }
+  // ⚠ **用后端 confirm 接口轮询登录态**（官方口径）：
+  //   前端「确认登录」按钮**不判断**用户是否真登录（barrier 后就可点），
+  //   而后端 `confirm` 会**实时检查**当前浏览器页（已在目标系统 + 无登录表单 ⇒ ok）
+  //   ⇒ 与前端点确认走的是同一条后端逻辑，但判断准确 ⇒ 可安全轮询。
+  let confirmed = false;
+  for (let i = 0; i < 90; i++) {
+    await page.waitForTimeout(8000);
+    let st = '?';
+    try {
+      const r = await fetch(`${BACKEND}/api/stage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stage: 'login',
+          input: {
+            projectId: PROJECT_ID,
+            systemId: SYSTEM_ID,
+            mode: 'manual-takeover',
+            systemUrl: SYSTEM_URL,
+            takeoverAction: 'confirm',
+          },
+        }),
+      });
+      const j = await r.json();
+      st = j?.data?.loginStatus ?? j?.data?.sessionHandle?.loginStatus ?? '?';
+    } catch (e) {
+      st = 'ERR ' + String(e).slice(0, 60);
+    }
+    if (i % 3 === 0) log(`   [${i * 8}s] 登录态=${st}（请在弹出的浏览器里完成登录）`);
+    if (st === 'ok') {
+      confirmed = true;
+      log('   ✓ 后端 confirm 判定已登录');
+      break;
+    }
+  }
+  if (!confirmed) {
+    log('❌ 等待登录超时（12 分钟）');
+    await page.screenshot({ path: `${OUT}/_pathc-login-timeout.png`, fullPage: true });
+    await browser.close();
+    process.exit(5);
+  }
+  // 前端也点一次「确认登录」，让前端状态机同步（logged_in）⇒ 与真人操作一致
+  const confirmBtn = page.locator('button', { hasText: '确认登录' }).first();
+  if (await confirmBtn.count()) {
+    await confirmBtn.click().catch(() => {});
+    log('   ✓ 已点前端「确认登录」');
+  }
+  await page.waitForTimeout(3000);
+}
 
 log('③ 探索屏 → 点「开始/继续探索」…');
 const navExplore = page.locator('button.nav', { hasText: '探索' }).first();
