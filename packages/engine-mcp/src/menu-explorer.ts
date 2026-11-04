@@ -2743,6 +2743,45 @@ export async function exploreViaMenus(
     //   「就地采按钮」等于白做（树里仍然只有菜单层级）。
     //   `nav-tree.toModuleNodes` 的 `actionsByKey` 通道会把它们挂成 `type='action'` 子节点
     //   （与 stage-explore 的 `pageActionExplorer` 产出的节点同构）。
+    // ⚠⚠⚠ **按 URL 复用已采到的按钮**（2026-11-04 真实 OA 取证修复）：
+    //   用户截图：功能点审核屏里「保证金申请/付款申请/加班申请/请假申请」
+    //   全部 `needs_review` 且**没有按钮**，而用户手动打开时这些页面**明明有**
+    //   「新建付款 / 查询 / 重置」。
+    //   真机取证（逐项诊断 + page-probe 对照实验）：
+    //     · 这批项 `clicked=true landed=true landedUrl=…/bpm/fina/deposit`
+    //       ⇒ **落地判定没问题**；
+    //     · 同一个 URL 在**另一个分组位置**（如「财务管理 > 付款管理 > 付款申请」）
+    //       **采到了按钮**（4 个）⇒ **按钮是能采到的**；
+    //     · 而「同一 URL、另一个位置」的那份**没有** ⇒ 差别只在**那个位置的节点
+    //       有没有被「就地采集」覆盖到**（AdminLTE tab 复用 + 采集时机，
+    //       见 `resolveContentFrame` 的注释）。
+    //   ⇒ 通用修法：**同一个 URL 指向同一个页面 ⇒ 按钮集相同**
+    //     ⇒ 某处已采到、另一处没采到时，**按 URL 复用**（只补齐，不覆盖）。
+    //   ⚠ 判据：**行为维度**（落地地址 = 点击的因果结果），零类名 / 零文案清单 / 零系统名。
+    //   ⚠ 只在「该节点自己没有 action、但同 URL 别处有」时补 ⇒ 不会覆盖已采到的。
+    {
+      const actionsByUrl = new Map<string, ActionSpec[]>();
+      for (const [key, specs] of state.actionsByKey) {
+        if (!specs || specs.length === 0) continue;
+        const url = state.urlByKey.get(key);
+        if (url && !actionsByUrl.has(url)) actionsByUrl.set(url, specs);
+      }
+      let reused = 0;
+      for (const it of aliveFinal) {
+        if (state.actionsByKey.has(it.selector)) continue;
+        const url = state.urlByKey.get(it.selector);
+        if (!url) continue;
+        const specs = actionsByUrl.get(url);
+        if (specs && specs.length > 0) {
+          state.actionsByKey.set(it.selector, specs);
+          reused += 1;
+        }
+      }
+      if (reused > 0) {
+        console.log(`[explore] 按 URL 复用已采到的按钮，为 ${reused} 个节点补齐功能点`);
+      }
+    }
+
     const tree = toModuleNodes(nav, ctx, state.actionsByKey, state.urlByKey);
     return normalizeModuleTree(mergeRollupModules(dedupModuleTree(tree)));
   } finally {
