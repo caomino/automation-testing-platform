@@ -75,14 +75,37 @@ const activeTakeoverEngines = new Map<string, TakeoverEntry>();
  *
  *   正解：过期条目**先探测浏览器是否仍可用**：
  *   - 仍可用 ⇒ **保留跟踪**（仅打日志），让后续阶段继续复用其登录态；
- *   - 不可用（页面已关闭 / 引擎报错）⇒ 才真正移除。
+ *   - 不可用（页面已关闭 / 引擎报错 / **探测超时**）⇒ 才真正移除。
+ *
+ * ⛔ 2026-11-06 真机取证修正：**探测必须有独立短超时**。
+ *   旧实现 `isEngineAlive` 直接 `await engine.getCurrentUrl()`，
+ *   而 MCP 适配器的 `getCurrentUrl()` → `browser_snapshot` 在浏览器通道已死时
+ *   会挂到 SDK 的 90 秒 timeout；本函数是 `void` 异步调用、不 await ⇒
+ *   每 2 分钟就往**已死的 MCP 通道**塞一个挂起请求，占住浏览器连接。
+ *   后果：后续 case 阶段的接管探测（8s 预算）也拿不到响应 ⇒
+ *   二次探索整段被 120s 总预算掐断 ⇒ **83 个功能点零证据**（真实事故）。
+ *   正解：探测加 `PROBE_TIMEOUT_MS` 独立超时；超时即视为引擎不可用并移除跟踪。
  */
+
+/** 接管引擎存活探测的独立超时（毫秒）。必须远小于 MCP SDK 的 90s 请求超时。 */
+const PROBE_TIMEOUT_MS = 5_000;
+
+/** 带独立超时的存活探测：超时与异常都视为「不可用」。 */
 async function isEngineAlive(engine: SessionCapableEngine): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const url = await engine.getCurrentUrl();
+    const probe = engine.getCurrentUrl();
+    const url = await Promise.race([
+      probe,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('接管引擎存活探测超时')), PROBE_TIMEOUT_MS);
+      }),
+    ]);
     return typeof url === 'string' && url.length > 0;
   } catch {
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -123,6 +146,25 @@ export function closeTakeoverEngine(systemId: string): void {
   const entry = activeTakeoverEngines.get(systemId);
   if (entry) {
     console.log(`[stage-login] closeTakeoverEngine called for ${systemId} - browser keeps running`);
+  }
+}
+
+/**
+ * 解除对某个接管引擎的跟踪（**不关闭浏览器**）。
+ *
+ * ⛔ 2026-11-06 真机取证新增：调用方（orchestrator 二次探索）在**探测超时**时调用本函数。
+ *   场景：接管浏览器的 MCP 通道已死（用户关窗 / 会话失效停在登录页），
+ *   `getCurrentUrl()` → `browser_snapshot` 会挂到 SDK 的 90s timeout。
+ *   若继续跟踪该引擎，后续阶段会反复复用这个**已死通道**：
+ *   每个调用都排队等待 ⇒ 整段二次探索被总预算掐断 ⇒ 功能点全部零证据（真实事故）。
+ *
+ *   正解：**只解除跟踪，不关浏览器**（AGENTS.md：浏览器永不关闭）。
+ *   解除后后续阶段改走侧车通道（侧车带持久 profile，登录态可跨后端重启保留）。
+ *   若用户之后在那个窗口重新登录成功，会话仍在浏览器里，重新接管即可再次入表。
+ */
+export function dropTakeoverEngine(systemId: string): void {
+  if (activeTakeoverEngines.delete(systemId)) {
+    console.log(`[stage-login] takeover engine untracked for ${systemId} - browser keeps running, session preserved`);
   }
 }
 
