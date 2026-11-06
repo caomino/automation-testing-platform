@@ -7,9 +7,14 @@
  *   任何一项越界 ⇒ **退出码非 0** ⇒ CI / 本地都能拦住「越改越离谱」。
  *
  * 用法：
- *   node scripts/verify-first-explore-baseline.mjs                # 用基线里的默认目标
- *   node scripts/verify-first-explore-baseline.mjs --cdp ws://...   # 指定已登录浏览器的 CDP
- *   node scripts/verify-first-explore-baseline.mjs --json          # 只输出 JSON（供程序化比对）
+ *   node scripts/verify-first-explore-baseline.mjs                       # 已记录形态（快照 JSON）
+ *   node scripts/verify-first-explore-baseline.mjs --cdp ws://...        # 指定已登录浏览器的 CDP
+ *   node scripts/verify-first-explore-baseline.mjs --json               # 只输出 JSON（供程序化比对）
+ *   node scripts/verify-first-explore-baseline.mjs --target <形态> --url <首页>   # 未知形态：首次基线自举
+ *   node scripts/verify-first-explore-baseline.mjs --config <targets.json>       # 外部形态配置（同名 key 优先）
+ *
+ * ⚠ 全系统适配：--target 不再只认两套内嵌基线。未知形态需给 --url，本次产出作为该形态
+ *   候选基线输出（不自动写入仓库）；回归判定始终与「该形态自身」的已记录基线比较。
  *
  * ⚠ 前置条件：需要一个**已登录**目标系统的浏览器（CDP 可连）。
  *   浏览器连接方式见 docs/首次探索模块-开发规范.md §5.2。
@@ -19,6 +24,7 @@ import { execSync } from 'child_process';
 import { existsSync, statSync } from 'fs';
 import { pathToFileURL } from 'url';
 import path from 'path';
+import { loadTargets, resolveTarget, evaluateAgainstBaseline, deriveHost, assessLoginState } from './explore-baseline-core.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const BASELINE_FILE = path.join(ROOT, 'docs', '首次探索模块-基线快照.json');
@@ -50,38 +56,49 @@ function findBackendProcess() {
   return null;
 }
 
-/** 基线（已真机验证，见 docs/首次探索模块-开发规范.md §1） */
-const BASELINE = {
-  oa: {
-    label: 'OA bpms（AdminLTE 顶栏 + 侧栏 + tab-iframe）',
-    url: 'http://116.204.98.203:8082/bpms/index',
-    host: '116.204.98.203',
-    minNodes: 60,
-    minActions: 25,
-    maxParts: 0,
-    mustKeepMenus: ['我的办公', '项目管理', '行政管理', '财务管理', '客户管理'],
-    partKeywords: ['导航切换', '锁屏', '全屏显示', '便签', '消息', '收起菜单'],
-  },
-  ruoyi: {
-    label: 'ruoyi demo（Vue2 侧栏纯菜单 + 顶栏部件）',
-    url: 'https://demo.ruoyi.vip/index',
-    host: 'demo.ruoyi.vip',
-    minNodes: 171,
-    minActions: 126,
-    maxParts: 0,
-    mustKeepMenus: ['系统管理', '系统监控', '系统工具', '首页'],
-    partKeywords: ['锁屏', '消息', '搜索', '收起菜单', '导航切换', '全屏'],
-  },
-};
+/**
+ * ⛔ 2026-11-05 全系统适配：不再内嵌两套固定 target。
+ * 把两个特定系统当「通用性准绳」本身就是 HARD RULE #0 禁止的系统指纹，
+ * 且未知形态此前会直接 exit(2) ⇒ 通用化改动根本无法被证明通过。
+ * 现改为：基线快照 JSON（只读）+ 可选 --config 外部配置；未知形态进入「首次基线自举」。
+ * 详见 scripts/explore-baseline-core.mjs 与 docs/二次探索与用例生成-全系统适配规范.md。
+ */
 
 const args = process.argv.slice(2);
-const cdpArg = args.includes('--cdp') ? args[args.indexOf('--cdp') + 1] : null;
-const targetArg = args.includes('--target') ? args[args.indexOf('--target') + 1] : 'oa';
+const argOf = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null);
+const cdpArg = argOf('--cdp');
+const targetArg = argOf('--target') ?? 'oa';
+const configArg = argOf('--config');
+const urlArg = argOf('--url');
+const toleranceArg = argOf('--tolerance');
 const jsonOnly = args.includes('--json');
 
 function log(...a) {
   if (!jsonOnly) console.log(...a);
 }
+
+/**
+ * 通用登录态探针：只数「密码输入框」与「可点击项」两类通用 DOM 结构。
+ * ⛔ 不含任何 class / ID / 中文文案 / 系统名（HARD RULE #0）。
+ * 探测失败返回 -1 ⇒ assessLoginState 判为「无法判定」，由调用方按环境问题处理。
+ */
+async function probeLoginState(p) {
+  return p.evaluate(() => ({
+    passwordInputs: document.querySelectorAll('input[type="password"]').length,
+    clickableCount: document.querySelectorAll('a, button, [role="menuitem"]').length,
+  })).catch(() => ({ passwordInputs: -1, clickableCount: -1 }));
+}
+
+const { targets, sources, warnings } = loadTargets({ baselineFile: BASELINE_FILE, configFile: configArg });
+for (const w of warnings) console.warn(`⚠ ${w}`);
+const resolved = resolveTarget(targets, targetArg, { url: urlArg });
+if (resolved.error) {
+  console.error(`✗ ${resolved.error}`);
+  process.exit(2);
+}
+const target = resolved.target;
+const mode = resolved.mode;
+log(`形态: ${target.key} | 模式: ${mode === 'bootstrap' ? '首次基线自举' : '已记录基线'} | 基线来源: ${sources.join(', ') || '无'}`);
 
 async function resolveCdp() {
   if (cdpArg) return cdpArg;
@@ -110,13 +127,7 @@ async function resolveCdp() {
   //   它们的登录态**互不相同** ⇒ 随机取第一个会拿到**未登录**的那个 ⇒
   //   报「目标系统未登录（环境问题）」而误以为代码坏了。
   //   ⇒ 遍历所有候选，逐个检查「是否存在目标系统 URL 的页面且已登录」，取第一个满足的。
-  const targetHost = (() => {
-    try {
-      return new URL(BASELINE[targetArg].url).host;
-    } catch {
-      return '';
-    }
-  })();
+  const targetHost = deriveHost(target.url);
   const reachable = [];
   for (const c of candidates) {
     try {
@@ -138,9 +149,7 @@ async function resolveCdp() {
         let found = false;
         for (const p of ctx.pages()) {
           if (!p.url().includes(targetHost)) continue;
-          const logged = await p
-            .evaluate(() => !!document.querySelector('#topMenu, .el-menu, .sidebar-menu, ul.treeview'))
-            .catch(() => false);
+          const logged = assessLoginState(await probeLoginState(p)).loggedIn;
           if (logged) {
             found = true;
             break;
@@ -158,12 +167,6 @@ async function resolveCdp() {
   }
   console.log(`⚠ 所有端点的目标系统均未登录，仍使用第一个: ${reachable[0]}`);
   return reachable[0];
-}
-
-const target = BASELINE[targetArg];
-if (!target) {
-  console.error(`未知目标：${targetArg}（可选 ${Object.keys(BASELINE).join(' / ')}）`);
-  process.exit(2);
 }
 
 const cdp = await resolveCdp();
@@ -220,7 +223,16 @@ if (backendProc && backendProc.startMs < distMtime) {
   );
 }
 
-const browser = await chromium.connectOverCDP(cdp);
+let browser;
+try {
+  browser = await chromium.connectOverCDP(cdp);
+} catch (e) {
+  console.error(
+    `✗ 无法连接 CDP（${cdp}）：${e?.message ?? e}\n` +
+      '  ⇒ 这是**环境问题**（退出码 2），不是代码回归。请确认浏览器仍在运行且 CDP 地址正确。',
+  );
+  process.exit(2);
+}
 const ctx = browser.contexts()[0];
 const page = ctx.pages().find((p) => p.url().includes(target.host));
 if (!page) {
@@ -228,8 +240,9 @@ if (!page) {
   await browser.close();
   process.exit(2);
 }
-const loggedIn = await page.evaluate(() => !!document.querySelector('#topMenu, .el-menu, .sidebar-menu, ul.treeview'));
-log(`目标页: ${page.url()} | 疑似已登录: ${loggedIn}`);
+const loginState = assessLoginState(await probeLoginState(page));
+const loggedIn = loginState.loggedIn;
+log(`目标页: ${page.url()} | 疑似已登录: ${loggedIn}（密码框 ${loginState.onLoginPage ? '有' : '无'}）`);
 // ⚠ **未登录 = 环境问题（退出码 2），不是回归（退出码 1）** —— 两者必须分开，
 //   否则「会话过期」会被误读成「代码改坏了」（2026-11-02 踩过这个坑）。
 if (!loggedIn) {
@@ -262,9 +275,7 @@ await page.waitForTimeout(800);
 //   ⇒ 探索在**登录页**上跑 ⇒ 产出 0 节点 ⇒ **被误判成「代码改坏了」**
 //     （今天已因此误判 2 次：一次误回滚了正确改动、一次误加了无用判据）。
 //   ⇒ **复位后立刻重查**：未登录 ⇒ **退出码 2（环境问题）**，不是回归（1）。
-const loggedInAfterReset = await page
-  .evaluate(() => !!document.querySelector('#topMenu, .el-menu, .sidebar-menu, ul.treeview'))
-  .catch(() => false);
+const loggedInAfterReset = assessLoginState(await probeLoginState(page)).loggedIn;
 if (!loggedInAfterReset) {
   console.error(
     `✗ 复位后目标系统**未登录**（${page.url()}）⇒ 服务端会话已过期。\n` +
@@ -314,8 +325,8 @@ const flat = [];
 
 const labels = flat.map((n) => n.label);
 const actions = flat.filter((n) => n.type === 'action');
-const parts = flat.filter((n) => target.partKeywords.some((k) => n.label.includes(k)));
-const missingMenus = target.mustKeepMenus.filter((m) => !labels.some((l) => l.includes(m)));
+const parts = flat.filter((n) => target.partKeywords.some((k) => String(n.label ?? '').includes(k)));
+const missingMenus = target.mustKeepMenus.filter((m) => !labels.some((l) => String(l ?? '').includes(m)));
 // ⭐⭐⭐ **「一级菜单必须带子菜单」断言**（2026-11-03 真实 OA 生产事故修复）：
 //   事故：真实 OA 生产探索的树里「我的办公」**没有子菜单**（节点存在但无展开箭头），
 //         而当时的守卫**只检查「一级菜单名是否保留」** ⇒ **假绿放行**（本次元教训）。
@@ -335,7 +346,7 @@ const childCountOf = (label) => {
   return n;
 };
 const emptyMenus = target.mustKeepMenus
-  .filter((m) => labels.some((l) => l.includes(m)))
+  .filter((m) => labels.some((l) => String(l ?? '').includes(m)))
   .filter((m) => childCountOf(m) === 0);
 const realUrls = flat.filter((n) => n.url && /^https?:\/\//i.test(n.url)).length;
 const urlTotal = flat.filter((n) => n.type === 'page').length;
@@ -348,32 +359,50 @@ const actual = {
   actionsWithSelector: actions.filter((a) => a.actionSelector).length,
   parts: parts.length,
   partLabels: parts.map((p) => p.label),
+  labels,
   missingMenus,
   emptyMenus,
   realUrls,
   urlTotal,
 };
 
-const problems = [];
-if (actual.nodes < target.minNodes) problems.push(`节点数 ${actual.nodes} < 基线 ${target.minNodes}`);
-if (actual.actions < target.minActions) problems.push(`按钮数 ${actual.actions} < 基线 ${target.minActions}`);
-if (actual.parts > target.maxParts) problems.push(`顶栏部件 ${actual.parts} > 基线 ${target.maxParts}（${actual.partLabels.join(',')}）`);
-if (missingMenus.length > 0) problems.push(`一级目录缺失：${missingMenus.join(',')}`);
-if (emptyMenus.length > 0) problems.push(`一级菜单下无子菜单（层级塌缩）：${emptyMenus.join(',')}`);
+// 与该形态**自身**已记录基线做相对偏离比较；未知形态为首次基线自举，不判回归。
+const evaluation = evaluateAgainstBaseline({
+  target,
+  actual,
+  mode,
+  tolerance: toleranceArg === null ? 0 : Number(toleranceArg),
+});
+const { problems } = evaluation;
 
-const report = { target: targetArg, label: target.label, baseline: target, actual, problems, pass: problems.length === 0 };
+const report = {
+  target: targetArg,
+  label: target.label,
+  mode,
+  baseline: target.baseline,
+  baselineSources: sources,
+  actual,
+  checks: evaluation.checks,
+  problems,
+  pass: evaluation.pass,
+  ...(evaluation.bootstrapCandidate ? { bootstrapCandidate: evaluation.bootstrapCandidate } : {}),
+};
 if (jsonOnly) {
   console.log(JSON.stringify(report, null, 2));
 } else {
-  console.log('\n=== 基线 A/B 对比 ===');
-  console.log(`  节点    ${actual.nodes}   (基线 ≥ ${target.minNodes})`);
+  console.log('\n=== 基线 A/B 对比（与该形态自身基线比较）===');
+  console.log(`  节点    ${actual.nodes}   (自身基线 ≥ ${target.baseline?.nodes ?? '未记录'})`);
   console.log(`  模块    ${actual.modules}`);
   console.log(`  页面    ${actual.pages}   真实 URL ${actual.realUrls}/${actual.urlTotal}`);
-  console.log(`  按钮    ${actual.actions}   带 selector ${actual.actionsWithSelector}   (基线 ≥ ${target.minActions})`);
-  console.log(`  部件    ${actual.parts}   (基线 ≤ ${target.maxParts})`);
+  console.log(`  按钮    ${actual.actions}   带 selector ${actual.actionsWithSelector}   (自身基线 ≥ ${target.baseline?.actions ?? '未记录'})`);
+  console.log(`  部件    ${actual.parts}   (自身基线 ≤ ${target.baseline?.parts ?? '未记录'})`);
   console.log(`  一级目录缺失: ${missingMenus.length ? missingMenus.join(',') : '无'}`);
   console.log(`  无子菜单的一级菜单: ${emptyMenus.length ? emptyMenus.join(',') : '无'}`);
-  console.log(problems.length === 0 ? '\n✅ 未低于基线' : `\n❌ 回归：\n   - ${problems.join('\n   - ')}`);
+  if (evaluation.bootstrapCandidate) {
+    console.log('\n📌 首次基线自举：本次产出可作为该形态候选基线（不自动写入仓库）：');
+    console.log(JSON.stringify({ targets: { [target.key]: evaluation.bootstrapCandidate } }, null, 2));
+  }
+  console.log(problems.length === 0 ? '\n✅ 未低于该形态自身基线' : `\n❌ 回归：\n   - ${problems.join('\n   - ')}`);
 }
 await browser.close();
 process.exit(problems.length === 0 ? 0 : 1);
