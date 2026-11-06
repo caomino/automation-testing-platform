@@ -35,6 +35,19 @@ export interface MergeOptions {
  * 兼容性：用户手工编辑过的 meta 优先（`meta.testPointId` / `meta.testPoint` 非空则不覆盖），
  * 避免覆盖人工填写的人员/时间/规则等字段。
  */
+/**
+ * 金标准每块末尾的「软件截图」占位行（对齐公司金标准 `区域影像测试用例.xls` 实解析）。
+ *
+ * ⛔ 2026-11-06 真机取证：实测金标准 Sheet1 的每个用例块末尾都有两行：
+ *     软件截图
+ *     [请在此处粘贴截图]
+ *   当前实现**完全没有** ⇒ 导出的用例表缺截图位，测试人员无处贴图。
+ *
+ *   正解：复用 `CaseSheet.screenshotRef`（contracts 已预留的**可选**字段，@frozen 契约不动），
+ *   在分块时写入占位文案；已有值（人工填了截图引用）时不覆盖。
+ */
+export const SCREENSHOT_PLACEHOLDER = '软件截图\n[请在此处粘贴截图]';
+
 export function groupIntoWorkbook(
   rows: CaseRow[],
   featureIdModuleMap: Record<string, string>,
@@ -67,6 +80,8 @@ export function groupIntoWorkbook(
       meta: blockMeta,
       rows: bucket,
       colWidths: colWidths ?? CASE_COLUMN_WIDTHS,
+      // 金标准：每块末尾留「软件截图」占位行；已有值时不覆盖（尊重人工填写）。
+      screenshotRef: SCREENSHOT_PLACEHOLDER,
     };
   });
 }

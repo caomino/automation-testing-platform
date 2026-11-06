@@ -321,9 +321,32 @@ function schemaConstraint(schema: { type?: string; format?: string; minLength?: 
   return parts.join('；') || '设计文档未声明额外约束';
 }
 
+/**
+ * 拼装「输入及操作说明」。
+ *
+ * ⛔ 2026-11-06 真机取证修正：**改为连贯动作句**（对齐公司金标准）。
+ *   金标准写法（`区域影像测试用例.xls` 实解析）：
+ *     「在【检查室】页面，随机在【院区/科室】下拉框选择一条数据，并录入【名称】等有效查询条件，点击【查询】按钮」
+ *     「在【添加检查室】页面，清空所有内容直接点击【保存】按钮」
+ *   旧实现写法（机械两段 + 换行编号）：
+ *     「1. 进入[项目总览]的[列表]页面\n2. 查看列表区域显示的 A、B、C…等列和内容，加载状态和提示信息」
+ *   差距：① 金标准是**一句连贯动作**（主语=页面 + 动作 + 控件），旧实现是**两段模板拼接**；
+ *        ② 金标准用**中文方括号【】**标控件，旧实现混用 `[ ]`；③ 机械 `1./2.` 编号是
+ *        「步骤列」的职责，写进「操作说明」列造成**语义重复**。
+ *
+ *   正解：把「进入页面」压成「在【页面】页面」的前置状语，后接动作本身，形成单句。
+ *   ⚠ 步数**不变**（用户 2026-11-06 拍板：粒度保持现状，由证据决定）。
+ *   ⚠ 判据只依赖文案结构，不含任何系统名/页面名/控件名硬编码（HARD RULE #0）。
+ */
+export function composeOperation(pageLabel: string, action: string): string {
+  const actionText = String(action ?? '').trim();
+  // 动作本身已含「在…页面」状语时不再重复前置（避免「在【X】页面，在【X】页面…」）
+  if (/^在[【[][^】\]]+[】\]]页面/.test(actionText)) return styleText(actionText);
+  return styleText(`在【${pageLabel}】页面，${actionText}`);
+}
+
 /** Pure coverage-key renderer: produces visible, executable text without changing candidate metadata. */
 function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined): RenderedScenario {
-  const page = `进入[${ctx.subModule}]的[${ctx.testPoint}]页面`;
   const field = fieldForKey(coverageKey, evidence);
   const fieldName = field?.name ?? '页面字段';
   const listColumn = coverageKey.startsWith('list.column.') ? coverageKey.slice('list.column.'.length) : '';
@@ -331,7 +354,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   const simple = (scenarioName: string, action: string, observation: string, priority: ScenarioCandidate['priority'] = 'P1'): RenderedScenario => ({
     scenarioName,
     priority,
-    operation: styleText(`1. ${page}\n2. ${action}`),
+    operation: composeOperation(`${ctx.subModule}的${ctx.testPoint}`, action),
     expected: styleText(observation),
   });
 
