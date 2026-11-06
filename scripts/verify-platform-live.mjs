@@ -198,6 +198,33 @@ try {
       await page.waitForTimeout(900);
       const st2 = (await page.locator('body').innerText()).match(/用例列表（(\d+) 个用例分组\s*·\s*(\d+) 个步骤）/);
       check('数据', '刷新后用例数据不丢', Number(st2?.[2] ?? -1) === snapshot.productive.rows, st2?.[0] ?? '未找到统计');
+
+      // ── 2026-11-06 金标准对齐：失败明细折叠聚合 + 软件截图占位行 + 连贯句式 ──
+      const caseText = await page.locator('body').innerText();
+      // ① 失败明细：默认折叠（首屏只出现聚合摘要，不逐条平铺）
+      const aggSummary = caseText.match(/(\d+) 个功能点未生成用例，归为 (\d+) 类原因/);
+      check('页面', '失败明细按原因聚合（首屏只显示摘要）', Boolean(aggSummary),
+        aggSummary ? `${aggSummary[1]} 条 / ${aggSummary[2]} 类` : '未找到聚合摘要');
+      // ② 折叠面板可展开
+      if (aggSummary) {
+        const toggle = page.locator('button:visible').filter({ hasText: '个功能点未生成用例' }).first();
+        const before = (await page.locator('body').innerText()).length;
+        await toggle.click();
+        await page.waitForTimeout(500);
+        const after = (await page.locator('body').innerText()).length;
+        check('按钮', '失败明细折叠面板可展开', after > before, `${before} → ${after} 字符`);
+        await toggle.click();
+        await page.waitForTimeout(300);
+      }
+      // ③ 「软件截图 / [请在此处粘贴截图]」占位行存在（金标准每块末尾都有）
+      check('页面', '用例表末尾有「软件截图」占位行',
+        caseText.includes('软件截图') && caseText.includes('[请在此处粘贴截图]'),
+        caseText.includes('软件截图') ? '已渲染' : '缺失');
+      // ④ operation 为连贯动作句（无机械 1./2. 前缀）
+      const firstOperation = await page.locator('table tbody tr td:nth-child(4)').first().innerText().catch(() => '');
+      check('页面', '操作说明为连贯动作句（无机械 1./2. 编号）',
+        Boolean(firstOperation) && !/^1\.\s/.test(firstOperation.trim()),
+        firstOperation.slice(0, 60) || '未取到');
     }
   }
 

@@ -178,14 +178,28 @@ function checkFrontendBuild() {
   }
 }
 
+/**
+ * 构建库包（contracts / engine-mcp / infra-* / stage-*）。
+ *
+ * ⛔ 2026-11-06 真机取证修正：**必须逐包构建 dist**。
+ *   根 `pnpm build` = `vite build && node scripts/build-server.mjs`
+ *   —— 它只产出**根 dist/server.cjs**（workspace 包经 tsconfig paths 从 **src** 内联进 bundle）
+ *   与前端产物，**完全不重建各库包自己的 dist/**。
+ *   而 3001 后端跑的是 `packages/orchestrator/server.ts`（tsx 源码），
+ *   它 import `@test-platform/stage-case` ⇒ 走 node_modules 符号链接 ⇒ `main: ./dist/index.js`
+ *   ⇒ **加载的是库包的 dist，不是 src**。
+ *   ⇒ 旧实现下，改 `stage-case/src/**` 后 restart 完**新代码不生效**（真机实测：
+ *   operation 文案仍是旧的两段格式、截图占位行 0/19）。
+ *   正解：先 `pnpm -r --filter '!@test-platform/app' build` 逐包构建 dist，再构建前端。
+ */
 function buildLibraries() {
   log('Building library packages (contracts/engine/infra/stages)...', 'info');
   try {
-    execSync('npx pnpm build', {
+    execSync('npx pnpm -r --filter "!@test-platform/app" build', {
       cwd: ROOT,
       encoding: 'utf-8',
       stdio: 'inherit',
-      timeout: 300000,
+      timeout: 600000,
     });
     log('Library packages built successfully', 'info');
     return true;
