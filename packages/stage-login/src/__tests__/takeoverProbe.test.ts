@@ -13,7 +13,7 @@
  *   ① 探测**必须在独立预算内结束**（超时即视为不可用），不得无限等待；
  *   ② 超时后该引擎**必须被移出跟踪表**（解除跟踪，不关浏览器）。
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { getTakeoverEngine, dropTakeoverEngine } from '../index.js';
 
 /** 构造一个 getCurrentUrl 永不返回的引擎（模拟 MCP 通道已死） */
