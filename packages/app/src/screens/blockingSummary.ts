@@ -31,6 +31,14 @@ export interface BlockingReasonGroup {
  */
 const REASON_RULES: Array<{ key: string; title: string; match: (message: string) => boolean }> = [
   {
+    // ⚠ 2026-11-06：这条必须排在最前 —— 「未生成用例：…」是平台自己加的结构化前缀，
+    //   其后半段的原因（未定位到入口 / 会话失效 …）需要归到**更具体**的族才有诊断价值。
+    //   ⇒ 这里只匹配「未生成用例：」这一段前缀本身作为一个独立族（用户视角：没生成用例是首要事实）。
+    key: 'not_generated',
+    title: '未生成用例（二次探索未采到该功能点的证据）',
+    match: (m) => /^\S+\s+未生成用例：/.test(m),
+  },
+  {
     key: 'no_entry',
     title: '未定位到功能点入口（页面或按钮不可见）',
     match: (m) => m.includes('未定位到功能点入口') || m.includes('entry_not_found'),

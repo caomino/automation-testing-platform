@@ -297,6 +297,13 @@ export function Case() {
     ...caseQualityGateIssues.filter((issue) => issue.blocking).map((issue) => issue.message),
     ...Object.values(featureEvidence).flatMap((evidence: any) => (evidence?.coverageManifest?.missingKeys ?? []).map((key: string) => `${evidence?.featureId} 缺少已观测覆盖：${key}`)),
     ...localCaseBlockingMessages(caseGroups),
+    // ⛔ 2026-11-06 真机取证修正：**二次探索没采到证据、因而根本没生成用例**的功能点，
+    //   在 caseGroups 里没有对应分组 ⇒ 旧实现完全不出现在屏④ ⇒ 用户看不到「哪些功能点没生成、为什么」。
+    //   （真机事故：OA 90 个 needs_review 功能点中，只有已生成的部分能被看到。）
+    //   正解：把这类功能点按其 reviewReason 纳入失败面板，与已生成但需复核的分开归类。
+    ...Object.values(featureEvidence)
+      .filter((evidence: any) => evidence?.needsReview && !caseGroups.some((g) => g.featureId === evidence.featureId))
+      .map((evidence: any) => `${evidence.featureId ?? 'unknown'} 未生成用例：${evidence.reviewReason ?? '证据不足'}`),
   ].filter((message, index, all) => all.indexOf(message) === index), [caseGroups, caseQualityGateIssues, featureEvidence]);
   // ⛔ 2026-11-06：失败明细按**原因归类聚合**，避免 90 条红字平铺刷屏（真机事故）。
   const blockingReasonGroups = useMemo(() => aggregateBlockingReasons(blockingMessages), [blockingMessages]);

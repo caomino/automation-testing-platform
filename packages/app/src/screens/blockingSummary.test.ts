@@ -44,6 +44,22 @@ describe('失败明细归类聚合', () => {
     expect(groups[0].items[0]).toBe('某个从未见过的新原因');
   });
 
+  it('识别「未生成用例」前缀（功能点无证据因而没生成）', () => {
+    const groups = aggregateBlockingReasons([
+      'OA_WDBG_00 未生成用例：未定位到功能点入口：主模块「我的办公」→ 子模块「我的流程」',
+    ]);
+    expect(groups[0].key).toBe('not_generated');
+    expect(groups[0].count).toBe(1);
+  });
+
+  it('「未生成用例」与其它前缀不会互相误判', () => {
+    const groups = aggregateBlockingReasons([
+      'OA_X 未生成用例：证据不足',
+      'OA_Y 未定位到功能点入口：功能「Z」',
+    ]);
+    expect(groups.map((g) => g.key).sort()).toEqual(['no_entry', 'not_generated']);
+  });
+
   it('空输入返回空数组且摘要为空', () => {
     expect(aggregateBlockingReasons([])).toEqual([]);
     expect(summarizeBlockingReasons([])).toBe('');

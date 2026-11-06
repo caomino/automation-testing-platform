@@ -119,6 +119,9 @@ try {
     const projects = j.data?.projects ?? [];
     const systemData = j.data?.systemData ?? {};
     let productive = null;
+    // ⭐ 2026-11-06：优先选**既有当前代产物、又有 needs_review 失败明细**的系统 ——
+    //   这样「失败明细按原因聚合 / 折叠可展开」这两项也能被真机验到
+    //   （只选产物最多的系统可能选中一个零失败的系统 ⇒ 该项无从验证）。
     for (const p of projects) {
       for (const s of p.systems ?? []) {
         const ct = systemData[s.id]?.caseTable;
@@ -130,9 +133,19 @@ try {
           return Boolean(no) && !/_(?:N[1-5]|A\d{2})$/.test(no);
         }).length, 0);
         if (rows === 0) continue;
-        // 取当前代产物最多的系统，确保验证的是数据最丰富的一屏。
-        if (!productive || rows > productive.rows) {
-          productive = { name: s.name, sheets: ct.length, rows };
+        const sysData = systemData[s.id] ?? {};
+        // 失败明细的可靠信号：featureEvidence 里 needsReview 的条目数
+        // （bootstrap 的 systemData[systemId].featureArtifact.featureEvidence，见 context.tsx）
+        const ev = sysData.featureArtifact?.featureEvidence ?? {};
+        const failCount = Object.values(ev).filter((e) => e?.needsReview).length;
+        const hasFailures = failCount > 0;
+        // 取当前代产物最多的系统，确保验证的是数据最丰富的一屏；
+        // 同等产物量时优先选**有失败明细**的（这样聚合/折叠那两项也能被真机验到）。
+        const better = !productive
+          || rows > productive.rows
+          || (rows === productive.rows && hasFailures && !productive.hasFailures);
+        if (better) {
+          productive = { name: s.name, sheets: ct.length, rows, hasFailures, failCount };
         }
       }
     }
@@ -203,8 +216,10 @@ try {
       const caseText = await page.locator('body').innerText();
       // ① 失败明细：默认折叠（首屏只出现聚合摘要，不逐条平铺）
       const aggSummary = caseText.match(/(\d+) 个功能点未生成用例，归为 (\d+) 类原因/);
-      check('页面', '失败明细按原因聚合（首屏只显示摘要）', Boolean(aggSummary),
-        aggSummary ? `${aggSummary[1]} 条 / ${aggSummary[2]} 类` : '未找到聚合摘要');
+      check('页面', '失败明细按原因聚合（首屏只显示摘要）',
+        // 该系统若确实没有失败明细，则不要求出现摘要（避免对零失败系统误判）
+        snapshot.productive.hasFailures ? Boolean(aggSummary) : true,
+        aggSummary ? `${aggSummary[1]} 条 / ${aggSummary[2]} 类` : (snapshot.productive.hasFailures ? '未找到聚合摘要' : '该系统无失败明细（跳过）'));
       // ② 折叠面板可展开
       if (aggSummary) {
         const toggle = page.locator('button:visible').filter({ hasText: '个功能点未生成用例' }).first();
