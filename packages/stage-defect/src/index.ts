@@ -95,7 +95,8 @@ export const run: DefectRun = async (input: DefectInput): Promise<DefectOutput> 
   for (const r of failed) {
     const mod = deriveModule(r.caseNo);
     const arr = groups.get(mod) ?? [];
-    arr.push(r);
+    // valid.executionReport 由 zod 推断为可选字段集合；schema 校验后实际为完整 ExecutionResult。
+    arr.push(r as ExecutionResult);
     groups.set(mod, arr);
   }
 

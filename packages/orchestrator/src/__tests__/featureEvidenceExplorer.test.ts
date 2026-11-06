@@ -1548,7 +1548,7 @@ describe('批次H：浏览器实例不可用时熔断二次探索', () => {
   /** 构造一个「浏览器实例不可用」的引擎：所有导航都报占锁错误。 */
   function makeBrowserDownEngine(): McpEngine {
     const down = new Error(
-      '### Error\nError: Browser is already in use for C:\profile\mcp-chrome-x, use --isolated to run multiple instances of the same browser',
+      '### Error\nError: Browser is already in use for C:\\profile\\mcp-chrome-x, use --isolated to run multiple instances of the same browser',
     );
     return {
       navigate: vi.fn().mockRejectedValue(down),

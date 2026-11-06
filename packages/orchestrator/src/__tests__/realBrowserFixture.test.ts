@@ -16,7 +16,7 @@ import { exploreFeatureEvidenceMap } from '../featureEvidenceExplorer.js';
 
 // 功能点表行：九列固定顺序（DEFAULT_FEATURE_COLUMNS），testPointId 在索引 8。
 // 若列数/索引不对，inScopeIds 取不到 testPointId → 功能点被静默跳过。
-const FC = DEFAULT_FEATURE_COLUMNS;
+const _FC = DEFAULT_FEATURE_COLUMNS;
 const FEATURE_ROW: string[] = [
   '1', // sequence
   '功能性测试', // testType

@@ -51,7 +51,7 @@ import type {
 import { DEFAULT_FEATURE_COLUMNS } from '@test-platform/contracts';
 
 import { createLoginStage } from '@test-platform/stage-login';
-import { getTakeoverEngine, detectLoginState, extractDomWithRetry } from '@test-platform/stage-login';
+import { getTakeoverEngine, dropTakeoverEngine, detectLoginState, extractDomWithRetry } from '@test-platform/stage-login';
 import * as stageExplore from '@test-platform/stage-explore';
 import * as stageFeature from '@test-platform/stage-feature';
 import * as stageCase from '@test-platform/stage-case';
@@ -649,7 +649,7 @@ export class PipelineOrchestrator {
     const extractNoun = (text: string): string | undefined => {
       const cleaned = (text || '')
         .replace(/查询|新增|添加|创建|新建|修改|编辑|删除|批量|导出|导入|重置|刷新|查看|详情|分配|生成|下载|复制|同步|清理|清空|获取|列表|记录|保存|提交|立即执行|预览|监控/gi, '')
-        .replace(/[()（）\[\]\s]/g, '');
+        .replace(/[()（）[\]\s]/g, '');
       if (cleaned.length < 2) return undefined;
       // 优先 2 字核心词，避免过长串匹配不到子菜单
       return cleaned.slice(0, 2);
@@ -1655,7 +1655,28 @@ export class PipelineOrchestrator {
             `case: ${missingWithoutPath.size} 个功能点缺少入口路径（featurePaths）—— 属上游数据缺失（非系统缺少该入口）；将回退到按名称进入页面查找`,
           );
         }
+        // ⛔ 2026-11-06 真机取证：二次探索的引擎调用可能无限挂起（侧车 MCP handshake /
+        //   已关闭的接管浏览器 / 登录态失效后空等）⇒ 前端「生成中」7 分钟无响应、日志无任何线索。
+        //   正解：所有可能 hang 的调用加超时熔断 + console 阶段标记（this.logger 不写后端日志）。
+        //   caseLoginWaitMs 可由调用方放宽，供用户配合登录。
+        const withTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          return Promise.race([
+            p,
+            new Promise<T>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`${label} 超时（${ms}ms）`)), ms);
+            }),
+          ]).finally(() => { if (timer) clearTimeout(timer); });
+        };
+        const engineLaunchMs = Number(rawInput.caseEngineLaunchTimeoutMs ?? 60_000);
+        const loginWaitMs = Number(rawInput.caseLoginWaitMs ?? 90_000);
+        const mark = (m: string): void => console.log(`[case] ${m}`);
+        mark(`开始二次探索：missing=${missingFeatureIds.size} launchTimeout=${engineLaunchMs} loginWait=${loginWaitMs}`);
+        const explorationBudgetMs = Number(rawInput.caseExplorationBudgetMs ?? 120_000);
         if (missingFeatureIds.size > 0 && (hasUsablePaths || featureTable.flat().length > 0)) {
+          // ⛔ 总预算：内部任何 MCP 调用 hung（登录轮询 / hasLoginForm / 导航）都不能让前端无限「生成中」。
+          //   超时后跳过采证，用已有证据继续生成；缺失项由证据门诚实标注 needs_review。
+          const runSecondaryExploration = async (): Promise<void> => {
           try {
             // ── 引擎选择（2026-10-28 真机取证修正）──
             // 旧实现**无条件新建侧车 MCP 浏览器**，于是：
@@ -1675,11 +1696,28 @@ export class PipelineOrchestrator {
             //   死了就**回落到侧车**（侧车带持久 profile → 登录态跨后端重启保留）。
             let takeoverAlive = false;
             if (takeoverEngine) {
-              takeoverAlive = await (takeoverEngine as unknown as McpEngine).getCurrentUrl()
-                .then((u) => !!u)
-                .catch(() => false);
+              mark('探测接管浏览器是否存活');
+              takeoverAlive = await withTimeout(
+                (takeoverEngine as unknown as McpEngine).getCurrentUrl().then((u) => !!u).catch(() => false),
+                8_000,
+                '接管浏览器探测',
+              ).catch((e) => { mark(`接管浏览器探测失败：${e?.message ?? e}`); return false; });
               if (!takeoverAlive) {
                 this.logger.warn('orchestrator', 'case: 人工接管浏览器已不可用（窗口被关闭？），回落到侧车浏览器');
+              }
+            }
+            // ⛔ 2026-11-06 真机取证修正：探测超时 ⇒ **接管引擎已死**（不是「慢」）。
+            //   旧实现只把 takeoverAlive=false 后继续跑，但**那个挂起的 getCurrentUrl()
+            //   仍在占用该 MCP 通道**（SDK timeout 90s）⇒ 后续所有 MCP 调用排队 ⇒
+            //   整段二次探索被 120s 总预算掐断 ⇒ 83 个功能点零证据（真实事故）。
+            //   正解：探测失败/超时即**从跟踪表移除该引擎**（浏览器永不关闭，仅解除跟踪），
+            //   让后续阶段改走侧车通道。判据是「探测是否在预算内拿到 URL」，零系统指纹。
+            if (takeoverEngine && !takeoverAlive && systemId) {
+              try {
+                dropTakeoverEngine(systemId);
+                mark('接管引擎已解除跟踪，改用侧车通道');
+              } catch (e) {
+                mark(`解除接管引擎跟踪失败：${(e as Error)?.message ?? e}`);
               }
             }
             if (takeoverEngine && takeoverAlive) {
@@ -1706,7 +1744,9 @@ export class PipelineOrchestrator {
                 mcpArgs: [],
               } as EngineConfig);
               engineKind = 'sidecar';
-              await engine.launch();
+              mark('启动侧车浏览器');
+              await withTimeout(engine.launch(), engineLaunchMs, '侧车浏览器启动');
+              mark('侧车浏览器已启动');
             }
             // 侧车 Chrome 独立 profile：打开系统入口，若落在登录页则**等待用户在侧车窗口登录**
             // （用户已确认配合登录；轮询最长 3 分钟，登录成功后继续二次探索）。
@@ -1747,9 +1787,49 @@ export class PipelineOrchestrator {
                   //   用户全程不知道「有个 Chrome 窗口在等他登录」⇒ 表现为「点了没反应」。
                   //   正解：① 主动把可见浏览器窗口切到前台；② 等待延长到 5 分钟；
                   //        ③ 失败时给出**可操作**的原因（去那个窗口登录后重试）。
+                  // ⛔ 2026-11-06 真机取证修正：**接管浏览器落在登录页时不再等用户登录**。
+                  //   场景：接管浏览器是用户自己登录过的窗口，会话隔夜过期 ⇒ 停在登录页。
+                  //   此时「等用户在这个窗口重新登录」会占满整个二次探索预算
+                  //   （loginWait 90s + 探测，总预算仅 120s）⇒ 二次探索整段被掐断
+                  //   ⇒ 功能点全部零证据（真实事故：83 个功能点 needs_review）。
+                  //   正解：接管浏览器已登录过 ⇒ 它的持久化会话更可能仍有效 ⇒
+                  //   **立即回落到侧车**（侧车带持久 profile + 注入 storageState），
+                  //   侧车未登录时才引导用户登录。
+                  if (engineKind === 'takeover') {
+                    mark('接管浏览器会话已失效（停在登录页），改用侧车通道');
+                    this.logger.warn('orchestrator', 'case: 接管浏览器会话已失效（停在登录页）—— 改用侧车浏览器（持久 profile + 会话注入）');
+                    const sidecar = this.engineFactory({
+                      ...this.engineConfig,
+                      engineType: 'mcp',
+                      mcpArgs: [],
+                      // 单次 MCP 调用超时：浏览器通道已死时尽快失败，避免整段被总预算掐断。
+                      mcpToolTimeoutMs: 30_000,
+                    } as EngineConfig);
+                    await withTimeout(sidecar.launch(), engineLaunchMs, '侧车浏览器启动');
+                    mark('侧车浏览器已启动');
+                    engine = sidecar;
+                    engineKind = 'sidecar';
+                    await engine.navigate(entryUrl);
+                    await engine.waitForTimeout(1500);
+                    onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
+                      || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
+                    if (onLogin) {
+                      const injected = await this.injectStoredSession(engine, systemId);
+                      if (injected) {
+                        this.logger.info('orchestrator', 'case: 已注入持久化会话，重新导航入口验证登录态');
+                        await engine.navigate(entryUrl);
+                        await engine.waitForTimeout(2000);
+                        onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
+                          || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
+                      }
+                    }
+                  }
+                }
+                if (onLogin && engineKind === 'sidecar') {
                   await this.focusVisibleBrowserWindow();
-                  this.logger.info('orchestrator', `case: ${engineKind === 'takeover' ? '接管' : '侧车'}浏览器未登录 —— 已把浏览器窗口切到前台，请在弹出的 Chrome 窗口完成登录（等待最多 5 分钟）`);
-                  const deadline = Date.now() + 300_000;
+                  this.logger.info('orchestrator', 'case: 侧车浏览器未登录 —— 已把浏览器窗口切到前台，请在弹出的 Chrome 窗口完成登录（等待最多 5 分钟）');
+                  mark(`未登录，等待用户在浏览器窗口登录（最多 ${loginWaitMs}ms）`);
+                  const deadline = Date.now() + loginWaitMs;
                   let announced = false;
                   while (Date.now() < deadline) {
                     await engine.waitForTimeout(5000);
@@ -1862,12 +1942,17 @@ export class PipelineOrchestrator {
             }
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
+            mark(`二次探索中止：${msg}`);
             // 区分两类失败：浏览器实例不可用（已在上方写入 needs_review 证据并熔断）
             // vs 其他异常（引擎启动/探索过程失败）—— 措辞要能让人一眼看出是哪一种。
             this.logger.warn('orchestrator', /浏览器实例不可用/.test(msg)
               ? `case: 二次探索已中止（浏览器实例不可用），缺失功能点标记为需人工复核: ${msg}`
               : `case engine launch failed: ${msg}`);
           }
+          };
+          mark(`二次探索总预算 ${explorationBudgetMs}ms`);
+          await withTimeout(runSecondaryExploration(), explorationBudgetMs, '二次探索总预算')
+            .catch((e) => mark(`二次探索超出总预算，跳过采证并使用已有证据生成：${e?.message ?? e}`));
         }
         const unresolvedFeatureIds = collectMissingFeatureIds(
           resolvedTable,
@@ -1898,7 +1983,9 @@ export class PipelineOrchestrator {
           featureEvidence: Object.keys(evidenceMap).length > 0 ? evidenceMap : undefined,
           ...(knowledgeInstructions ? { knowledgeInstructions } : {}),
         } as CaseInput;
+        mark(`进入用例生成内核：unresolved=${unresolvedFeatureIds.size}`);
         const output = await stageCase.run(caseInput, { aiClient });
+        mark(`用例生成内核返回：sheets=${(output.caseWorkbook ?? []).length} results=${(output.featureResults ?? []).length}`);
         if (systemId && (existingV2 || Object.keys(evidenceMap).length > 0)) {
           await this.store.saveFeatureArtifact(systemId, {
             version: 2,

@@ -76,7 +76,7 @@ interface JsonResponse {
 const DEFAULT_TEMPERATURE = 0.7;
 
 export function buildChatUrl(baseUrl: string): string {
-  let url = (baseUrl || '').trim().replace(/\/+$/, '');
+  const url = (baseUrl || '').trim().replace(/\/+$/, '');
   if (!url) return '/chat/completions';
 
   if (url.endsWith('/chat/completions')) {

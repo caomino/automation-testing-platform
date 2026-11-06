@@ -27,6 +27,7 @@ import {
   getPendingTree,
   putPendingTree,
   isInvalidSystemUrl,
+  activeRecordings,
   type RecordedClick,
 } from './src/manualSupplement.js';
 import type { ManualSupplement } from '@test-platform/contracts';
@@ -309,7 +310,13 @@ async function handleStore(
         manualSupplement: manualSupplement as ManualSupplement,
         store,
       });
-      return jsonResponse(res, r.ok ? 200 : r.status, r.ok, r.ok ? r.data : undefined, r.ok ? undefined : r.error);
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        return jsonResponse(res, failure.status, false, undefined, failure.error);
+      }
+      return jsonResponse(res, 200, true, r.data, undefined);
     }
 
     // --- T6：待入树列表持久化（两段式第 3 步的"永久卡片"必须刷新/重启后仍在）---
@@ -317,13 +324,25 @@ async function handleStore(
     m = pathname.match(/^\/api\/store\/pending-tree$/);
     if (method === 'GET' && m) {
       const r = await getPendingTree({ systemId: query.get('systemId') ?? '', store });
-      return jsonResponse(res, r.ok ? 200 : r.status, r.ok, r.ok ? r.data : undefined, r.ok ? undefined : r.error);
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        return jsonResponse(res, failure.status, false, undefined, failure.error);
+      }
+      return jsonResponse(res, 200, true, r.data, undefined);
     }
     // PUT /api/store/pending-tree  body: { systemId, items }
     if (method === 'PUT' && m) {
       const { systemId, items } = body as { systemId?: string; items?: any[] };
       const r = await putPendingTree({ systemId: systemId ?? '', items: items ?? [], store });
-      return jsonResponse(res, r.ok ? 200 : r.status, r.ok, r.ok ? r.data : undefined, r.ok ? undefined : r.error);
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        return jsonResponse(res, failure.status, false, undefined, failure.error);
+      }
+      return jsonResponse(res, 200, true, r.data, undefined);
     }
 
     // PUT /api/store/projects/:id/meta-config → saveMetaConfig
@@ -627,7 +646,13 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readBody(req);
       const r = await startRecording({ systemId: body.systemId, systemUrl: body.url });
-      return jsonResponse(res, r.ok ? 200 : r.status, r.ok, r.ok ? r.data : undefined, r.ok ? undefined : r.error);
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        return jsonResponse(res, failure.status, false, undefined, failure.error);
+      }
+      return jsonResponse(res, 200, true, r.data, undefined);
     } catch (err: any) {
       console.error(`[server] ERROR start-recording:`, err.message);
       return jsonResponse(res, 500, false, undefined, err.message);
@@ -638,7 +663,13 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readBody(req);
       const r = await stopRecording({ recordingId: body.recordingId });
-      return jsonResponse(res, r.ok ? 200 : r.status, r.ok, r.ok ? r.data : undefined, r.ok ? undefined : r.error);
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        return jsonResponse(res, failure.status, false, undefined, failure.error);
+      }
+      return jsonResponse(res, 200, true, r.data, undefined);
     } catch (err: any) {
       console.error(`[server] ERROR stop-recording:`, err.message);
       return jsonResponse(res, 500, false, undefined, err.message);

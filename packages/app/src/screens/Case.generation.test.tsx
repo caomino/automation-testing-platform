@@ -48,7 +48,7 @@ function caseGroup(caseNo: string) {
     featureId: caseNo,
     scenarioId: `${caseNo}.create.01`,
     coverageKeys: ['create.ready'],
-    evidenceLevel: 'observed',
+    evidenceLevel: 'observed' as const,
     needsReview: false,
     reviewReason: '',
     steps: [

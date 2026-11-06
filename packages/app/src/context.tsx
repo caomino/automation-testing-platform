@@ -1170,12 +1170,74 @@ export function systemTypeLabel(t: SystemType): string {
   return typeLabel[t];
 }
 
+/**
+ * 当前选中的项目/系统需要跨刷新保留。
+ * ⛔ 真实事故（2026-11-06）：bootstrap 旧实现固定取 projects[0]，用户切到 oa 后
+ *    一刷新就跳回空数据的默认项目 ⇒ 屏④ 显示「0 个用例分组」，而库里 19 sheets/479 行一直在。
+ *    ⇒ 判据是「用户上次显式选中的 projectId+systemId」，零系统指纹，对任意项目/系统成立。
+ */
+const ACTIVE_CONTEXT_KEY = 'test-platform.active-context';
+export interface ActiveContext { projectId: string; systemId: string }
+
+export function readActiveContext(): ActiveContext | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(ACTIVE_CONTEXT_KEY);
+    if (!raw) return null;
+    const value = JSON.parse(raw);
+    return typeof value?.projectId === 'string' && typeof value?.systemId === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeActiveContext(projectId: string, systemId: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(ACTIVE_CONTEXT_KEY, JSON.stringify({ projectId, systemId }));
+  } catch {
+    // 隐私模式 / 配额不足：只影响刷新恢复，不阻断当前会话。
+  }
+}
+
+/** 统计项目下所有系统已落库的用例行数（数据源 = bootstrap.systemData[systemId].caseTable）。 */
+export function countProjectCases(
+  project: { systems?: Array<{ id: string }> } | undefined,
+  systemData: Record<string, unknown> | undefined,
+): number {
+  let total = 0;
+  for (const s of project?.systems ?? []) {
+    const sheets = (systemData?.[s.id] as { caseTable?: unknown } | undefined)?.caseTable;
+    if (!Array.isArray(sheets)) continue;
+    for (const sheet of sheets) {
+      const rows = (sheet as { rows?: unknown[] } | undefined)?.rows;
+      if (Array.isArray(rows)) total += rows.length;
+    }
+  }
+  return total;
+}
+
+/** 解析本次会话应激活的项目/系统：用户上次选择优先，其次 DB 的 activeSystemId，最后 projects[0]。 */
+export function resolveActiveProject<T extends { id: string; activeSystemId?: string; systems?: Array<{ id: string }> }>(
+  projects: T[],
+  saved: ActiveContext | null,
+): { project: T | undefined; systemId: string | undefined } {
+  const preferred = saved
+    ? projects.find((p) => p.id === saved.projectId && p.systems?.some((s) => s.id === saved.systemId))
+    : undefined;
+  const project = preferred
+    ?? projects.find((p) => p.systems?.some((s) => s.id === p.activeSystemId))
+    ?? projects[0];
+  return { project, systemId: (preferred && saved) ? saved.systemId : project?.activeSystemId };
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, initialState);
   const activeSystemRef = useRef<SystemIdentity>({ projectId: initialState.project.id, systemId: initialState.system.id, revision: 0 });
 
   const activateSystem = useCallback((projectId: string, systemId: string) => {
     activeSystemRef.current = { projectId, systemId, revision: activeSystemRef.current.revision + 1 };
+    writeActiveContext(projectId, systemId);
   }, []);
 
   const captureActiveSystem = useCallback(() => ({ ...activeSystemRef.current }), []);
@@ -1207,13 +1269,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const bootstrap = await dataApi.loadBootstrap();
         if (cancelled) return;
 
+        const systemDataForCount = bootstrap.systemData ?? {};
         const projects: ProjectInfo[] = bootstrap.projects.map((p) => ({
           id: p.id,
           name: p.name,
           type: p.type,
           description: p.description,
           systemCount: p.systems?.length ?? 0,
-          caseCount: 0,
+          caseCount: countProjectCases(p, systemDataForCount),
           createdAt: new Date(p.createdAt).toISOString().slice(0, 10),
           lastActive: "最近",
           status: "活跃",
@@ -1268,20 +1331,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        const activeProjectRaw = bootstrap.projects.find((p) => p.systems?.some((s) => s.id === p.activeSystemId)) ?? bootstrap.projects[0];
+        // ⭐ 优先恢复用户上次显式选中的项目/系统；只有 localStorage 缺失或指向已删除的数据时才回退。
+        const { project: activeProjectRaw, systemId: activeSystemId } = resolveActiveProject(bootstrap.projects, readActiveContext());
         const activeProject = activeProjectRaw ? {
           id: activeProjectRaw.id,
           name: activeProjectRaw.name,
           type: activeProjectRaw.type,
           description: activeProjectRaw.description,
           systemCount: activeProjectRaw.systems?.length ?? 0,
-          caseCount: 0,
+          caseCount: countProjectCases(activeProjectRaw, systemDataForCount),
           createdAt: new Date(activeProjectRaw.createdAt).toISOString().slice(0, 10),
           lastActive: "最近",
           status: "活跃" as const,
-          activeSystemId: activeProjectRaw.activeSystemId,
+          activeSystemId,
         } : undefined;
-        const savedActiveSystemId = activeProjectRaw?.activeSystemId;
+        const savedActiveSystemId = activeSystemId;
         const activeSystem = (savedActiveSystemId ? allSystems.find((s) => s.id === savedActiveSystemId) : undefined)
           ?? allSystems.find((s) => activeProjectRaw && s.parent === activeProjectRaw.name)
           ?? allSystems[0];
@@ -1779,7 +1843,15 @@ export function useApp() {
         // 只有既无任何成功产物、又存在失败项时才按整体失败处理。
         const generatedCount = featureResults.filter((r) => r.status === 'generated').length;
         const hasAnyProduct = (out.caseWorkbook ?? []).some((sheet: { rows?: unknown[] }) => (sheet.rows?.length ?? 0) > 0);
-        if (failedFeatures.length > 0 || blockingQualityIssues.length > 0) {
+        // ⛔ 2026-11-05 真机取证修正：全失败且无产物时**不得提前 return null**。
+        //   旧实现在这里直接 return ⇒ 不刷新批次、不派发失败明细、页面保持 0 组，
+        //   而后端批次记录已经写入 case_generations ⇒ 真实事故「生成批次记录 N 但 0 个用例分组」。
+        //   ⇒ 正确行为：刷新批次 + 展示失败明细，但**不覆盖**页面/库里已有的用例产物。
+        const hasFailures = failedFeatures.length > 0 || blockingQualityIssues.length > 0;
+        // 只在「确实有失败项 + 零产物」时进入不覆盖模式；空响应且无失败明细保持原行为，
+        // 否则会破坏既有的「保存失败应报错」契约（context.casePersistence.test.tsx）。
+        const noProduct = hasFailures && !hasAnyProduct && generatedCount === 0;
+        if (hasFailures) {
           const featureDetails = failedFeatures.map((result) =>
             `${result.featureId ?? 'unknown'}=${result.status}${result.reasons?.length ? `（${result.reasons.join('；')}）` : ''}`,
           );
@@ -1790,43 +1862,44 @@ export function useApp() {
             : `用例生成未完成：${details.join('；')}`;
           dispatch({ type: "PIPELINE_SET_ERROR", error: message });
           showToast(message);
-          if (!hasAnyProduct && generatedCount === 0) return null;
         }
-        if (out.caseWorkbook) {
+        // 失败功能点明细转为阻断性质量门问题（spec §6.6/§13：失败按功能点记录并可见）。
+        // ⚠ 2026-10-30：给失败原因**分类**，让用户一眼看出该修数据还是该修功能点。
+        //   · 无入口路径 ⇒ 上游数据缺失，修法是重新生成功能点；
+        //   · 有入口路径但没采到证据 ⇒ 二次探索交互受阻。
+        //   判据是**数据结构事实**（featurePaths 里有没有该 ID），零系统指纹。
+        const currentPaths = input?.featurePaths ?? state.featurePaths ?? {};
+        const failedIssues = failedFeatures.map((result) => {
+          const reasons = result.reasons ?? [];
+          const noPath = !currentPaths[result.featureId ?? ''];
+          const classification = noPath
+            ? '无入口路径（上游数据缺失）：功能点表未携带该功能点的页面路径，无法定位功能点入口；请重新生成功能点（页面路径需由系统探索产出）'
+            : '入口存在但交互受阻：二次探索未能采集到该功能点的专属证据';
+          return {
+            caseRowId: result.featureId ?? 'unknown',
+            type: '缺证据' as const,
+            message: `${result.featureId ?? 'unknown'} ${result.status}｜${classification}${reasons.length ? `（${reasons.join('；')}）` : ''}`,
+            blocking: true,
+          };
+        });
+        if (out.caseWorkbook && !noProduct) {
           const { rows, groups, meta } = toCaseView(out.caseWorkbook);
-          // 失败功能点明细转为阻断性质量门问题透传页面（spec §6.6/§13：失败按功能点记录并可见）
-          //
-          // ⚠ 2026-10-30：给失败原因**分类**，让用户一眼看出该修数据还是该修功能点。
-          //   · 该功能点**没有入口路径**（featurePaths 里没有它）
-          //     ⇒ 「无入口路径（上游数据缺失）」：功能点表不是由带页面路径的探索产出的
-          //       → 修法是**重新生成功能点**，不是去系统里找这个按钮；
-          //   · 有入口路径但没采到证据 ⇒ 「入口存在但交互受阻」→ 查系统/补探索。
-          //   判据是**数据结构事实**（featurePaths 里有没有该 ID），零系统指纹。
-          const currentPaths = input?.featurePaths ?? state.featurePaths ?? {};
-          const failedIssues = failedFeatures.map((result) => {
-            const reasons = result.reasons ?? [];
-            const noPath = !currentPaths[result.featureId ?? ''];
-            const classification = noPath
-              ? '无入口路径（上游数据缺失）：功能点表未携带该功能点的页面路径，无法定位功能点入口；请重新生成功能点（页面路径需由系统探索产出）'
-              : '入口存在但交互受阻：二次探索未能采集到该功能点的专属证据';
-            return {
-              caseRowId: result.featureId ?? 'unknown',
-              type: '缺证据' as const,
-              message: `${result.featureId ?? 'unknown'} ${result.status}｜${classification}${reasons.length ? `（${reasons.join('；')}）` : ''}`,
-              blocking: true,
-            };
-          });
           dispatch({ type: "PIPELINE_UPDATE_CASE", rows, groups, meta, workbook: out.caseWorkbook, issues: [...(out.qualityGateIssues ?? []), ...failedIssues] });
+        } else if (noProduct) {
+          // 只更新质量门问题，不动 rows/groups/meta/workbook ⇒ 已载入的用例产物不被清空。
+          dispatch({ type: "PIPELINE_SET_CASE_QUALITY_ISSUES", issues: [...(out.qualityGateIssues ?? []), ...failedIssues] });
         }
         if (identity.projectId && identity.systemId && isActiveSystem(identity)) {
-          await dataApi.saveCaseTable(identity.projectId, identity.systemId, out.caseWorkbook);
+          // 全失败无产物时不要写空 workbook（否则会把库里已有用例清成 0）。
+          if (!noProduct) await dataApi.saveCaseTable(identity.projectId, identity.systemId, out.caseWorkbook);
+          // ⭐ 无论成败都刷新批次：后端已落库该批次，页面批次记录必须与 API 一致。
           const gens = await dataApi.getCaseGenerations(identity.projectId, identity.systemId).catch(() => null);
           if (gens && Array.isArray(gens) && isActiveSystem(identity)) {
             dispatch({ type: "PIPELINE_SET_CASE_GENERATIONS", generations: gens as CaseGenerationContext[] });
           }
         }
         dispatch({ type: "ADD_ACTIVITY", item: { id: "p-" + Date.now(), time: new Date().toLocaleTimeString(), text: `用例生成` } });
-        return out;
+        return noProduct ? null : out;
       } catch (e: any) {
         if (!isActiveSystem(identity)) return null;
         dispatch({ type: "PIPELINE_SET_ERROR", error: e.message });

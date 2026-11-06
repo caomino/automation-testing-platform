@@ -162,6 +162,10 @@ export interface EngineConfig {
   mcpHttpUrl?: string;
   /** @新增 连接已运行浏览器（用户 Chrome / agent-browser）的 CDP 端点：复用其已登录会话，免验证码独立开窗 */
   cdpUrl?: string;
+  /** @新增 单次 MCP 工具调用的超时（ms）。
+   *  浏览器通道已死时 `browser_snapshot` 会挂到 SDK 默认的 90s；
+   *  该值让单次调用更快失败，调用方（编排器）能及时回落而非整段被总预算掐断。 */
+  mcpToolTimeoutMs?: number;
 }
 
 /** Playwright Storage State 类型定义 */

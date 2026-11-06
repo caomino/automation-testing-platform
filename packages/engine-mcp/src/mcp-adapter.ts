@@ -60,9 +60,12 @@ export class McpPlaywrightAdapter implements McpEngine {
   private client: McpClient | null = null;
   private launched = false;
   private transportLabel = 'stdio';
+  /** 单次 MCP 工具调用超时（ms）。浏览器通道已死时让调用尽快失败，调用方能及时回落。 */
+  private readonly mcpToolTimeoutMs: number;
 
   constructor(config: EngineConfig) {
     this.config = config;
+    this.mcpToolTimeoutMs = config.mcpToolTimeoutMs ?? 90_000;
   }
 
   async launch(): Promise<void> {
@@ -143,7 +146,7 @@ export class McpPlaywrightAdapter implements McpEngine {
             close(): Promise<void>;
           };
           this.client = {
-            callTool: (name, params) => retrySdk.callTool({ name, arguments: params }, undefined, { timeout: 90_000 }) as unknown as Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>,
+            callTool: (name, params) => retrySdk.callTool({ name, arguments: params }, undefined, { timeout: this.mcpToolTimeoutMs }) as unknown as Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>,
             close: () => retrySdk.close(),
           };
           this.launched = true;
@@ -163,7 +166,7 @@ export class McpPlaywrightAdapter implements McpEngine {
         close(): Promise<void>;
       };
       this.client = {
-        callTool: (name, params) => sdk.callTool({ name, arguments: params }, undefined, { timeout: 90_000 }) as unknown as Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>,
+        callTool: (name, params) => sdk.callTool({ name, arguments: params }, undefined, { timeout: this.mcpToolTimeoutMs }) as unknown as Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>,
         close: () => sdk.close(),
       };
       this.launched = true;

@@ -3,6 +3,7 @@ import { Button, Card, Modal, Tag, Toggle, ConfirmDialog, SearchableSelect } fro
 import { useApp } from "../context";
 import { useModalManager } from "../hooks/useModalManager";
 import { buildCaseInput } from "../services/pipeline";
+import { aggregateBlockingReasons, summarizeBlockingReasons } from "./blockingSummary";
 import type { CaseGroupView, CaseStepView } from "../context";
 
 const COL_WIDTHS = [9, 22, 5, 22, 22, 6, 6, 4, 4];
@@ -90,6 +91,8 @@ export function Case() {
   const [cellValue, setCellValue] = useState("");
   const [metaForm, setMetaForm] = useState(metaHeader);
   const [showGenHistory, setShowGenHistory] = useState(false);
+  /** ⛔ 2026-11-06：失败明细默认折叠（展开态），避免首屏被逐条红字占满。 */
+  const [showBlockingDetail, setShowBlockingDetail] = useState(false);
   const [moduleSearchQuery, setModuleSearchQuery] = useState("");
 
   // batchId -> 生成批次元数据（spec §6.5 / §17.7：每组用例可追溯来源）
@@ -295,6 +298,8 @@ export function Case() {
     ...Object.values(featureEvidence).flatMap((evidence: any) => (evidence?.coverageManifest?.missingKeys ?? []).map((key: string) => `${evidence?.featureId} 缺少已观测覆盖：${key}`)),
     ...localCaseBlockingMessages(caseGroups),
   ].filter((message, index, all) => all.indexOf(message) === index), [caseGroups, caseQualityGateIssues, featureEvidence]);
+  // ⛔ 2026-11-06：失败明细按**原因归类聚合**，避免 90 条红字平铺刷屏（真机事故）。
+  const blockingReasonGroups = useMemo(() => aggregateBlockingReasons(blockingMessages), [blockingMessages]);
   const isExecutable = caseGroups.length > 0 && needsReviewCount < caseGroups.length && blockingMessages.length === 0;
 
   const startEditCell = (groupId: string, stepId: string | undefined, field: string, value: string) => {
@@ -333,6 +338,12 @@ export function Case() {
       for (const s of g.steps) {
         flatRows.push([g.caseNo, g.content, s.stepNumber, s.operation, s.expected, s.firstResult, s.regressionResult, s.conclusion]);
       }
+    }
+    // ⛔ 2026-11-06：对齐公司金标准 —— 导出件末尾同样带「软件截图 / [请在此处粘贴截图]」占位行，
+    //   测试人员拿到导出文件即可直接贴图（金标准 xls 每个块末尾都有这两行）。
+    if (caseGroups.length > 0) {
+      flatRows.push(["软件截图"]);
+      flatRows.push(["[请在此处粘贴截图]"]);
     }
     const csv = flatRows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
     const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
@@ -609,6 +620,16 @@ export function Case() {
               </td>
             </tr>
           )}
+          {/* ⛔ 2026-11-06：对齐公司金标准 —— 每个用例块末尾有「软件截图 / [请在此处粘贴截图]」占位行
+              （金标准 `区域影像测试用例.xls` Sheet1 实解析：row33-34）。测试人员在此贴图。 */}
+          {caseGroups.length > 0 && (
+            <tr>
+              <td colSpan={9} style={{ border: "1px solid #000", padding: "16px 8px", textAlign: "left", color: "var(--mut, #888)", fontSize: 13 }}>
+                <div style={{ fontWeight: 500, color: "var(--mut, #64748b)" }}>软件截图</div>
+                <div style={{ marginTop: 6 }}>[请在此处粘贴截图]</div>
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
     );
@@ -766,8 +787,51 @@ export function Case() {
       )}
 
       {blockingMessages.length > 0 && (
-        <div style={{ marginBottom: 8, color: 'var(--dng, #b91c1c)', fontSize: 13 }}>
-          {blockingMessages.map((message) => <div key={message}>{message}</div>)}
+        <div
+          style={{
+            marginBottom: 12,
+            padding: "10px 12px",
+            borderRadius: 8,
+            border: "1px solid rgba(217, 119, 6, 0.35)",
+            background: "rgba(217, 119, 6, 0.08)",
+            fontSize: 12,
+          }}
+        >
+          {/* ⛔ 2026-11-06 真机取证修正：旧实现把 90 条 needs_review 明细**红字平铺**在首屏，
+              真正的用例表格被挤到屏幕下方 ⇒ 用户误以为「生成出来的东西很烂」。
+              现改为：**按原因归类聚合**（通常 2~5 行），展开才逐条看。判据是文案的结构前缀，零系统指纹。 */}
+          <button
+            type="button"
+            onClick={() => setShowBlockingDetail((v) => !v)}
+            style={{
+              background: "none",
+              border: "none",
+              padding: 0,
+              cursor: "pointer",
+              color: "#b45309",
+              fontWeight: 600,
+              fontSize: 12,
+              textAlign: "left",
+            }}
+          >
+            {showBlockingDetail ? '▾' : '▸'} {summarizeBlockingReasons(blockingReasonGroups)}
+          </button>
+          {showBlockingDetail && (
+            <div style={{ marginTop: 8, color: "var(--dng, #b91c1c)", lineHeight: 1.7 }}>
+              {blockingReasonGroups.map((group) => (
+                <div key={group.key} style={{ marginBottom: 6 }}>
+                  <div style={{ fontWeight: 500 }}>
+                    · {group.title}（{group.count}）
+                  </div>
+                  {group.items.map((item, index) => (
+                    <div key={`${group.key}-${index}`} style={{ paddingLeft: 12, color: "var(--mut, #64748b)" }}>
+                      {item}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

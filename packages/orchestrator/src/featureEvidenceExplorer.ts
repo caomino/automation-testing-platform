@@ -394,7 +394,7 @@ function isExpectedPostClickUrl(before: string | undefined, after: string, allow
  * 在沙箱里判「基页是否恢复」永远失真（实测按钮数 6→3 漂移）。
  * 指纹 = 可见可交互元素文本集合 + 表单控件数 + 表格数，跨系统成立、无框架指纹。
  */
-async function pageFingerprint(engine: McpEngine): Promise<string> {
+async function _pageFingerprint(engine: McpEngine): Promise<string> {
   try {
     const elements = await engine.extractPageElements();
     const texts = elements
@@ -1242,9 +1242,6 @@ function needsReviewEvidence(
   reason: string,
   partial?: Partial<FeatureEvidence>,
 ): FeatureEvidenceResult {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-  } catch { /* ignore */ }
   const base: FeatureEvidence = {
     featureId: opts.featureId,
     actionKind: opts.actionKind ?? 'other',
@@ -1367,7 +1364,7 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       const entrySafe = opts.entryClick === true ? isBasicSafeNode(entryNode) : isSafeCurrentNode(entryNode, 'action');
       if (!allowOpen || !entrySafe) {
         try {
-          const fs = await import('node:fs');
+          const _fs = await import('node:fs');
         } catch { /* ignore */ }
         return needsReviewEvidence(opts, `clickSelector 未匹配当前安全语义节点，跳过点击以防误触: ${opts.clickSelector}`);
       }

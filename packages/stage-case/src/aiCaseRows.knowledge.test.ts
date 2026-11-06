@@ -23,7 +23,7 @@ function ctx(overrides: Partial<ScenarioContext> = {}): ScenarioContext {
   };
 }
 
-function profile(): FeatureProfile {
+function _profile(): FeatureProfile {
   return {
     featureId: 'SYS_XGL_YHGL_01',
     testPoint: '查询',

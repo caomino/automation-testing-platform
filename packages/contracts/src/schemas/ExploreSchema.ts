@@ -5,7 +5,6 @@
  */
 import { z } from 'zod';
 import type { ExploreInput, ExploreOutput } from '../stages/ExploreContract';
-import type { ModuleNode } from '../types/ModuleNode';
 import { SessionHandleSchema } from './LoginSchema';
 import { ActionKindSchema } from './TestDesignSchema';
 

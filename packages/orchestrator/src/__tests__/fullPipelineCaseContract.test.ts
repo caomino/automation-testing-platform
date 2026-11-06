@@ -25,7 +25,7 @@ vi.mock('@test-platform/stage-feature', () => ({ run: vi.fn() }));
 vi.mock('@test-platform/stage-execute', () => ({ run: vi.fn() }));
 vi.mock('@test-platform/stage-defect', () => ({ run: vi.fn() }));
 vi.mock('@test-platform/stage-case', async () => {
-  const actual = await vi.importActual<typeof import('@test-platform/stage-case')>('@test-platform/stage-case');
+  const actual = (await vi.importActual('@test-platform/stage-case')) as Record<string, unknown>;
   return { ...actual, run: vi.fn() };
 });
 

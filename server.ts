@@ -219,7 +219,14 @@ async function startServer() {
     try {
       const { systemId, url: systemUrl } = req.body;
       const r = await startRecording({ systemId, systemUrl });
-      res.status(r.ok ? 200 : r.status).json(r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        res.status(failure.status).json({ ok: false, error: failure.error });
+        return;
+      }
+      res.status(200).json({ ok: true, data: r.data });
     } catch (err: any) {
       console.error(`[server] ERROR start-recording:`, err.message);
       res.status(500).json({ ok: false, error: err.message });
@@ -230,7 +237,14 @@ async function startServer() {
     try {
       const { recordingId } = req.body;
       const r = await stopRecording({ recordingId });
-      res.status(r.ok ? 200 : r.status).json(r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        res.status(failure.status).json({ ok: false, error: failure.error });
+        return;
+      }
+      res.status(200).json({ ok: true, data: r.data });
     } catch (err: any) {
       console.error(`[server] ERROR stop-recording:`, err.message);
       res.status(500).json({ ok: false, error: err.message });
@@ -496,7 +510,14 @@ async function startServer() {
     try {
       const store: ProjectStore = orchestrator.getStore();
       const r = await getPendingTree({ systemId: (req.query.systemId as string) ?? '', store });
-      res.status(r.ok ? 200 : r.status).json(r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        res.status(failure.status).json({ ok: false, error: failure.error });
+        return;
+      }
+      res.status(200).json({ ok: true, data: r.data });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err.message });
     }
@@ -507,7 +528,14 @@ async function startServer() {
       const store: ProjectStore = orchestrator.getStore();
       const { systemId, items } = req.body as { systemId?: string; items?: any[] };
       const r = await putPendingTree({ systemId: systemId ?? '', items: items ?? [], store });
-      res.status(r.ok ? 200 : r.status).json(r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        res.status(failure.status).json({ ok: false, error: failure.error });
+        return;
+      }
+      res.status(200).json({ ok: true, data: r.data });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err.message });
     }
@@ -519,7 +547,14 @@ async function startServer() {
       const store: ProjectStore = orchestrator.getStore();
       const { systemId, manualSupplement } = req.body as { systemId?: string; manualSupplement?: any };
       const r = await promoteManual({ systemId: systemId ?? '', manualSupplement, store });
-      res.status(r.ok ? 200 : r.status).json(r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+      // ⚠ 根 tsconfig 未开 strict ⇒ 判别联合的字面量窄化失效。
+      //   !r.ok 分支里 r 运行时必然是失败对象，用局部断言取 status/error（不改运行时行为）。
+      if (!r.ok) {
+        const failure = r as { status: number; error: string };
+        res.status(failure.status).json({ ok: false, error: failure.error });
+        return;
+      }
+      res.status(200).json({ ok: true, data: r.data });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err.message });
     }

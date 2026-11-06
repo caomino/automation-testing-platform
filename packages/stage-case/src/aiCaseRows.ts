@@ -37,7 +37,9 @@ function parseAiJson(text: string): { operation: string; expected: string } | nu
       jsonStr = match[1];
     }
     const parsed = AiRefinementSchema.safeParse(JSON.parse(jsonStr));
-    return parsed.success ? parsed.data : null;
+    // zod v4 的 safeParse 推断把字段标成可选；schema 本身两个字段都 required，
+    // 断言回契约类型即可（运行时值不变）。
+    return parsed.success ? (parsed.data as { operation: string; expected: string }) : null;
   } catch {
     return null;
   }
@@ -47,7 +49,7 @@ function bracketTerms(text: string): string[] {
   return [...text.matchAll(/\[([^\]]+)]|【([^】]+)】/g)].map((match) => (match[1] || match[2]).trim()).filter(Boolean);
 }
 
-function hasOnlyEvidenceBoundTerms(
+function _hasOnlyEvidenceBoundTerms(
   refined: { operation: string; expected: string },
   ctx: ScenarioContext,
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
@@ -66,7 +68,7 @@ function hasOnlyEvidenceBoundTerms(
   return [...bracketTerms(refined.operation), ...bracketTerms(refined.expected)].every((term) => allowed.has(term));
 }
 
-function hasCandidateOrEvidenceAnchor(
+function _hasCandidateOrEvidenceAnchor(
   refined: { operation: string; expected: string },
   ctx: ScenarioContext,
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
@@ -157,7 +159,7 @@ function collectAnchorTerms(
   const terms = new Set<string>();
   const add = (text: string | undefined): void => {
     if (!text) return;
-    for (const m of text.matchAll(/[【\[][^\]】]+[】\]]/g)) terms.add(m[0]);
+    for (const m of text.matchAll(/[【[][^\]】]+[】\]]/g)) terms.add(m[0]);
   };
   add(candidate.operation);
   add(candidate.expected);
@@ -174,7 +176,7 @@ function collectAnchorTerms(
 
 /** 提取文本中出现的方括号实体原文 */
 function collectBracketedEntities(text: string): string[] {
-  return Array.from(text.matchAll(/[【\[][^\]】]+[】\]]/g)).map((m) => m[0]);
+  return Array.from(text.matchAll(/[【[][^\]】]+[】\]]/g)).map((m) => m[0]);
 }
 
 /** AI 只能润色已确定候选的操作和预期，调用方保留候选元数据。 */

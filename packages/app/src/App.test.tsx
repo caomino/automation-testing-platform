@@ -107,11 +107,11 @@ const setup = (overrides: any = {}) => {
   return actions;
 };
 
-const getBrand = () => within(document.querySelector('.brand')!).getByText(/TestMaster/);
-const getCrumbs = () => document.querySelector('.crumbs')!;
-const getPill = () => document.querySelector('.pill')!;
-const getSide = () => document.querySelector('aside.side')!;
-const getTopbar = () => document.querySelector('header.topbar')!;
+const getBrand = () => within(document.querySelector<HTMLElement>('.brand')!).getByText(/TestMaster/);
+const getCrumbs = () => document.querySelector<HTMLElement>('.crumbs')!;
+const getPill = () => document.querySelector<HTMLElement>('.pill')!;
+const getSide = () => document.querySelector<HTMLElement>('aside.side')!;
+const getTopbar = () => document.querySelector<HTMLElement>('header.topbar')!;
 
 beforeEach(() => {
   vi.clearAllMocks();

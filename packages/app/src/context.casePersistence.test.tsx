@@ -233,4 +233,48 @@ describe('AppProvider case persistence failure', () => {
       expect(submitted.input.aiConfig).toEqual({ configId: 'case-ai-42', enabled: aiEnabled });
     },
   );
+
+  it('Given 全功能点失败且零产物, When runPipelineCase 结束, Then 仍刷新批次且不覆盖已有用例产物', async () => {
+    const failedOutput = {
+      ...caseOutput,
+      featureResults: [
+        { featureId: 'F_01', status: 'needs_review', reasons: ['证据缺少字段'], generatedCaseGroup: false },
+      ],
+    };
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, data: failedOutput }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.mocked(dataApi.saveCaseTable).mockResolvedValue(undefined);
+    vi.mocked(dataApi.getCaseGenerations).mockResolvedValue([
+      {
+        batchId: 'batch-failed-1',
+        systemId: 'system-1',
+        featureRevision: 'rev_x',
+        orderedFeatureIds: ['F_01'],
+        mode: 'no_ai',
+        scope: 'all',
+      },
+    ] as never);
+
+    const { result } = renderHook(() => useApp(), { wrapper: AppProvider });
+    await waitFor(() => expect(result.current.bootstrapping).toBe(false));
+    expect(result.current.caseGroups).toHaveLength(1);
+    const callsBefore = vi.mocked(dataApi.getCaseGenerations).mock.calls.length;
+
+    let output: CaseOutput | null = null;
+    await act(async () => {
+      output = await result.current.runPipelineCase(caseInput);
+    });
+
+    expect(output).toBeNull();
+    // ⭐ 旧实现在这里提前 return null ⇒ 页面批次记录永远停在旧值
+    expect(vi.mocked(dataApi.getCaseGenerations).mock.calls.length).toBeGreaterThan(callsBefore);
+    expect(result.current.caseGenerations.map((g) => g.batchId)).toContain('batch-failed-1');
+    // ⭐ 不写空 workbook，也不清空页面已有的人工编辑用例
+    expect(dataApi.saveCaseTable).not.toHaveBeenCalled();
+    expect(result.current.caseGroups[0]?.steps[0]?.manualEdited).toBe(true);
+    expect(result.current.toastMsg).toContain('用例生成未完成');
+  });
 });
