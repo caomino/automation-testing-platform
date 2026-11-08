@@ -2010,7 +2010,23 @@ export async function exploreFeatureEvidenceMap(
 
   // 同页面功能点共享一次导航（参考 D:\\Test 逐页面采集）：按 norm URL 分组，避免 48 个功能点逐页导航导致卡死/超慢。
   let lastPageUrl = '';
+  // ⚠ 2026-11-09 真机取证：加**进度日志**（每 10 个功能点一条）。
+  //   真实事故：二次探索主体此前**完全静默**（只有 log.info/warn，不写后端日志）
+  //   ⇒ 真机看到「二次探索进行中…」心跳但**不知道跑到哪**、跑了多少功能点、
+  //   是否在推进 ⇒ 无法判断「是慢」还是「卡住」。
+  //   正解：进度日志写 stdout（后端日志可见），每 10 个功能点 + 每 30 秒一条。
+  let progressCounter = 0;
+  let lastProgressAt = Date.now();
+  const reportProgress = (id: string, done: number, total: number): void => {
+    const now = Date.now();
+    if (done % 10 !== 0 && now - lastProgressAt < 30_000) return;
+    lastProgressAt = now;
+    console.log(`[explore-evidence] 进度 ${done}/${total}（最近功能点=${id}）`);
+  };
+
   for (const id of inScopeIds) {
+    progressCounter += 1;
+    reportProgress(id, progressCounter, inScopeIds.size);
     const profile = profilesById.get(id);
     // ⚠ 2026-10-30 真机取证修正：**「可导航入口」只认 http(s) URL 或 click: 定位器**。
     //   真实事故（OA）：菜单 href 是 `javascript:;` ⇒ profile.pageUrl 落盘为该伪 URL
