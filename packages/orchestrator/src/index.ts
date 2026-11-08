@@ -1700,11 +1700,13 @@ export class PipelineOrchestrator {
         //   固定 120s 预算 ⇒ 探索跑到一半被掐断 ⇒ **138 个功能点全部 evidence_missing**
         //   ⇒ 屏④ 只有 1 个用例分组 / 12 步（真机实测 20/21 通过但数据严重不足）。
         //   正解：按「缺失数 × 每点实测耗时」给足预算，并设硬上限防止无限等待。
-        //   每点耗时取实测中位数（点击 + 等待落地 + 采字段 ≈ 3s），下限 120s、上限 20 分钟。
-        const perFeatureBudgetMs = 3_000;
+        //   ⚠ 2026-11-09 真机实测修正系数：每点实测 **16~24 秒**（同页面复用后），
+        //   首点 56~66 秒（含首次导航）⇒ 138 个功能点约需 **40~60 分钟**。
+        //   旧系数 3s/点 ⇒ 138 点只给 414 秒 ⇒ 必然中途被掐断 ⇒ 全部零证据。
+        const perFeatureBudgetMs = 20_000;
         const adaptiveBudgetMs = Math.min(
-          Math.max(120_000, missingFeatureIds.size * perFeatureBudgetMs),
-          20 * 60 * 1000,
+          Math.max(120_000, missingFeatureIds.size * perFeatureBudgetMs + 120_000),
+          60 * 60 * 1000,
         );
         const explorationBudgetMs = Number(rawInput.caseExplorationBudgetMs ?? adaptiveBudgetMs);
         mark(`二次探索总预算 ${explorationBudgetMs}ms（缺失 ${missingFeatureIds.size} 个功能点）`);
