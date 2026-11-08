@@ -279,7 +279,19 @@ export class McpPlaywrightAdapter implements McpEngine {
     ]).finally(() => { if (timer) clearTimeout(timer); });
   }
 
-  private async callTool(name: McpToolName, params: McpToolCallParams = {}): Promise<string> {
+  /**
+   * 调用 MCP 工具。
+   *
+   * @param timeoutMs 本次调用的独立超时（默认用 `mcpToolTimeoutMs`）。
+   *   ⚠ 2026-11-09：`browser_click` 必须用**更短**的超时 —— playwright-mcp 的点击会等
+   *   「点击后页面稳定」（导航完成 + 网络空闲），目标系统有挂起请求时永不返回；
+   *   若沿用 30s，每次点击都拖 30 秒 ⇒ 二次探索预算被逐个点吃光。
+   */
+  private async callTool(
+    name: McpToolName,
+    params: McpToolCallParams = {},
+    timeoutMs?: number,
+  ): Promise<string> {
     if (!this.client) {
       throw new Error('[McpPlaywrightAdapter] not launched, call launch() first');
     }
@@ -302,7 +314,7 @@ export class McpPlaywrightAdapter implements McpEngine {
       return result.content.map((c) => c.text).join('\n');
     };
     try {
-      return await this.withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, name);
+      return await this.withLocalTimeout(callOnce(), timeoutMs ?? this.mcpToolTimeoutMs, name);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const timeoutLike = /timeout|timed out|Request timed out|超时/i.test(msg);
@@ -318,7 +330,7 @@ export class McpPlaywrightAdapter implements McpEngine {
       } catch (e2) {
         throw new Error(`[McpPlaywrightAdapter] 重建 MCP 连接失败: ${e2 instanceof Error ? e2.message : String(e2)}`);
       }
-      return await this.withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, `${name}（重连后）`);
+      return await this.withLocalTimeout(callOnce(), timeoutMs ?? this.mcpToolTimeoutMs, `${name}（重连后）`);
     }
   }
 
@@ -389,11 +401,7 @@ export class McpPlaywrightAdapter implements McpEngine {
       //   避免一次点击拖垮整段流程。
       const clickTimeoutMs = Math.min(8_000, Math.max(2_000, Math.floor(this.mcpToolTimeoutMs / 2)));
       try {
-        await this.withLocalTimeout(
-          this.callTool('browser_click', { target: ref, element: text }),
-          clickTimeoutMs,
-          'browser_click',
-        );
+        await this.callTool('browser_click', { target: ref, element: text }, clickTimeoutMs);
       } catch (e) {
         // 点击超时 ≠ 点击失败：页面可能已经响应（只是 MCP 没等到稳定）。
         // 返回 blocked 并带上原因，由上层按「未落地」处理，绝不抛出打断整段探索。
