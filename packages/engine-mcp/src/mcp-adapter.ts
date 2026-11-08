@@ -267,12 +267,17 @@ export class McpPlaywrightAdapter implements McpEngine {
     if (!this.client) {
       throw new Error('[McpPlaywrightAdapter] not launched, call launch() first');
     }
-    // ⛔ 2026-11-09 真机取证修正：**僵死连接自愈**。
-    //   真实事故：MCP client 复用了**已僵死的 HTTP 连接**（进程还在、端口 LISTEN、
-    //   连接 ESTABLISHED，但侧车对该连接不再响应）⇒ 每次工具调用都挂到超时
-    //   ⇒ 实测「侧车浏览器已启动」后 414 秒零日志输出，整段二次探索预算被吃光。
-    //   而**新建连接立刻正常**（实测 getCurrentUrl 147ms / DOM 935 节点 / evaluate 583ms）。
-    //   正解：调用超时后**关闭旧 client 并重连一次**，重试该次调用；再失败才抛。
+    // ⛔ 2026-11-09 真机取证修正：**自己实现超时 + 超时后重建连接**。
+    //   真实事故链（MCP 语义决定的）：
+    //     ① MCP client 用**同一条连接**发请求 ⇒ 某个请求挂住后，
+    //        **后续请求全部排队**（响应按 messageId 匹配，但流上顺序错位 ⇒ 永远等不到）；
+    //     ② SDK 自带的 timeout 也是 `setTimeout` + 响应回调，
+    //        在「响应错位/连接半死」时**不会触发**（等的是那个永远不会来的 messageId 响应）；
+    //     ③ 于是每个调用都留下一个悬挂请求 ⇒ 连接彻底堵死 ⇒
+    //        实测「侧车浏览器已启动」后 **414 秒零日志输出**（连外层 30s withTimeout 都没打），
+    //        整段二次探索预算被吃光，138 个功能点全部零证据。
+    //   正解：① 在**适配器层**用 `Promise.race` 自己兜超时（不依赖 SDK）；
+    //        ② 超时后**关闭僵死 client → 重建连接 → 重试一次**（重建后连接是健康的）。
     const callOnce = async (): Promise<string> => {
       const result = await (this.client as McpClient).callTool(name, params);
       if (result.isError) {
@@ -280,13 +285,23 @@ export class McpPlaywrightAdapter implements McpEngine {
       }
       return result.content.map((c) => c.text).join('\n');
     };
+    /** 适配器层超时包装：与 SDK timeout 无关，纯本地计时器。 */
+    const withLocalTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        p,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`MCP 调用超时（${ms}ms）：${label}`)), ms);
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+    };
     try {
-      return await callOnce();
+      return await withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, name);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      const timeoutLike = /timeout|timed out|Request timed out/i.test(msg);
+      const timeoutLike = /timeout|timed out|Request timed out|超时/i.test(msg);
       if (!timeoutLike) throw e;
-      console.warn(`[mcp-adapter] 工具 ${name} 超时，重建 MCP 连接后重试一次`);
+      console.warn(`[mcp-adapter] 工具 ${name} 超时（${this.mcpToolTimeoutMs}ms），重建 MCP 连接后重试一次`);
       // 重建：关闭僵死 client（忽略关闭失败）→ 重新 launch → 重试一次
       const stale = this.client;
       this.client = null;
@@ -297,7 +312,7 @@ export class McpPlaywrightAdapter implements McpEngine {
       } catch (e2) {
         throw new Error(`[McpPlaywrightAdapter] 重建 MCP 连接失败: ${e2 instanceof Error ? e2.message : String(e2)}`);
       }
-      return await callOnce();
+      return await withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, `${name}（重连后）`);
     }
   }
 
