@@ -1671,6 +1671,29 @@ export class PipelineOrchestrator {
         const engineLaunchMs = Number(rawInput.caseEngineLaunchTimeoutMs ?? 60_000);
         const loginWaitMs = Number(rawInput.caseLoginWaitMs ?? 90_000);
         const mark = (m: string): void => console.log(`[case] ${m}`);
+        /**
+         * 检测当前页是否在登录页（**带超时**）。
+         *
+         * ⛔ 2026-11-09 真机取证：`hasLoginForm` 走 MCP 的 `browser_snapshot`，
+         *   连接僵死时会挂到 SDK 的 90 秒甚至更久 ⇒ 整段二次探索预算被吃光
+         *   （实测「侧车浏览器已启动」后 414 秒零日志输出）。
+         *   正解：统一走 15 秒超时的辅助函数；超时按「在登录页」处理（保守但可继续）。
+         */
+        const detectOnLogin = async (e: McpEngine): Promise<boolean> => {
+          const hasForm = await withTimeout(
+            Promise.resolve((e as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.())
+              .then((v) => v ?? false)
+              .catch(() => false),
+            15_000,
+            '登录表单检测',
+          ).catch(() => true);
+          if (hasForm) return true;
+          return isLoginPageUrl(await withTimeout(
+            e.getCurrentUrl().catch(() => ''),
+            15_000,
+            '当前 URL 读取',
+          ).catch(() => ''));
+        };
         mark(`开始二次探索：missing=${missingFeatureIds.size} launchTimeout=${engineLaunchMs} loginWait=${loginWaitMs}`);
         // ⛔ 2026-11-09 真机取证修正：预算**按缺失功能点数自适应**，不再固定 120s。
         //   真实事故：OA 有 138 个功能点待采证（二次探索逐个只读点击 + 等待落地），
@@ -1782,8 +1805,7 @@ export class PipelineOrchestrator {
                   ).catch((e) => { mark(`入口导航超时：${(e as Error)?.message ?? e}`); });
                 }
                 await engine.waitForTimeout(1500);
-                let onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
-                  || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
+                let onLogin = await detectOnLogin(engine);
                 // ⚠ 2026-10-28 真机取证修正：**注入持久化会话必须在「导航到目标站之后」**。
                 //   旧顺序（launch 后立刻注入）⇒ 此时页面是 about:blank，
                 //   localStorage 属于 about:blank 的 origin ⇒ 写入**对目标站无效**；
@@ -1803,8 +1825,7 @@ export class PipelineOrchestrator {
                       '注入后重新导航',
                     ).catch((e) => { mark(`注入后重新导航超时：${(e as Error)?.message ?? e}`); });
                     await engine.waitForTimeout(2000);
-                    onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
-                      || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
+                    onLogin = await detectOnLogin(engine);
                   }
                 }
                 if (onLogin) {
@@ -1835,6 +1856,7 @@ export class PipelineOrchestrator {
                     mark('侧车浏览器已启动');
                     engine = sidecar;
                     engineKind = 'sidecar';
+                    mark('侧车通道已接管，开始导航');
                     // ⛔ 2026-11-09 真机取证修正：**导航必须加超时**。
                     //   真实事故：侧车 `navigate` 等页面 load 事件，而目标系统存在挂起请求
                     //   （心跳/统计/慢外域）时 load 永不触发 ⇒ navigate 永久挂起
@@ -1852,10 +1874,13 @@ export class PipelineOrchestrator {
                     ).catch((e) => { mark(`侧车导航超时：${(e as Error)?.message ?? e}`); return false; });
                     if (!navOk) mark('侧车导航未完成（超时或异常），继续尝试会话注入');
                     await engine.waitForTimeout(1500);
-                    onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
-                      || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
+                    mark('侧车导航结束，检测登录态');
+                    onLogin = await detectOnLogin(engine);
+                    mark(`侧车登录态检测完成：onLogin=${onLogin}`);
                     if (onLogin) {
+                      mark('侧车未登录，注入持久化会话');
                       const injected = await this.injectStoredSession(engine, systemId);
+                      mark(`会话注入结果：${injected ? '成功' : '失败/无 storage_state'}`);
                       if (injected) {
                         this.logger.info('orchestrator', 'case: 已注入持久化会话，重新导航入口验证登录态');
                         await withTimeout(
@@ -1866,8 +1891,7 @@ export class PipelineOrchestrator {
                           '注入后重新导航',
                         ).catch((e) => { mark(`注入后重新导航超时：${(e as Error)?.message ?? e}`); });
                         await engine.waitForTimeout(2000);
-                        onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
-                          || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
+                        onLogin = await detectOnLogin(engine);
                       }
                     }
                   }
@@ -1880,8 +1904,7 @@ export class PipelineOrchestrator {
                   let announced = false;
                   while (Date.now() < deadline) {
                     await engine.waitForTimeout(5000);
-                    onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
-                      || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
+                    onLogin = await detectOnLogin(engine);
                     if (!onLogin) break;
                     if (!announced && Date.now() > deadline - 240_000) {
                       announced = true;
@@ -2246,7 +2269,15 @@ export class PipelineOrchestrator {
       // ① cookies：交给引擎的 applySession（内部会按工具可用性降级）
       const cookiePairs = cookies.map((c: any) => `${c.name}=${c.value}`);
       if (cookiePairs.length) {
-        await engine.applySession?.({ cookies: cookiePairs, headers: {}, tokens: [] }).catch((e: unknown) => {
+        // ⛔ 2026-11-09 真机取证：**注入必须加超时**。
+        //   实测：侧车接管通道的 MCP 连接僵死时，`applySession` / `evaluate` 都会挂到
+        //   SDK 的 90 秒甚至更久 ⇒ 整段二次探索预算被吃光（实测 414 秒零输出）。
+        //   正解：每步独立超时（20s），超时按「该步失败」继续，不阻塞整体流程。
+        const applyTimeoutMs = 20_000;
+        await Promise.race([
+          engine.applySession?.({ cookies: cookiePairs, headers: {}, tokens: [] }) ?? Promise.resolve(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error(`注入 cookie 超时（${applyTimeoutMs}ms）`)), applyTimeoutMs)),
+        ]).catch((e: unknown) => {
           this.logger.warn('orchestrator', `case: 注入持久化 cookie 失败（继续）: ${e instanceof Error ? e.message : String(e)}`);
         });
       }
@@ -2256,14 +2287,18 @@ export class PipelineOrchestrator {
         .filter((it: any) => it && typeof it.name === 'string')
         .map((it: any) => ({ name: it.name, value: it.value })));
       if (lsItems.length) {
-        await engine.evaluate((items: any): number => {
-          const g = globalThis as any;
-          let n = 0;
-          for (const it of items ?? []) {
-            try { g.localStorage.setItem(it.name, it.value); n += 1; } catch { /* ignore */ }
-          }
-          return n;
-        }, lsItems).catch((e: unknown) => {
+        // ⛔ 2026-11-09：evaluate 同样加超时（僵死连接下 evaluate 会挂死）。
+        await Promise.race([
+          engine.evaluate((items: any): number => {
+            const g = globalThis as any;
+            let n = 0;
+            for (const it of items ?? []) {
+              try { g.localStorage.setItem(it.name, it.value); n += 1; } catch { /* ignore */ }
+            }
+            return n;
+          }, lsItems),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('注入 localStorage 超时（20000ms）')), 20_000)),
+        ]).catch((e: unknown) => {
           this.logger.warn('orchestrator', `case: 注入 localStorage 失败: ${e instanceof Error ? e.message : String(e)}`);
         });
       }
