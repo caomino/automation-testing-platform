@@ -124,9 +124,43 @@ function entityResiduals(text: string): string[] {
 function hasOnlyCandidateOrGenericNarrative(
   refined: { operation: string; expected: string },
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
+  evidence?: FeatureEvidence,
 ): boolean {
   const candidateResiduals = new Set(entityResiduals(`${candidate.operation}\n${candidate.expected}`));
+  // ⛔ 2026-11-09 真机取证修正：把**证据里的真实元素**纳入允许集。
+  //   真实事故：OA 上 5/10 个功能点的 AI 产出被判「未通过结构或证据校验」⇒ ai_failed。
+  //   根因：残词判定是**字符级**的（中文按单字切分），AI 只要引入候选里没有的汉字
+  //   （例如把「切换到相邻页」改写成「翻页」，多出「翻」字）就被拒 ⇒ **安全门过严，
+  //   等于不允许 AI 改写**。
+  //   正解：证据（evidence）里的字段/按钮/容器/表格列是**真实页面的白名单**，
+  //   AI 引用它们是合法的（不会引入证据中不存在的元素）⇒ 把它们的字符加入允许集。
+  //   ⚠ 安全边界不变：AI 仍不能发明证据中**不存在**的字段/按钮（锚点校验照旧）。
+  for (const term of collectEvidenceEntityChars(evidence)) {
+    candidateResiduals.add(term);
+  }
   return entityResiduals(`${refined.operation}\n${refined.expected}`).every((term) => candidateResiduals.has(term));
+}
+
+/**
+ * 收集证据中所有真实元素的**字符级**集合（字段名、动作按钮文本、容器标签、表格列名）。
+ * 判据只依赖「证据里有什么」，零系统指纹（HARD RULE #0）。
+ */
+function collectEvidenceEntityChars(evidence?: FeatureEvidence): Set<string> {
+  const chars = new Set<string>();
+  const addText = (text: string | undefined): void => {
+    if (!text) return;
+    for (const ch of text.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, '')) chars.add(ch);
+  };
+  for (const field of evidence?.fields ?? []) addText(field.name);
+  for (const entry of evidence?.actionEntries ?? []) { addText(entry.text); addText(entry.selector); }
+  for (const container of evidence?.containers ?? []) { addText(container.label); addText(container.kind); }
+  for (const table of evidence?.tables ?? []) {
+    addText(table.ref);
+    addText(table.selector);
+    for (const col of table.columns ?? []) addText(col);
+  }
+  for (const state of evidence?.states ?? []) addText(state);
+  return chars;
 }
 
 function isSafeAiRefinement(
