@@ -1843,6 +1843,7 @@ export class PipelineOrchestrator {
                   mark(`会话注入完成：${injected ? '已注入' : '未注入'}`);
                   if (injected) {
                     this.logger.info('orchestrator', 'case: 已注入持久化会话，重新导航入口验证登录态');
+                    mark('开始注入后重新导航');
                     // ⛔ 2026-11-09：重新导航同样加超时（挂起请求 ⇒ load 永不触发）。
                     await withTimeout(
                       engine.navigate(entryUrl).catch((e) => {
@@ -1851,8 +1852,11 @@ export class PipelineOrchestrator {
                       30_000,
                       '注入后重新导航',
                     ).catch((e) => { mark(`注入后重新导航超时：${(e as Error)?.message ?? e}`); });
+                    mark('注入后重新导航结束');
                     await engine.waitForTimeout(2000);
+                    mark('等待结束，检测注入后登录态');
                     onLogin = await detectOnLogin(engine);
+                    mark(`注入后登录态：onLogin=${onLogin}`);
                   }
                 }
                 if (onLogin) {

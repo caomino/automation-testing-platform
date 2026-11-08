@@ -360,14 +360,17 @@ export class McpPlaywrightAdapter implements McpEngine {
       try { g.location.href = u; } catch { /* ignore */ }
       return true;
     };
+    console.log('[mcp-adapter] navigate: 开始（evaluate 触发跳转）');
     try {
       await this.withLocalTimeout(this.evaluate(navExpr, url), navEvalTimeoutMs, '导航 evaluate');
+      console.log('[mcp-adapter] navigate: evaluate 已返回');
     } catch {
       // evaluate 失败/超时（context 销毁等）⇒ 页面很可能**已经在跳转** ⇒ 按成功继续
       console.warn('[mcp-adapter] 导航 evaluate 未返回（按已触发跳转处理）');
     }
     // 后台页面重载+XHR 数据渲染需要时间；就绪不足会导致后续 click 全部 TimeoutError 级联
     await this.waitForTimeout(6000);
+    console.log('[mcp-adapter] navigate: 完成');
   }
 
   async runReadOnlyClick(selector: string, purpose: ReadOnlyClickPurpose): Promise<ReadOnlyClickResult> {
