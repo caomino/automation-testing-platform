@@ -1708,6 +1708,16 @@ export class PipelineOrchestrator {
         );
         const explorationBudgetMs = Number(rawInput.caseExplorationBudgetMs ?? adaptiveBudgetMs);
         mark(`二次探索总预算 ${explorationBudgetMs}ms（缺失 ${missingFeatureIds.size} 个功能点）`);
+        // ⚠ 2026-11-09 真机取证：**心跳日志**（诊断 event loop 是否被阻塞）。
+        //   现象：二次探索进入某一步后**长时间零输出**（连超时日志都没有）。
+        //   判别：心跳若继续打印 ⇒ event loop 正常 ⇒ 是某个 await 挂住（可再加细打点定位）；
+        //         心跳若停止 ⇒ event loop 被同步阻塞（所有 timer 都不触发，超时机制全部失效）。
+        //   心跳本身对生产也有价值：二次探索期间能看出「还在跑 / 卡住了 / 跑到哪一步」。
+        const caseStartAt = Date.now();
+        const heartbeat = setInterval(() => {
+          console.log(`[case] 二次探索进行中…（已用 ${Math.round((Date.now() - caseStartAt) / 1000)}s / 预算 ${explorationBudgetMs}ms）`);
+        }, 5_000);
+        heartbeat.unref?.();
         if (missingFeatureIds.size > 0 && (hasUsablePaths || featureTable.flat().length > 0)) {
           // ⛔ 总预算：内部任何 MCP 调用 hung（登录轮询 / hasLoginForm / 导航）都不能让前端无限「生成中」。
           //   超时后跳过采证，用已有证据继续生成；缺失项由证据门诚实标注 needs_review。
@@ -2040,6 +2050,8 @@ export class PipelineOrchestrator {
           mark(`二次探索总预算 ${explorationBudgetMs}ms`);
           await withTimeout(runSecondaryExploration(), explorationBudgetMs, '二次探索总预算')
             .catch((e) => mark(`二次探索超出总预算，跳过采证并使用已有证据生成：${e?.message ?? e}`));
+          // 清理心跳定时器（避免后续阶段继续打）
+          clearInterval(heartbeat);
         }
         const unresolvedFeatureIds = collectMissingFeatureIds(
           resolvedTable,
