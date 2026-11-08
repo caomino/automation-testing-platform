@@ -669,7 +669,19 @@ export class PlaywrightEngine implements CaptureEngine {
   async navigate(url: string): Promise<void> {
     await this.discardReadOnlySandbox();
     const page = this.currentPage();
-    await page.goto(url, { waitUntil: 'load' });
+    // ⛔ 2026-11-09 真机取证修正：**不要等 `load` 事件**。
+    //   真实事故：目标系统存在挂起请求（心跳/统计/慢外域）⇒ `load` 永不触发
+    //   ⇒ `page.goto(..., { waitUntil: 'load' })` **永久挂起**
+    //   ⇒ 二次探索整段预算（实测 414 秒）被这一行吃光 ⇒ 138 个功能点全部零证据。
+    //   正解：等 `domcontentloaded`（DOM 就绪即可，SPA 后续自行渲染），
+    //   下方已有 1.5s + waitForSelector + 登录表单等待 + 最终安全等待 ⇒ 渲染时序有保障。
+    //   与 `mcp-adapter.navigate` 的既有设计一致（那边也是 fire-and-forget 导航 + 显式等待）。
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    } catch (e) {
+      // 导航超时/失败不抛：页面可能已部分加载，后续按当前 DOM 继续
+      console.warn('[engine] navigate 未完成（超时或异常），按当前页面继续:', e instanceof Error ? e.message : e);
+    }
     this.navigationPath.push(url);
     // Wait for SPA rendering: give JavaScript time to render navigation/menus
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -1586,10 +1598,31 @@ export class PlaywrightEngine implements CaptureEngine {
     sessionState?: { cookies?: string[]; headers?: Record<string, string>; tokens?: string[] }
   ): Promise<{ loggedIn: boolean; method: 'reuse' | 'applied' | 'anonymous' }> {
     console.log(`[engine] ensureSession: 导航到 ${url}`);
-    await this.navigate(url);
+    // ⛔ 2026-11-09 真机取证修正：**每一步都必须有独立超时**。
+    //   真实事故：二次探索里 `ensureSession` 之后 **414 秒无任何输出** ⇒ 整段预算被吃光
+    //   ⇒ 138 个功能点全部零证据。挂起点是「导航等 load 事件」与「browser_snapshot 检测登录表单」
+    //   （目标系统有挂起请求：心跳/统计/慢外域 ⇒ load 永不触发；MCP 快照调用可能挂到 SDK 的 90s）。
+    //   正解：导航 30s、登录态检测 20s；超时按「未登录」处理并继续（不吞掉整段流程）。
+    const withTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T | null> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        p,
+        new Promise<T | null>((resolve) => {
+          timer = setTimeout(() => {
+            console.warn(`[engine] ${label} 超时（${ms}ms），按未完成处理`);
+            resolve(null);
+          }, ms);
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+    };
+
+    await withTimeout(this.navigate(url).catch((e) => {
+      console.warn('[engine] ensureSession 导航异常:', e instanceof Error ? e.message : e);
+    }), 30_000, 'ensureSession 导航');
 
     // 1. 首先检查是否已经登录（页面没有登录表单 = 已登录）
-    const hasForm = await this.hasLoginForm();
+    const formResult = await withTimeout(this.hasLoginForm(), 20_000, '登录表单检测');
+    const hasForm = formResult === null ? true : formResult;
     if (!hasForm) {
       console.log('[engine] 会话复用成功：页面无登录表单，用户已登录');
       return { loggedIn: true, method: 'reuse' };
@@ -1599,14 +1632,17 @@ export class PlaywrightEngine implements CaptureEngine {
     if (sessionState?.cookies?.length || sessionState?.tokens?.length) {
       console.log(`[engine] 检测到登录表单，尝试应用保存的会话（${sessionState.cookies?.length ?? 0} cookies）`);
       try {
-        await this.applySession({
+        await withTimeout(this.applySession({
           cookies: sessionState.cookies || [],
           headers: sessionState.headers || {},
           tokens: sessionState.tokens || [],
-        });
+        }).catch(() => {}), 20_000, '会话应用');
         // 应用会话后重新导航以刷新页面状态
-        await this.navigate(url);
-        const stillHasForm = await this.hasLoginForm();
+        await withTimeout(this.navigate(url).catch((e) => {
+          console.warn('[engine] 应用会话后导航异常:', e instanceof Error ? e.message : e);
+        }), 30_000, '应用会话后导航');
+        const stillFormResult = await withTimeout(this.hasLoginForm(), 20_000, '登录表单复检');
+        const stillHasForm = stillFormResult === null ? true : stillFormResult;
         if (!stillHasForm) {
           console.log('[engine] 会话应用成功：已应用保存的登录状态');
           return { loggedIn: true, method: 'applied' };

@@ -65,7 +65,10 @@ export class McpPlaywrightAdapter implements McpEngine {
 
   constructor(config: EngineConfig) {
     this.config = config;
-    this.mcpToolTimeoutMs = config.mcpToolTimeoutMs ?? 90_000;
+    // ⛔ 2026-11-09：默认 90s 太长 —— 浏览器通道已死时单次 MCP 调用会挂 90 秒，
+    //   而一次二次探索里会连续发几十次 ⇒ 整段预算被单次调用吃光。
+    //   正解：默认降到 30s（可由 EngineConfig.mcpToolTimeoutMs 覆盖）。
+    this.mcpToolTimeoutMs = config.mcpToolTimeoutMs ?? 30_000;
   }
 
   async launch(): Promise<void> {
@@ -271,8 +274,17 @@ export class McpPlaywrightAdapter implements McpEngine {
       // 后台页面重载+XHR 数据渲染需要时间；就绪不足会导致后续 click 全部 TimeoutError 级联
       await this.waitForTimeout(6000);
     } catch {
-      // evaluate 失败（context 销毁等）时回退 browser_navigate
-      await this.callTool('browser_navigate', { url });
+      // evaluate 失败（context 销毁等）时回退
+      // ⛔ 2026-11-09 真机取证修正：回退路径**不得用 browser_navigate**。
+      //   `browser_navigate` 等 load 事件 ⇒ 目标系统有挂起请求时永久挂起
+      //   ⇒ 实测把二次探索的 414 秒预算全卡在这一行（此前连 [explore] 日志都没有）。
+      //   正解：回退也走 fire-and-forget（evaluate 再试一次）；仍失败则抛给调用方的 withTimeout。
+      console.warn('[mcp-adapter] evaluate 导航失败，重试一次 fire-and-forget 导航');
+      const ok = await this.callTool('browser_evaluate', {
+        function: `() => { setTimeout(() => { try { window.location.href = ${JSON.stringify(url)}; } catch (e) {} }, 0); return true; }`,
+      }).then(() => true).catch(() => false);
+      if (!ok) throw new Error(`导航失败且无法回退：${url}`);
+      await this.waitForTimeout(6000);
     }
   }
 
