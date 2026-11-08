@@ -2017,16 +2017,19 @@ export async function exploreFeatureEvidenceMap(
   //   正解：进度日志写 stdout（后端日志可见），每 10 个功能点 + 每 30 秒一条。
   let progressCounter = 0;
   let lastProgressAt = Date.now();
-  const reportProgress = (id: string, done: number, total: number): void => {
+  const reportProgress = (id: string, done: number, total: number, elapsedMs?: number): void => {
     const now = Date.now();
     if (done % 10 !== 0 && now - lastProgressAt < 30_000) return;
     lastProgressAt = now;
-    console.log(`[explore-evidence] 进度 ${done}/${total}（最近功能点=${id}）`);
+    console.log(`[explore-evidence] 进度 ${done}/${total}（最近功能点=${id}${elapsedMs !== undefined ? `，本点耗时 ${Math.round(elapsedMs / 1000)}s` : ''}）`);
   };
 
   for (const id of inScopeIds) {
     progressCounter += 1;
+    const featureStartAt = Date.now();
     reportProgress(id, progressCounter, inScopeIds.size);
+    // ⚠ 2026-11-09：循环开头打一行（continue 也会经过这里）⇒ 真机能看到每个功能点的结局与耗时
+    console.log(`[explore-evidence] 开始处理功能点 ${id}（${progressCounter}/${inScopeIds.size}）`);
     const profile = profilesById.get(id);
     // ⚠ 2026-10-30 真机取证修正：**「可导航入口」只认 http(s) URL 或 click: 定位器**。
     //   真实事故（OA）：菜单 href 是 `javascript:;` ⇒ profile.pageUrl 落盘为该伪 URL
@@ -2044,6 +2047,7 @@ export async function exploreFeatureEvidenceMap(
       ? rawLoc
       : ((profile?.sourceSelector || profile?.clickSelector) ? baseUrl : undefined);
     if (!loc) {
+      console.log(`[explore-evidence] 功能点 ${id} 跳过：缺少安全页面 URL（rawLoc=${String(rawLoc).slice(0, 40)}，sourceSelector=${String(profile?.sourceSelector ?? '').slice(0, 40)}）`);
       evidence[id] = needsReviewEvidence({ featureId: id, actionKind: profile?.actionKind }, '缺少安全页面 URL，无法采集功能点证据').evidence;
       continue;
     }
@@ -2060,8 +2064,12 @@ export async function exploreFeatureEvidenceMap(
       if (nu && !/^https?:\/\//i.test(nu) && baseUrl && isSafeNavigationUrl(baseUrl)) {
         try { nu = norm(new URL(nu, baseUrl).href); } catch { /* 保持原值，走下方校验 */ }
       }
-      if (!/^https?:\/\//i.test(nu)) continue;
+      if (!/^https?:\/\//i.test(nu)) {
+        console.log(`[explore-evidence] 功能点 ${id} 跳过：归一化后不是 http URL（loc=${String(loc).slice(0, 60)} → nu=${String(nu).slice(0, 60)}）`);
+        continue;
+      }
       if (!isSafeNavigationUrl(nu)) {
+        console.log(`[explore-evidence] 功能点 ${id} 跳过：危险导航 URL（${String(nu).slice(0, 60)}）`);
         evidence[id] = needsReviewEvidence({ featureId: id, actionKind: profile?.actionKind, url: nu }, `危险导航 URL，跳过访问以防触发写操作: ${nu}`).evidence;
         continue;
       }
@@ -2184,6 +2192,8 @@ export async function exploreFeatureEvidenceMap(
       }
       log.warn('orchestrator', `feature ${id} 证据采集失败: ${e instanceof Error ? e.message : e}`);
     }
+    // ⚠ 2026-11-09：报告本功能点耗时（真机实测每点约 48 秒 ⇒ 138 点需 110 分钟 ⇒ 必须定位热点）
+    console.log(`[explore-evidence] 功能点 ${id} 处理完成，耗时 ${Math.round((Date.now() - featureStartAt) / 1000)}s（证据=${evidence[id] ? '有' : '无'}）`);
   }
 
   log.info('orchestrator', `T4 按功能点隔离证据采集完成: ${Object.keys(evidence).length} 个功能点, ${elements.length} 个元素`);
