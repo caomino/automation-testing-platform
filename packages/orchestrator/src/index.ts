@@ -1672,7 +1672,19 @@ export class PipelineOrchestrator {
         const loginWaitMs = Number(rawInput.caseLoginWaitMs ?? 90_000);
         const mark = (m: string): void => console.log(`[case] ${m}`);
         mark(`开始二次探索：missing=${missingFeatureIds.size} launchTimeout=${engineLaunchMs} loginWait=${loginWaitMs}`);
-        const explorationBudgetMs = Number(rawInput.caseExplorationBudgetMs ?? 120_000);
+        // ⛔ 2026-11-09 真机取证修正：预算**按缺失功能点数自适应**，不再固定 120s。
+        //   真实事故：OA 有 138 个功能点待采证（二次探索逐个只读点击 + 等待落地），
+        //   固定 120s 预算 ⇒ 探索跑到一半被掐断 ⇒ **138 个功能点全部 evidence_missing**
+        //   ⇒ 屏④ 只有 1 个用例分组 / 12 步（真机实测 20/21 通过但数据严重不足）。
+        //   正解：按「缺失数 × 每点实测耗时」给足预算，并设硬上限防止无限等待。
+        //   每点耗时取实测中位数（点击 + 等待落地 + 采字段 ≈ 3s），下限 120s、上限 20 分钟。
+        const perFeatureBudgetMs = 3_000;
+        const adaptiveBudgetMs = Math.min(
+          Math.max(120_000, missingFeatureIds.size * perFeatureBudgetMs),
+          20 * 60 * 1000,
+        );
+        const explorationBudgetMs = Number(rawInput.caseExplorationBudgetMs ?? adaptiveBudgetMs);
+        mark(`二次探索总预算 ${explorationBudgetMs}ms（缺失 ${missingFeatureIds.size} 个功能点）`);
         if (missingFeatureIds.size > 0 && (hasUsablePaths || featureTable.flat().length > 0)) {
           // ⛔ 总预算：内部任何 MCP 调用 hung（登录轮询 / hasLoginForm / 导航）都不能让前端无限「生成中」。
           //   超时后跳过采证，用已有证据继续生成；缺失项由证据门诚实标注 needs_review。
