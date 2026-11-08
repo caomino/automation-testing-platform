@@ -6,6 +6,15 @@
  *  - 证据门：AI 生成结果标记 needs_review，需人工复核；调用失败/无内容 → 返回 null 由调用方回退模板。
  */
 import { z } from 'zod';
+import path from 'node:path';
+
+/**
+ * AI 调试日志目录（**绝对路径**）。
+ * ⛔ 2026-11-09 真机取证教训：原先用相对路径 `'ai_response_text.log'` ⇒ 文件落在
+ *   **后端进程的工作目录**（packages/orchestrator）而不是仓库根 ⇒ 排查时看错文件，
+ *   一度误判成「AI 根本没被调用」。⇒ 统一用仓库根下的绝对路径。
+ */
+const AI_LOG_DIR = path.resolve(process.cwd(), 'logs');
 import * as fs from 'fs';
 import type { CaseRow, FeatureEvidence, ScenarioCandidate } from '@test-platform/contracts';
 import { SCENARIO_SUFFIX, SCENARIO_LABEL, type ScenarioKey, type ScenarioContext } from './templateScenarioEngine';
@@ -239,21 +248,27 @@ export async function refineScenarioText(
   // 解析失败或安全校验不通过时返回 null，由任务级生成器统一标记 ai_failed。
   const res = await aiClient.complete({ prompt, system, temperature: 0.3 });
   const text = (res?.text ?? '').trim();
-  fs.appendFileSync('ai_response_text.log', `--- AI TEXT ---\n${text}\n\n`);
+  fs.appendFileSync(AI_LOG_DIR + '/ai_response_text.log', `--- AI TEXT ---\n${text}\n\n`);
   const refined = text ? parseAiJson(text) : null;
   if (!refined) {
-    fs.appendFileSync('ai_response_text.log', `--- JSON PARSE FAILED ---\n`);
+    fs.appendFileSync(AI_LOG_DIR + '/ai_response_text.log', `--- JSON PARSE FAILED ---\n`);
+    // ⚠ 2026-11-09：写 stdout（后端日志可见）——此前只有文件日志，且写在**进程工作目录**下，
+    //   排查时容易看错文件 ⇒ 误判成「AI 没被调用」。
+    console.warn(`[ai-case] AI 响应解析失败，原文前 200 字：${text.slice(0, 200)}`);
     return null;
   }
   const isSafe = isSafeAiRefinement(refined, ctx, candidate, evidence);
   if (!isSafe) {
     const candidateResiduals = new Set(entityResiduals(`${candidate.operation}\n${candidate.expected}`));
     const rejectedTerms = entityResiduals(`${refined.operation}\n${refined.expected}`).filter(term => !candidateResiduals.has(term));
-    fs.appendFileSync('ai_rejected_terms.log', JSON.stringify({
+    fs.appendFileSync(AI_LOG_DIR + '/ai_rejected_terms.log', JSON.stringify({
       rejectedTerms,
       refined,
       candidate
     }, null, 2) + '\n');
+    // ⚠ 2026-11-09：写 stdout，直接给出**被拒的具体词**（真机定位用）
+    const anchors = collectBracketedEntities(`${refined.operation}\n${refined.expected}`);
+    console.warn(`[ai-case] AI 产出未通过安全校验：被拒词=${JSON.stringify(rejectedTerms.slice(0, 40))}；AI 锚点=${JSON.stringify(anchors.slice(0, 12))}`);
   }
   return isSafe ? refined : null;
 }
