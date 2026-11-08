@@ -679,8 +679,13 @@ export class PlaywrightEngine implements CaptureEngine {
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     } catch (e) {
-      // 导航超时/失败不抛：页面可能已部分加载，后续按当前 DOM 继续
-      console.warn('[engine] navigate 未完成（超时或异常），按当前页面继续:', e instanceof Error ? e.message : e);
+      // ⛔ 只对**超时**宽容（页面可能已部分加载，继续按当前 DOM 走）；
+      //   其它异常（连接被拒等）必须**继续抛出** ——
+      //   否则会破坏「page 操作抛错 ⇒ result=failed」的既有契约（engine-behavior.verify.ts）。
+      const msg = e instanceof Error ? e.message : String(e);
+      const isTimeout = /Timeout|timeout/i.test(msg) || (e as { name?: string })?.name === 'TimeoutError';
+      if (!isTimeout) throw e;
+      console.warn('[engine] navigate 超时，按当前页面继续:', msg);
     }
     this.navigationPath.push(url);
     // Wait for SPA rendering: give JavaScript time to render navigation/menus
