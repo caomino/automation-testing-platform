@@ -291,6 +291,7 @@ export class McpPlaywrightAdapter implements McpEngine {
     name: McpToolName,
     params: McpToolCallParams = {},
     timeoutMs?: number,
+    noHealOnTimeout?: boolean,
   ): Promise<string> {
     if (!this.client) {
       throw new Error('[McpPlaywrightAdapter] not launched, call launch() first');
@@ -319,7 +320,11 @@ export class McpPlaywrightAdapter implements McpEngine {
       const msg = e instanceof Error ? e.message : String(e);
       const timeoutLike = /timeout|timed out|Request timed out|超时/i.test(msg);
       if (!timeoutLike) throw e;
-      console.warn(`[mcp-adapter] 工具 ${name} 超时（${this.mcpToolTimeoutMs}ms），重建 MCP 连接后重试一次`);
+      // ⚠ 2026-11-09：`browser_click` 超时**不重连** —— 连接是健康的，
+      //   只是 playwright-mcp 的点击在等「页面稳定」而目标系统有挂起请求 ⇒ 永不返回。
+      //   重连代价高（tryConnectHttp + 可能拉起新侧车）且会打断整段探索。
+      if (noHealOnTimeout) throw e;
+      console.warn(`[mcp-adapter] 工具 ${name} 超时（${timeoutMs ?? this.mcpToolTimeoutMs}ms），重建 MCP 连接后重试一次`);
       // 重建：关闭僵死 client（忽略关闭失败）→ 重新 launch → 重试一次
       const stale = this.client;
       this.client = null;
@@ -401,8 +406,21 @@ export class McpPlaywrightAdapter implements McpEngine {
       //   避免一次点击拖垮整段流程。
       const clickTimeoutMs = Math.min(8_000, Math.max(2_000, Math.floor(this.mcpToolTimeoutMs / 2)));
       try {
-        await this.callTool('browser_click', { target: ref, element: text }, clickTimeoutMs);
+        await this.callTool('browser_click', { target: ref, element: text }, clickTimeoutMs, true);
       } catch (e) {
+        // ⛔ 2026-11-09 真机取证：**点击超时后回退到 evaluate 直接 el.click()**。
+        //   背景：playwright-mcp 的 browser_click 会等「点击后页面稳定」（导航完成 + 网络空闲），
+        //   而目标系统存在挂起请求（心跳/统计/慢外域）⇒ **永不返回** ⇒ 每次点击都白等 8 秒，
+        //   138 个功能点累计远超二次探索预算 ⇒ 全部零证据。
+        //   正解：改用页面内 `el.click()`（fire-and-forget，走完整 onclick 事件链，
+        //   **不等页面稳定**）⇒ 点击立即返回，后续由调用方按 URL/内容变化判定是否落地。
+        //   安全性同源：文本已通过写操作词硬拦截。
+        const clicked = await this.clickByTextInPage(text).catch(() => false);
+        if (clicked) {
+          await this.waitForTimeout(600);
+          const afterUrl = await this.getCurrentUrl().catch(() => '');
+          return { status: 'performed', beforeUrl, afterUrl };
+        }
         // 点击超时 ≠ 点击失败：页面可能已经响应（只是 MCP 没等到稳定）。
         // 返回 blocked 并带上原因，由上层按「未落地」处理，绝不抛出打断整段探索。
         return {
@@ -416,6 +434,49 @@ export class McpPlaywrightAdapter implements McpEngine {
       return { status: 'performed', beforeUrl, afterUrl };
     } catch (err) {
       return { status: 'blocked', beforeUrl, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * 在**主 frame** 内按可见文本点击（`el.click()`，fire-and-forget，**不等页面稳定**）。
+   *
+   * ⛔ 2026-11-09 真机取证新增：作为 `browser_click` 超时的**回退通道**。
+   *   背景：playwright-mcp 的 browser_click 会等「点击后页面稳定」（导航完成 + 网络空闲），
+   *   目标系统有挂起请求（心跳/统计/慢外域）⇒ 永不返回 ⇒ 每次点击白等一个超时。
+   *   正解：页面内 `el.click()` 走完整 onclick 事件链（等价人工点击），**立即返回**，
+   *   由调用方按 URL/内容变化判定是否落地。
+   *   安全约束与 runReadOnlyClick 同源：写操作词、icon-only 无文本一律拒绝。
+   *
+   * @returns 是否成功点到了某个可见元素
+   */
+  private async clickByTextInPage(text: string): Promise<boolean> {
+    if (typeof this.evaluate !== 'function') return false;
+    const label = String(text ?? '').trim();
+    if (!label) return false;
+    if (this.isWriteOperationText(label)) return false;
+    try {
+      const raw = await this.evaluate((want: string): unknown => {
+        const g = globalThis as any;
+        const doc = g.document;
+        if (!doc || !want) return 0;
+        const vis = (el: any): boolean => {
+          const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          return !!r && r.width > 0 && r.height > 0;
+        };
+        const txt = (el: any): string => String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        // 优先真实可点击控件（button/a/[onclick]/role=button），再退到任意含该文本的元素
+        const cands = Array.from(doc.querySelectorAll('button,a,[onclick],[role="button"],input[type="button"],input[type="submit"]')) as any[];
+        const hit = cands.find((el) => vis(el) && txt(el) === want)
+          ?? cands.find((el) => vis(el) && txt(el).includes(want));
+        if (hit) { hit.click(); return 1; }
+        const wider = Array.from(doc.querySelectorAll('*')) as any[];
+        const any2 = wider.find((el) => vis(el) && txt(el) === want);
+        if (any2) { any2.click(); return 1; }
+        return 0;
+      }, label);
+      return Number(raw) > 0;
+    } catch {
+      return false;
     }
   }
 
