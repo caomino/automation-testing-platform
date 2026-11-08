@@ -1772,7 +1772,14 @@ export class PipelineOrchestrator {
                 const curBefore = await engine.getCurrentUrl().catch(() => '');
                 // 已在入口（或其同文档）时不再重复导航，避免无谓重载
                 if (!curBefore || curBefore !== entryUrl) {
-                  await engine.navigate(entryUrl);
+                  // ⛔ 2026-11-09：导航加独立超时（目标系统有挂起请求时 load 永不触发 ⇒ 永久挂起）。
+                  await withTimeout(
+                    engine.navigate(entryUrl).catch((e) => {
+                      mark(`入口导航异常：${(e as Error)?.message ?? e}`);
+                    }),
+                    30_000,
+                    '入口导航',
+                  ).catch((e) => { mark(`入口导航超时：${(e as Error)?.message ?? e}`); });
                 }
                 await engine.waitForTimeout(1500);
                 let onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
@@ -1787,7 +1794,14 @@ export class PipelineOrchestrator {
                   const injected = await this.injectStoredSession(engine, systemId);
                   if (injected) {
                     this.logger.info('orchestrator', 'case: 已注入持久化会话，重新导航入口验证登录态');
-                    await engine.navigate(entryUrl);
+                    // ⛔ 2026-11-09：重新导航同样加超时（挂起请求 ⇒ load 永不触发）。
+                    await withTimeout(
+                      engine.navigate(entryUrl).catch((e) => {
+                        mark(`注入后重新导航异常：${(e as Error)?.message ?? e}`);
+                      }),
+                      30_000,
+                      '注入后重新导航',
+                    ).catch((e) => { mark(`注入后重新导航超时：${(e as Error)?.message ?? e}`); });
                     await engine.waitForTimeout(2000);
                     onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
                       || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
@@ -1821,7 +1835,22 @@ export class PipelineOrchestrator {
                     mark('侧车浏览器已启动');
                     engine = sidecar;
                     engineKind = 'sidecar';
-                    await engine.navigate(entryUrl);
+                    // ⛔ 2026-11-09 真机取证修正：**导航必须加超时**。
+                    //   真实事故：侧车 `navigate` 等页面 load 事件，而目标系统存在挂起请求
+                    //   （心跳/统计/慢外域）时 load 永不触发 ⇒ navigate 永久挂起
+                    //   ⇒ **414 秒二次探索预算全卡在这一行**（实测：侧车已启动后无任何日志输出，
+                    //   直到预算耗尽）⇒ 138 个功能点全部零证据。
+                    //   正解：导航加独立超时；超时后**继续走后续流程**（页面可能已部分加载），
+                    //   而不是让整段预算被一个挂起的导航吃掉。
+                    const navOk = await withTimeout(
+                      engine.navigate(entryUrl).then(() => true).catch((e) => {
+                        mark(`侧车导航异常：${(e as Error)?.message ?? e}`);
+                        return false;
+                      }),
+                      30_000,
+                      '侧车导航',
+                    ).catch((e) => { mark(`侧车导航超时：${(e as Error)?.message ?? e}`); return false; });
+                    if (!navOk) mark('侧车导航未完成（超时或异常），继续尝试会话注入');
                     await engine.waitForTimeout(1500);
                     onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
                       || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
@@ -1829,7 +1858,13 @@ export class PipelineOrchestrator {
                       const injected = await this.injectStoredSession(engine, systemId);
                       if (injected) {
                         this.logger.info('orchestrator', 'case: 已注入持久化会话，重新导航入口验证登录态');
-                        await engine.navigate(entryUrl);
+                        await withTimeout(
+                          engine.navigate(entryUrl).catch((e) => {
+                            mark(`注入后重新导航异常：${(e as Error)?.message ?? e}`);
+                          }),
+                          30_000,
+                          '注入后重新导航',
+                        ).catch((e) => { mark(`注入后重新导航超时：${(e as Error)?.message ?? e}`); });
                         await engine.waitForTimeout(2000);
                         onLogin = await (engine as unknown as { hasLoginForm?: () => Promise<boolean> }).hasLoginForm?.().catch(() => false)
                           || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''));
