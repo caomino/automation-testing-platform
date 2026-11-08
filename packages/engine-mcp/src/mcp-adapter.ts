@@ -263,6 +263,22 @@ export class McpPlaywrightAdapter implements McpEngine {
     }
   }
 
+  /**
+   * 适配器层超时包装（纯本地计时器，**不依赖 MCP SDK 的 timeout**）。
+   *
+   * ⛔ 2026-11-09 真机取证：SDK 自带的 timeout 在「响应错位 / 连接半死」时**不会触发**
+   *   （它等的是那个永远不会来的 messageId 响应）⇒ 必须自己兜。
+   */
+  private withLocalTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      p,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`MCP 调用超时（${ms}ms）：${label}`)), ms);
+      }),
+    ]).finally(() => { if (timer) clearTimeout(timer); });
+  }
+
   private async callTool(name: McpToolName, params: McpToolCallParams = {}): Promise<string> {
     if (!this.client) {
       throw new Error('[McpPlaywrightAdapter] not launched, call launch() first');
@@ -285,18 +301,8 @@ export class McpPlaywrightAdapter implements McpEngine {
       }
       return result.content.map((c) => c.text).join('\n');
     };
-    /** 适配器层超时包装：与 SDK timeout 无关，纯本地计时器。 */
-    const withLocalTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      return Promise.race([
-        p,
-        new Promise<T>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`MCP 调用超时（${ms}ms）：${label}`)), ms);
-        }),
-      ]).finally(() => { if (timer) clearTimeout(timer); });
-    };
     try {
-      return await withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, name);
+      return await this.withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, name);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const timeoutLike = /timeout|timed out|Request timed out|超时/i.test(msg);
@@ -312,7 +318,7 @@ export class McpPlaywrightAdapter implements McpEngine {
       } catch (e2) {
         throw new Error(`[McpPlaywrightAdapter] 重建 MCP 连接失败: ${e2 instanceof Error ? e2.message : String(e2)}`);
       }
-      return await withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, `${name}（重连后）`);
+      return await this.withLocalTimeout(callOnce(), this.mcpToolTimeoutMs, `${name}（重连后）`);
     }
   }
 
@@ -374,7 +380,29 @@ export class McpPlaywrightAdapter implements McpEngine {
         return { status: 'blocked', beforeUrl, reason: '非安全样例行，拒绝点击' };
       }
       // 0.0.79 的 browser_click 参数：{ target: ref, element: 可读文案 }
-      await this.callTool('browser_click', { target: ref, element: text });
+      // ⛔ 2026-11-09 真机取证：**点击必须用更短的超时**。
+      //   playwright-mcp 的 browser_click 会等待「点击后页面稳定」（导航完成 + 网络空闲），
+      //   而目标系统存在挂起请求（心跳/统计/慢外域）⇒ **永不返回**。
+      //   实测：每个功能点的点击挂 30 秒 ⇒ 二次探索预算被逐个点吃完 ⇒ 138 个功能点零证据。
+      //   正解：点击用独立短超时（默认 8 秒，可由 mcpToolTimeoutMs 的一半兜底），
+      //   超时按「点击未完成」处理（不抛错，交给上层按「未落地」判定），
+      //   避免一次点击拖垮整段流程。
+      const clickTimeoutMs = Math.min(8_000, Math.max(2_000, Math.floor(this.mcpToolTimeoutMs / 2)));
+      try {
+        await this.withLocalTimeout(
+          this.callTool('browser_click', { target: ref, element: text }),
+          clickTimeoutMs,
+          'browser_click',
+        );
+      } catch (e) {
+        // 点击超时 ≠ 点击失败：页面可能已经响应（只是 MCP 没等到稳定）。
+        // 返回 blocked 并带上原因，由上层按「未落地」处理，绝不抛出打断整段探索。
+        return {
+          status: 'blocked',
+          beforeUrl,
+          reason: `只读点击超时（${clickTimeoutMs}ms，按未落地处理）: ${(e as Error)?.message ?? e}`,
+        };
+      }
       await this.waitForTimeout(600);
       const afterUrl = await this.getCurrentUrl().catch(() => '');
       return { status: 'performed', beforeUrl, afterUrl };
