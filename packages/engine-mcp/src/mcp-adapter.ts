@@ -74,6 +74,17 @@ export class McpPlaywrightAdapter implements McpEngine {
   async launch(): Promise<void> {
     if (this.launched) return;
 
+    // ⛔ 2026-11-09 真机取证：**重连前必须清理旧 client**。
+    //   僵死的 HTTP 连接（进程在、端口 LISTEN、ESTABLISHED，但侧车不再响应）
+    //   会随每次 launch 继续堆积（实测侧车日志 `MaxListenersExceededWarning:
+    //   11 modalState listeners added to [_Tab]`）⇒ 侧车最终对所有连接都不响应。
+    //   正解：launch 时若已有 client，先关闭它再新建，保证**同一时刻只有一条活跃连接**。
+    if (this.client) {
+      const stale = this.client;
+      this.client = null;
+      await stale.close?.().catch(() => {});
+    }
+
     try {
       // eslint-disable-next-line @typescript-eslint/ban-ts-comment -- dynamic import of untyped/optional dep
       // @ts-ignore - types not available for dynamic import
@@ -256,11 +267,38 @@ export class McpPlaywrightAdapter implements McpEngine {
     if (!this.client) {
       throw new Error('[McpPlaywrightAdapter] not launched, call launch() first');
     }
-    const result = await this.client.callTool(name, params);
-    if (result.isError) {
-      throw new Error(`[McpPlaywrightAdapter] tool ${name} failed: ${result.content.map(c => c.text).join(', ')}`);
+    // ⛔ 2026-11-09 真机取证修正：**僵死连接自愈**。
+    //   真实事故：MCP client 复用了**已僵死的 HTTP 连接**（进程还在、端口 LISTEN、
+    //   连接 ESTABLISHED，但侧车对该连接不再响应）⇒ 每次工具调用都挂到超时
+    //   ⇒ 实测「侧车浏览器已启动」后 414 秒零日志输出，整段二次探索预算被吃光。
+    //   而**新建连接立刻正常**（实测 getCurrentUrl 147ms / DOM 935 节点 / evaluate 583ms）。
+    //   正解：调用超时后**关闭旧 client 并重连一次**，重试该次调用；再失败才抛。
+    const callOnce = async (): Promise<string> => {
+      const result = await (this.client as McpClient).callTool(name, params);
+      if (result.isError) {
+        throw new Error(`[McpPlaywrightAdapter] tool ${name} failed: ${result.content.map((c) => c.text).join(', ')}`);
+      }
+      return result.content.map((c) => c.text).join('\n');
+    };
+    try {
+      return await callOnce();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const timeoutLike = /timeout|timed out|Request timed out/i.test(msg);
+      if (!timeoutLike) throw e;
+      console.warn(`[mcp-adapter] 工具 ${name} 超时，重建 MCP 连接后重试一次`);
+      // 重建：关闭僵死 client（忽略关闭失败）→ 重新 launch → 重试一次
+      const stale = this.client;
+      this.client = null;
+      this.launched = false;
+      await stale?.close?.().catch(() => {});
+      try {
+        await this.launch();
+      } catch (e2) {
+        throw new Error(`[McpPlaywrightAdapter] 重建 MCP 连接失败: ${e2 instanceof Error ? e2.message : String(e2)}`);
+      }
+      return await callOnce();
     }
-    return result.content.map(c => c.text).join('\n');
   }
 
   async navigate(url: string): Promise<void> {
