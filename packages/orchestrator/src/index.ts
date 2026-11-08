@@ -1806,6 +1806,7 @@ export class PipelineOrchestrator {
                 mark(`当前 URL = ${curBefore || '(空)'}`);
                 // 已在入口（或其同文档）时不再重复导航，避免无谓重载
                 if (!curBefore || curBefore !== entryUrl) {
+                  mark('开始入口导航');
                   // ⛔ 2026-11-09：导航加独立超时（目标系统有挂起请求时 load 永不触发 ⇒ 永久挂起）。
                   await withTimeout(
                     engine.navigate(entryUrl).catch((e) => {
@@ -1814,9 +1815,12 @@ export class PipelineOrchestrator {
                     30_000,
                     '入口导航',
                   ).catch((e) => { mark(`入口导航超时：${(e as Error)?.message ?? e}`); });
+                  mark('入口导航结束');
                 }
                 await engine.waitForTimeout(1500);
+                mark('等待结束，开始检测登录态');
                 let onLogin = await detectOnLogin(engine);
+                mark(`登录态检测完成：onLogin=${onLogin}`);
                 // ⚠ 2026-10-28 真机取证修正：**注入持久化会话必须在「导航到目标站之后」**。
                 //   旧顺序（launch 后立刻注入）⇒ 此时页面是 about:blank，
                 //   localStorage 属于 about:blank 的 origin ⇒ 写入**对目标站无效**；
