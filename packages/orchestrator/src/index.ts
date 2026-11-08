@@ -1828,7 +1828,9 @@ export class PipelineOrchestrator {
                 //   ⇒ 直接抛错 ⇒ 整个注入失败 ⇒ 二次探索必然落在登录页（真实事故：24 功能点全灭）。
                 //   正解顺序：**先导航 → 检测未登录 → 注入 → 重新导航**。
                 if (onLogin && engineKind === 'sidecar') {
+                  mark('开始注入持久化会话');
                   const injected = await this.injectStoredSession(engine, systemId);
+                  mark(`会话注入完成：${injected ? '已注入' : '未注入'}`);
                   if (injected) {
                     this.logger.info('orchestrator', 'case: 已注入持久化会话，重新导航入口验证登录态');
                     // ⛔ 2026-11-09：重新导航同样加超时（挂起请求 ⇒ load 永不触发）。
@@ -2276,7 +2278,17 @@ export class PipelineOrchestrator {
   private async injectStoredSession(engine: McpEngine, systemId: string | undefined): Promise<boolean> {
     if (!systemId) return false;
     try {
-      const storedState = await this.store.getStorageState(systemId);
+      // ⛔ 2026-11-09 真机取证：读取持久化会话也要加超时。
+      //   实测卡点就在这一行之前（打点「登录态检测完成：onLogin=true」之后 240 秒零输出，
+      //   而注入分支内每一步都有超时 ⇒ 说明卡在进入注入之前）。
+      //   正解：10 秒超时；拿不到快照就按「无会话」处理（后续会走用户登录引导）。
+      const storedState = await Promise.race([
+        this.store.getStorageState(systemId),
+        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('读取持久化会话超时（10000ms）')), 10_000)),
+      ]).catch((e) => {
+        this.logger.warn('orchestrator', `case: 读取持久化会话失败（继续）: ${e instanceof Error ? e.message : String(e)}`);
+        return null;
+      });
       if (!storedState) return false;
       const cookies = ((storedState as any).cookies ?? []) as any[];
       const origins = ((storedState as any).origins ?? []) as any[];
