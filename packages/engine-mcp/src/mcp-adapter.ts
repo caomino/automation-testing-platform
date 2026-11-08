@@ -343,25 +343,31 @@ export class McpPlaywrightAdapter implements McpEngine {
     // 不用 browser_navigate：它等待页面 load 事件 —— 目标系统存在挂起请求（统计/心跳/
     // 慢外域）时 goto 永不返回，MCP server 整体死锁（真实事故）。改用 browser_evaluate
     // 触发 location.href（fire-and-forget，不等 load），调用方用 waitForTimeout 等待渲染。
+    //
+    // ⛔ 2026-11-09 真机取证修正（**这是导航卡死的真正根因**）：
+    //   旧实现用 `setTimeout(() => { window.location.href = u }, 0)` 触发跳转。
+    //   该写法让 **evaluate 本身在页面卸载时被销毁** ⇒ playwright-mcp 的
+    //   `browser_evaluate` **永远等不到结果**（执行上下文没了，响应发不回来）
+    //   ⇒ navigate 的 promise 永不 settle ⇒ 上层 withTimeout 也救不了
+    //   ⇒ 实测「会话注入完成：已注入」之后 240 秒零输出（连「注入后重新导航超时」都没打）。
+    //   正解：
+    //     ① **同步赋值** `location.href`（不用 setTimeout 包裹）⇒ 尽量在上下文销毁前返回；
+    //     ② evaluate 用**短超时**（5 秒）⇒ 超时按「跳转已触发」处理，继续往下走；
+    //     ③ 仍失败时回退也走同一套（同步赋值 + 短超时），绝不调用会等 load 的 browser_navigate。
+    const navEvalTimeoutMs = 5_000;
+    const navExpr = (u: string): unknown => {
+      const g = globalThis as any;
+      try { g.location.href = u; } catch { /* ignore */ }
+      return true;
+    };
     try {
-      await this.evaluate((u: string) => {
-        setTimeout(() => { try { window.location.href = u; } catch { /* ignore */ } }, 0);
-      }, url);
-      // 后台页面重载+XHR 数据渲染需要时间；就绪不足会导致后续 click 全部 TimeoutError 级联
-      await this.waitForTimeout(6000);
+      await this.withLocalTimeout(this.evaluate(navExpr, url), navEvalTimeoutMs, '导航 evaluate');
     } catch {
-      // evaluate 失败（context 销毁等）时回退
-      // ⛔ 2026-11-09 真机取证修正：回退路径**不得用 browser_navigate**。
-      //   `browser_navigate` 等 load 事件 ⇒ 目标系统有挂起请求时永久挂起
-      //   ⇒ 实测把二次探索的 414 秒预算全卡在这一行（此前连 [explore] 日志都没有）。
-      //   正解：回退也走 fire-and-forget（evaluate 再试一次）；仍失败则抛给调用方的 withTimeout。
-      console.warn('[mcp-adapter] evaluate 导航失败，重试一次 fire-and-forget 导航');
-      const ok = await this.callTool('browser_evaluate', {
-        function: `() => { setTimeout(() => { try { window.location.href = ${JSON.stringify(url)}; } catch (e) {} }, 0); return true; }`,
-      }).then(() => true).catch(() => false);
-      if (!ok) throw new Error(`导航失败且无法回退：${url}`);
-      await this.waitForTimeout(6000);
+      // evaluate 失败/超时（context 销毁等）⇒ 页面很可能**已经在跳转** ⇒ 按成功继续
+      console.warn('[mcp-adapter] 导航 evaluate 未返回（按已触发跳转处理）');
     }
+    // 后台页面重载+XHR 数据渲染需要时间；就绪不足会导致后续 click 全部 TimeoutError 级联
+    await this.waitForTimeout(6000);
   }
 
   async runReadOnlyClick(selector: string, purpose: ReadOnlyClickPurpose): Promise<ReadOnlyClickResult> {
