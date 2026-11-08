@@ -1777,6 +1777,8 @@ export class PipelineOrchestrator {
                 // 默认 chromium（本机 playwright 已装，headful 可见）；默认持久 profile —— 登录一次后续轮次保持会话。
                 // 注意：0.0.42 的 --browser chrome 在 Windows 上 channel 路径解析损坏（找 MacOS 路径），不可用
                 mcpArgs: [],
+                // ⛔ 2026-11-09 真机取证：单次 MCP 调用超时（僵死连接下默认 90s 会把整段预算吃光）。
+                mcpToolTimeoutMs: 30_000,
               } as EngineConfig);
               engineKind = 'sidecar';
               mark('启动侧车浏览器');
@@ -1792,7 +1794,16 @@ export class PipelineOrchestrator {
             let sessionValid = true;
             try {
               if (engine && entryUrl && isSafeNavigationUrl(entryUrl)) {
-                const curBefore = await engine.getCurrentUrl().catch(() => '');
+                mark('读取侧车当前 URL');
+                // ⛔ 2026-11-09 真机取证：getCurrentUrl 走 MCP 的 browser_snapshot，
+                //   僵死连接下会挂到 SDK 超时（默认 90s）⇒ 整段预算被吃光。
+                //   正解：独立 20s 超时；超时按「不在入口」处理，继续走导航。
+                const curBefore = await withTimeout(
+                  engine.getCurrentUrl().catch(() => ''),
+                  20_000,
+                  '读取当前 URL',
+                ).catch((e) => { mark(`读取当前 URL 超时：${(e as Error)?.message ?? e}`); return ''; });
+                mark(`当前 URL = ${curBefore || '(空)'}`);
                 // 已在入口（或其同文档）时不再重复导航，避免无谓重载
                 if (!curBefore || curBefore !== entryUrl) {
                   // ⛔ 2026-11-09：导航加独立超时（目标系统有挂起请求时 load 永不触发 ⇒ 永久挂起）。
