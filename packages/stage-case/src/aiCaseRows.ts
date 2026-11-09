@@ -15,6 +15,21 @@ import path from 'node:path';
  *   一度误判成「AI 根本没被调用」。⇒ 统一用仓库根下的绝对路径。
  */
 const AI_LOG_DIR = path.resolve(process.cwd(), 'logs');
+
+/**
+ * 安全写 AI 调试日志：**失败绝不影响主流程**。
+ * ⛔ 2026-11-09 真机取证：改绝对路径后若 `logs/` 目录不存在，`appendFileSync` 会抛
+ *   ENOENT ⇒ **整个 AI 调用被中断** ⇒ 全部功能点 ai_failed。
+ *   ⇒ 写日志必须 try/catch 包裹，且目录自动创建。
+ */
+function appendAiLog(file: string, content: string): void {
+  try {
+    fs.mkdirSync(AI_LOG_DIR, { recursive: true });
+    fs.appendFileSync(path.join(AI_LOG_DIR, file), content);
+  } catch {
+    // 调试日志写不进去不影响生成结果，忽略
+  }
+}
 import * as fs from 'fs';
 import type { CaseRow, FeatureEvidence, ScenarioCandidate } from '@test-platform/contracts';
 import { SCENARIO_SUFFIX, SCENARIO_LABEL, type ScenarioKey, type ScenarioContext } from './templateScenarioEngine';
@@ -130,12 +145,25 @@ function entityResiduals(text: string): string[] {
   return residual.match(/[A-Za-z][A-Za-z0-9_-]*|\d+(?:\.\d+)?|[\u4e00-\u9fa5]/g) ?? [];
 }
 
-function hasOnlyCandidateOrGenericNarrative(
-  refined: { operation: string; expected: string },
+/**
+ * 计算「允许出现的叙述字符」集合 —— **判定与诊断共用同一份口径**。
+ *
+ * ⛔ 2026-11-09 真机取证修正（根因 L3）：此前判定用的是「候选残词 ∪ 证据字符」，
+ *   而诊断日志（rejectedTerms）只算「候选残词差集」**不含证据字符**
+ *   ⇒ 日志报出的词与真实拒绝原因对不上（真机实测报「项目名称/申请日期」被拒，
+ *   但这两个词**就在证据里**）⇒ 排查被严重误导，定位耗时极长。
+ *   ⇒ 现在**判定与诊断共用同一个 allowed 集合**，日志报的词即真实原因。
+ *
+ * 集合构成（全部与系统无关）：
+ *   ① 候选文本的残词（去掉方括号实体与通用叙述词后的剩余）；
+ *   ② 证据里真实元素的字符（字段名/按钮文本/容器标签/表格列名）—— 真实页面白名单；
+ *   ③ 通用叙述词已在 `entityResiduals` 内部剥离，不进入本集合。
+ */
+function collectAllowedNarrativeChars(
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
   evidence?: FeatureEvidence,
-): boolean {
-  const candidateResiduals = new Set(entityResiduals(`${candidate.operation}\n${candidate.expected}`));
+): Set<string> {
+  const allowed = new Set(entityResiduals(`${candidate.operation}\n${candidate.expected}`));
   // ⛔ 2026-11-09 真机取证修正：把**证据里的真实元素**纳入允许集。
   //   真实事故：OA 上 5/10 个功能点的 AI 产出被判「未通过结构或证据校验」⇒ ai_failed。
   //   根因：残词判定是**字符级**的（中文按单字切分），AI 只要引入候选里没有的汉字
@@ -144,10 +172,8 @@ function hasOnlyCandidateOrGenericNarrative(
   //   正解：证据（evidence）里的字段/按钮/容器/表格列是**真实页面的白名单**，
   //   AI 引用它们是合法的（不会引入证据中不存在的元素）⇒ 把它们的字符加入允许集。
   //   ⚠ 安全边界不变：AI 仍不能发明证据中**不存在**的字段/按钮（锚点校验照旧）。
-  for (const term of collectEvidenceEntityChars(evidence)) {
-    candidateResiduals.add(term);
-  }
-  return entityResiduals(`${refined.operation}\n${refined.expected}`).every((term) => candidateResiduals.has(term));
+  for (const term of collectEvidenceEntityChars(evidence)) allowed.add(term);
+  return allowed;
 }
 
 /**
@@ -172,57 +198,113 @@ function collectEvidenceEntityChars(evidence?: FeatureEvidence): Set<string> {
   return chars;
 }
 
-function isSafeAiRefinement(
+/**
+ * AI 产出的安全门判定。**返回拒绝原因**（通过时返回 null）。
+ *
+ * ⚠ 安全门（批次 F 修复）：此处历史上是 `return true`（旁路，提交 3b1a9a2），
+ *   导致 AI 可以引入**证据里根本不存在的字段/按钮**（如把「登录名称」改成「手机号」）。
+ *   本次引入「知识库指令」这一新输入通道后，若仍旁路，
+ *   **知识库指令就成了绕过实体安全门的后门** —— 必须恢复校验。
+ *
+ * 判定口径（保留合法润色的余地，避免误杀正常中文改写）：
+ *   1. AI 产出里出现的方括号实体（【X】/ [X]）必须**逐字出现在候选或证据里**
+ *      —— 这是硬锚点：不允许 AI 发明证据中不存在的字段/按钮；
+ *   2. 方括号之外的中文叙述按「通用叙述词」白名单放行（既有 entityResiduals 机制）。
+ *
+ * ⛔ 2026-11-09 真机取证：**返回拒绝原因**而不是布尔值 ——
+ *   此前只有布尔值，日志里的「被拒词」是**另一套口径**算的（不含证据字符），
+ *   与真实拒绝原因对不上 ⇒ 排查被严重误导。本次让**判定与诊断共用同一允许集**，
+ *   并区分「锚点越界」与「残词越界」两类原因，日志即可直接给出真实原因。
+ */
+function checkAiRefinementSafety(
   refined: { operation: string; expected: string },
   ctx: ScenarioContext,
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
   evidence?: FeatureEvidence,
-): boolean {
-  // ⚠ 安全门（批次 F 修复）：此处历史上是 `return true`（旁路，提交 3b1a9a2），
-  //   导致 AI 可以引入**证据里根本不存在的字段/按钮**（如把「登录名称」改成「手机号」）。
-  //   本次引入「知识库指令」这一新输入通道后，若仍旁路，
-  //   **知识库指令就成了绕过实体安全门的后门** —— 必须恢复校验。
-  //
-  // 判定口径（保留合法润色的余地，避免误杀正常中文改写）：
-  //   1. AI 产出里出现的方括号实体（【X】/ [X]）必须**逐字出现在候选或证据里**
-  //      —— 这是硬锚点：不允许 AI 发明证据中不存在的字段/按钮；
-  //   2. 方括号之外的中文叙述按「通用叙述词」白名单放行（既有 entityResiduals 机制）。
+): { reason: string; rejectedAnchors: string[]; rejectedTerms: string[] } | null {
   const anchorTerms = collectAnchorTerms(candidate, evidence);
   const refinedAnchors = collectBracketedEntities(`${refined.operation}\n${refined.expected}`);
-  if (refinedAnchors.some((term) => !anchorTerms.has(term))) return false;
+  const rejectedAnchors = refinedAnchors.filter((term) => !anchorTerms.has(term));
+  if (rejectedAnchors.length) {
+    return { reason: 'anchor', rejectedAnchors, rejectedTerms: [] };
+  }
   // 叙述层：不得引入候选之外的业务残词（既有的字符级判定）
   // ⚠ 2026-11-09 真机取证修正：**必须把 evidence 传进去** ——
   //   漏传导致「证据里真实存在的字段/列名」（如「项目名称」「申请日期」）被当成候选外残词拒掉，
   //   实测 OA 上 6/10 个功能点因此 ai_failed（AI 产出质量其实完全符合金标准句式）。
-  return hasOnlyCandidateOrGenericNarrative(refined, candidate, evidence);
+  const allowed = collectAllowedNarrativeChars(candidate, evidence);
+  const rejectedTerms = entityResiduals(`${refined.operation}\n${refined.expected}`)
+    .filter((term) => !allowed.has(term));
+  if (rejectedTerms.length) {
+    return { reason: 'residual', rejectedAnchors: [], rejectedTerms };
+  }
+  return null;
 }
 
-/** 收集候选与证据中出现的方括号实体（【X】/ [X]），作为「允许出现的实体」锚点集合 */
+/**
+ * 锚点实体规范化：**取括号内文本 → 去首尾空白 → 去首尾装饰性标点**。
+ *
+ * ⛔ 2026-11-09 真机取证（根因 L1）：证据里的字段名常带装饰性标点
+ *   （「流程名称:」「项目名称：」—— 采集自页面 label 文本），而 AI 润色会写成
+ *   「流程名称」⇒ 锚点逐字比对不相等 ⇒ **合法产出被误拒**（真机 6 条误拒里的第 2 条）。
+ *   ⇒ 锚点比对前统一规范化。
+ *
+ * 判据只依赖**文本形态**（括号类型/首尾空白/首尾装饰性标点），
+ * 与任何系统、框架、厂商无关（HARD RULE #0：零系统指纹）。
+ */
+function normalizeAnchorTerm(raw: string): string {
+  const inner = raw.replace(/^[【[]/, '').replace(/[】\]]$/, '');
+  return inner
+    .trim()
+    .replace(/^[：:;；,，、。.．\-—_]+/, '')
+    .replace(/[：:;；,，、。.．\-—_]+$/, '')
+    .trim();
+}
+
+/**
+ * 收集候选与证据中出现的实体名，作为「允许出现的实体」锚点集合。
+ *
+ * 两类来源：
+ *   ① 候选文本里的**方括号实体**（【X】/ [X]）⇒ 只取括号内文本；
+ *   ② 证据里的**实体名**（字段名 / 表格列名 / 按钮文本）⇒ 它们本身不带括号，整体作为实体名。
+ *
+ * ⚠ 与判定口径一致：AI 写出的方括号实体规范化后必须逐字命中本集合。
+ */
 function collectAnchorTerms(
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
   evidence?: FeatureEvidence,
 ): Set<string> {
   const terms = new Set<string>();
-  const add = (text: string | undefined): void => {
+  const addBracketed = (text: string | undefined): void => {
     if (!text) return;
-    for (const m of text.matchAll(/[【[][^\]】]+[】\]]/g)) terms.add(m[0]);
+    for (const m of text.matchAll(/[【[][^\]】]+[】\]]/g)) {
+      const term = normalizeAnchorTerm(m[0]);
+      if (term) terms.add(term);
+    }
   };
-  add(candidate.operation);
-  add(candidate.expected);
-  for (const field of evidence?.fields ?? []) add(field.name);
+  const addPlain = (text: string | undefined): void => {
+    if (!text) return;
+    const term = normalizeAnchorTerm(text.trim());
+    if (term) terms.add(term);
+  };
+  addBracketed(candidate.operation);
+  addBracketed(candidate.expected);
+  for (const field of evidence?.fields ?? []) addPlain(field.name);
   for (const entry of evidence?.actionEntries ?? []) {
-    add(entry.text);
-    add(entry.selector);
+    addPlain(entry.text);
+    addPlain(entry.selector);
   }
   for (const table of evidence?.tables ?? []) {
-    for (const column of table.columns ?? []) add(column);
+    for (const column of table.columns ?? []) addPlain(column);
   }
   return terms;
 }
 
-/** 提取文本中出现的方括号实体原文 */
+/** 提取文本中出现的方括号实体（规范化后的实体名，不含括号） */
 function collectBracketedEntities(text: string): string[] {
-  return Array.from(text.matchAll(/[【[][^\]】]+[】\]]/g)).map((m) => m[0]);
+  return Array.from(text.matchAll(/[【[][^\]】]+[】\]]/g))
+    .map((m) => normalizeAnchorTerm(m[0]))
+    .filter(Boolean);
 }
 
 /** AI 只能润色已确定候选的操作和预期，调用方保留候选元数据。 */
@@ -251,29 +333,38 @@ export async function refineScenarioText(
   // 解析失败或安全校验不通过时返回 null，由任务级生成器统一标记 ai_failed。
   const res = await aiClient.complete({ prompt, system, temperature: 0.3 });
   const text = (res?.text ?? '').trim();
-  fs.appendFileSync(AI_LOG_DIR + '/ai_response_text.log', `--- AI TEXT ---\n${text}\n\n`);
+  appendAiLog('ai_response_text.log', `--- AI TEXT ---\n${text}\n\n`);
   const refined = text ? parseAiJson(text) : null;
   if (!refined) {
-    fs.appendFileSync(AI_LOG_DIR + '/ai_response_text.log', `--- JSON PARSE FAILED ---\n`);
+    appendAiLog('ai_response_text.log', `--- JSON PARSE FAILED ---\n`);
     // ⚠ 2026-11-09：写 stdout（后端日志可见）——此前只有文件日志，且写在**进程工作目录**下，
     //   排查时容易看错文件 ⇒ 误判成「AI 没被调用」。
     console.warn(`[ai-case] AI 响应解析失败，原文前 200 字：${text.slice(0, 200)}`);
     return null;
   }
-  const isSafe = isSafeAiRefinement(refined, ctx, candidate, evidence);
-  if (!isSafe) {
-    const candidateResiduals = new Set(entityResiduals(`${candidate.operation}\n${candidate.expected}`));
-    const rejectedTerms = entityResiduals(`${refined.operation}\n${refined.expected}`).filter(term => !candidateResiduals.has(term));
-    fs.appendFileSync(AI_LOG_DIR + '/ai_rejected_terms.log', JSON.stringify({
-      rejectedTerms,
+  const rejection = checkAiRefinementSafety(refined, ctx, candidate, evidence);
+  if (rejection) {
+    // ⛔ 2026-11-09 真机取证修正（根因 L3）：诊断口径必须与**判定口径一致**。
+    //   此前这里另算了一套「候选残词差集」（**不含证据字符**）⇒ 日志报出的词
+    //   与真实拒绝原因对不上（真机实测报「项目名称/申请日期」被拒，
+    //   而这两个词**就在证据里**）⇒ 排查被严重误导。
+    //   现在直接输出判定结果里的 rejectedAnchors / rejectedTerms（同一允许集）。
+    appendAiLog('ai_rejected_terms.log', JSON.stringify({
+      reason: rejection.reason,
+      rejectedAnchors: rejection.rejectedAnchors,
+      rejectedTerms: rejection.rejectedTerms,
       refined,
       candidate
     }, null, 2) + '\n');
-    // ⚠ 2026-11-09：写 stdout，直接给出**被拒的具体词**（真机定位用）
-    const anchors = collectBracketedEntities(`${refined.operation}\n${refined.expected}`);
-    console.warn(`[ai-case] AI 产出未通过安全校验：被拒词=${JSON.stringify(rejectedTerms.slice(0, 40))}；AI 锚点=${JSON.stringify(anchors.slice(0, 12))}`);
+    // ⚠ 2026-11-09：写 stdout，直接给出**真实拒绝原因**（真机定位用）
+    console.warn(
+      `[ai-case] AI 产出未通过安全校验：原因=${rejection.reason}；` +
+      `越界锚点=${JSON.stringify(rejection.rejectedAnchors.slice(0, 12))}；` +
+      `越界词=${JSON.stringify(rejection.rejectedTerms.slice(0, 40))}`,
+    );
+    return null;
   }
-  return isSafe ? refined : null;
+  return refined;
 }
 
 /**
@@ -304,7 +395,7 @@ export async function buildAiCandidateCaseRows(
       operation: `1. 访问 [${ctx.subModule}] 页面\n2. 执行 [${ctx.featureName}] 操作`,
       expected: `系统正常响应，"${ctx.testPoint}"操作成功。`,
     };
-    if (!isSafeAiRefinement(parsed, ctx, deterministic)) return null;
+    if (checkAiRefinementSafety(parsed, ctx, deterministic)) return null;
     const { operation, expected } = parsed;
     // 绑定断言：编号必须以功能点标识为前缀
     if (!caseNo.startsWith(featureId)) return null;
