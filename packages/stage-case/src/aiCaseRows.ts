@@ -170,7 +170,7 @@ const GENERIC_NARRATIVE_TERMS = [
  * 取文本里的「裸字」序列（去掉方括号实体与非字母数字字符）。
  * 判定单位是**字**（来源 = 实体名 ∪ 通用词表），方括号实体由锚点层单独校验。
  */
-function bareBare(text: string): string[] {
+function bareChars(text: string): string[] {
   return text.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, '').split('');
 }
 
@@ -259,10 +259,10 @@ function checkAiRefinementSafety(
   //   详见 collectAllowedNarrativeChars 的设计说明（四轮真机验证的结论）。
   const allowed = collectAllowedNarrativeChars(candidate, evidence);
   const refinedBare = `${refined.operation}\n${refined.expected}`.replace(/\[[^\]]+]|【[^】]+】/g, ' ');
-  const bareChars = bareBare(refinedBare);
+  const chars = bareChars(refinedBare);
   const bareTokens = refinedBare.match(/[A-Za-z][A-Za-z0-9_-]*|\d+(?:\.\d+)?/g) ?? [];
   const rejectedTerms = [
-    ...new Set(bareChars.filter((ch) => !allowed.chars.has(ch))),
+    ...new Set(chars.filter((ch) => !allowed.chars.has(ch))),
     ...bareTokens.filter((token) => !allowed.tokens.has(token)),
   ];
   if (rejectedTerms.length) {
