@@ -191,7 +191,10 @@ function isSafeAiRefinement(
   const refinedAnchors = collectBracketedEntities(`${refined.operation}\n${refined.expected}`);
   if (refinedAnchors.some((term) => !anchorTerms.has(term))) return false;
   // 叙述层：不得引入候选之外的业务残词（既有的字符级判定）
-  return hasOnlyCandidateOrGenericNarrative(refined, candidate);
+  // ⚠ 2026-11-09 真机取证修正：**必须把 evidence 传进去** ——
+  //   漏传导致「证据里真实存在的字段/列名」（如「项目名称」「申请日期」）被当成候选外残词拒掉，
+  //   实测 OA 上 6/10 个功能点因此 ai_failed（AI 产出质量其实完全符合金标准句式）。
+  return hasOnlyCandidateOrGenericNarrative(refined, candidate, evidence);
 }
 
 /** 收集候选与证据中出现的方括号实体（【X】/ [X]），作为「允许出现的实体」锚点集合 */
