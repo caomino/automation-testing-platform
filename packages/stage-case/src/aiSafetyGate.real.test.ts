@@ -135,4 +135,19 @@ describe('真机样本 3：放宽通用叙述词后，安全边界不得放松',
     });
     await expect(refineScenarioText(ctx, candidate, evidence, aiOk(text))).resolves.toBeNull();
   });
+
+  it('AI 用通用控件名冒充证据外控件 ⇒ 拒绝（补结构术语不得放宽控件边界）', async () => {
+    // ⛔ 2026-11-09 真机取证：为放行「表头/标题」这类**结构术语**，
+    //   刻意**没有**把「按钮/输入框/弹窗」补进通用词表 ——
+    //   它们是**实体名**，补进去会让「AI 发明控件」被放行。此用例锁死该边界。
+    const candidate = {
+      operation: '在【保证金申请的新增】页面，打开新增视图并查看表单字段和操作控件',
+      expected: '新增表单结构可读取，字段状态符合页面定义。',
+    } as never;
+    const text = JSON.stringify({
+      operation: '在【保证金申请的新增】页面，打开新增视图并查看表单字段和操作控件',
+      expected: '新增表单结构可读取，点击确认按钮并查看默认状态，弹窗提示导出成功',
+    });
+    await expect(refineScenarioText(ctx, candidate, evidence, aiOk(text))).resolves.toBeNull();
+  });
 });
