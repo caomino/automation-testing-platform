@@ -208,4 +208,25 @@ describe('真机样本 4：叙述层按「片段」判定（而非单字）', ()
     });
     await expect(refineScenarioText(ctx, candidate, evidence, aiOk(text))).resolves.toBeNull();
   });
+
+  it('通用词不得把证据里的实体名切碎（「项目名称」不能变「目名称」）⇒ 放行', async () => {
+    // ⛔ 2026-11-09 真机取证（第四轮根因）：通用词表里的**单字**（项/按/含…）
+    //   在剥离时会把**真实实体名切碎**（「项目名称」→「目名称」）⇒
+    //   证据里的实体反而认不出来 ⇒ 合法改写被误拒。
+    //   正解：允许集用实体名的**完整形态**（不剥离单字）。
+    const ev = evidenceOf(
+      ['项目名称：', '付款日期：'],
+      ['序号', '项目名称', '付款申请人', '申请日期', '付款类型', '付款金额', '收款单位', '付款方式', '审批状态', '操作'],
+      ['新建付款'],
+    );
+    const candidate = {
+      operation: '在【付款申请的新增】页面，打开新增视图并查看表单字段和操作控件',
+      expected: '新增表单结构可读取，字段状态符合页面定义。',
+    } as never;
+    const text = JSON.stringify({
+      operation: '在【付款申请的新增】页面，打开新增视图并查看表单字段和操作控件',
+      expected: '新增表单结构可读取，字段状态符合页面定义，表单包含项目名称、付款日期、付款类型、付款金额、收款单位、付款方式、审批状态等字段，以及新建付款按钮',
+    });
+    await expect(refineScenarioText(ctx, candidate, ev, aiOk(text))).resolves.not.toBeNull();
+  });
 });

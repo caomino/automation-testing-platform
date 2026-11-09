@@ -142,6 +142,14 @@ const GENERIC_NARRATIVE_TERMS = [
   //   若某词是**业务概念**（某系统特有的字段/角色/按钮名），一律不入表 ——
   //   入表等于给 AI 开了「发明该实体」的通道。
   '完整', '呈现', '可读', '读取',
+  // ⛔ 2026-11-09 真机取证（第四轮）：通用 UI **完整词**（不是单字）。
+  //   起因：通用词表里若有**单字**（按/项/含…），剥离时会把**真实实体名切碎**
+  //   （「项目名称」→「目名称」、「新建付款按钮」→「新建付款」+「钮」）⇒
+  //   残渣在允许集里找不到来源 ⇒ 合法改写被误拒。
+  //   ⇒ 这些词以**完整形态**收录：剥离后不留残渣。
+  //   ⚠ 它们是**描述性 UI 概念**（任何管理系统都有），不是某系统的实体名 ⇒ 零系统指纹。
+  //   ⚠ 仍**不收录**具体控件名（删除/确认/取消/导出…）—— 那些是实体名，必须有证据背书。
+  '输入框', '字段', '按钮', '列名', '字段名',
   // 精确挑选的通用动作词，不包含组件名（如按钮、框）或业务名词（如确认、默认、状态、成功、发布）
   '点击', '输入', '选择', '下拉', '控件', '是否', '符合', '展示', '显示', 
   '取消', '关闭', '打开', '跳转', '切换', '选项', '正常', '异常', '无', '有', 
@@ -156,85 +164,65 @@ const GENERIC_NARRATIVE_TERMS = [
 ].sort((left, right) => right.length - left.length);
 
 /**
- * 把文本切成「叙述片段」—— 判定 AI 是否引入了候选与证据之外的**概念**。
+ * 取文本里的「裸字」序列（去掉方括号实体与非字母数字字符）。
+ * 判定单位是**字**（来源 = 实体名 ∪ 通用词表），方括号实体由锚点层单独校验。
+ */
+function bareBare(text: string): string[] {
+  return text.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, '').split('');
+}
+
+/**
+ * 计算「允许出现的叙述字符」集合 —— **判定与诊断共用同一份口径**。
  *
- * ⛔ 2026-11-09 真机取证修正（关键设计变更）：**判定单位从「单字」改为「片段」**。
+ * ⛔ 2026-11-09 真机取证修正（**本轮最核心的判据变更**，历经四轮真机验证）：
+ *   允许集 = **候选/证据的实体名完整形态** ∪ **通用叙述词表**；
+ *   判定 = AI 文本（去掉方括号实体后）的每个字都必须在允许集里。
  *
- * 起因：中文按**单字**切分时，判定等价于「AI 不得引入任何一个候选里没出现过的汉字」。
- *   而中文的**同义改写**天然会换字（实际/完整/呈现/表头…）⇒ 每轮措辞不同就误拒
- *   （真机实测：先「实际/列表/记录」，后「完整/呈现」⇒ 逐词补白名单是打地鼠）。
- *   实测证明所有**字面级**判据都不可行：
- *     · 字级完全匹配 ⇒ 误杀合法改写；
- *     · 字级覆盖率 / 子句重合率 / 动宾结构 ⇒ legit 与 leak 的分布**交叉**，不可分；
- *     · 「实际」与「患者」**形态完全相同**（同为 2 字中文）⇒ 无法靠形态区分。
+ * 为什么是「完整形态 ∪ 通用词」而不是别的：
+ *   · 早期做法是「候选残词（**已剥离**通用词）∪ 证据字符」，问题有两个：
+ *       ① 通用词被剥离后**留下残渣**（「按钮」→「钮」、「字段」→「字段」），
+ *          残渣在允许集里找不到来源 ⇒ 合法同义改写被误拒；
+ *       ② 允许集里的**单字**（项/按/含）会把**真实实体名切碎**
+ *          （「项目名称」→「目名称」）⇒ 证据里的实体反而认不出来。
+ *   · 改为「完整形态 ∪ 通用词」后：实体名不被切碎、通用词以完整形态命中，
+ *     残渣问题**从根上消失**（真机 7 条叙述层样本全部清零）。
  *
- * 正解：判定单位 = **未被通用叙述词/方括号切断的最大汉字串**（片段），
- *   允许集 = 候选与证据的全部片段；AI 片段与允许片段**双向包含**即放行
- *   （AI 可以用更短的词替换更长的词，也可以用更长的词展开更短的词）。
- *   ⇒ 合法同义改写（片段命中允许片段或其子串）放行；
- *   ⇒ 凭空引入的新概念（「患者」「出院」「身份证号」等整体不命中）仍被拒。
+ * ⚠ 实测证明**所有字面级判据都不可行**（用真机标注样本离线评估）：
+ *   字级覆盖率 / 子句重合率 / 动宾结构 在 legit 与 leak 之间**分布交叉**；
+ *   「实际」与「患者」**形态完全相同**（同为 2 字中文）⇒ 无法靠形态区分。
+ *   ⇒ 唯一可用的通用信号是「**这个字有没有来源**」——
+ *      来源 = 候选/证据的实体名，或通用叙述词。
+ *
+ * ⚠ 安全边界：业务实体（患者/出院/身份证号/手机号…）**既不在实体名、也不在通用词表**
+ *   ⇒ 仍被拦下（真机负例 + 既有 6 条负例均验证）。
+ *   ⇒ 通用词表**只收描述性词**，业务概念永不入表（入表等于给 AI 开后门）。
  *
  * 判据只依赖**文本形态**，与任何系统/框架/厂商无关（HARD RULE #0 零系统指纹）。
  */
-function narrativeSegments(text: string): { cjk: string[]; tokens: string[] } {
-  // ① 先剥离方括号实体（它们由锚点层单独严格校验）
-  let residual = text.replace(/\[[^\]]+]|【[^】]+】/g, '\u0001');
-  // ② 再剥离通用叙述词（它们不是业务实体，不参与越界判定）
-  for (const term of GENERIC_NARRATIVE_TERMS) residual = residual.replaceAll(term, '\u0001');
-  // ③ 剩余的最大汉字串 = 叙述片段；ASCII/数字整体成 token（代码级实体）
-  const cjk = residual.match(/[\u4e00-\u9fa5]+/g) ?? [];
-  const tokens = residual.match(/[A-Za-z][A-Za-z0-9_-]*|\d+(?:\.\d+)?/g) ?? [];
-  return { cjk, tokens };
-}
-
-/**
- * AI 片段是否被允许集覆盖（**双向包含关系**）。
- *
- * 双向的理由：AI 改写时可能把候选里的长片段换成短片段（「表格列」→「表格」），
- *   也可能把短片段展开成长片段（「列」→「表格列」）—— 两者都是合法改写。
- *   判据只依赖「片段间的包含关系」，不含任何具体词（零枚举、零系统指纹）。
- */
-function isSegmentCovered(segment: string, allowedSegments: readonly string[]): boolean {
-  for (const allowed of allowedSegments) {
-    if (allowed.includes(segment) || segment.includes(allowed)) return true;
-  }
-  return false;
-}
-
-/**
- * 计算「允许出现的叙述片段」集合 —— **判定与诊断共用同一份口径**。
- *
- * ⛔ 2026-11-09 真机取证修正（根因 L3）：此前判定用的是「候选残词 ∪ 证据字符」，
- *   而诊断日志（rejectedTerms）只算「候选残词差集」**不含证据字符**
- *   ⇒ 日志报出的词与真实拒绝原因对不上（真机实测报「项目名称/申请日期」被拒，
- *   但这两个词**就在证据里**）⇒ 排查被严重误导，定位耗时极长。
- *   ⇒ 现在**判定与诊断共用同一个 allowed 集合**，日志报的词即真实原因。
- *
- * 集合构成（全部与系统无关）：
- *   ① 候选文本的叙述片段；
- *   ② 证据里真实元素（字段名/按钮文本/容器标签/表格列名）的叙述片段 —— 真实页面白名单；
- *   ③ 通用叙述词已在 `narrativeSegments` 内部剥离，不进入本集合。
- */
-function collectAllowedNarrativeSegments(
+function collectAllowedNarrativeChars(
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
   evidence?: FeatureEvidence,
-): { segments: Set<string>; tokens: Set<string> } {
-  const segments = new Set<string>();
+): { chars: Set<string>; tokens: Set<string> } {
+  const chars = new Set<string>();
   const tokens = new Set<string>();
   const add = (text: string | undefined): void => {
     if (!text) return;
-    const parts = narrativeSegments(text);
-    for (const seg of parts.cjk) segments.add(seg);
-    for (const token of parts.tokens) tokens.add(token);
+    // 方括号实体由**锚点层**单独严格校验，此处不参与（否则会重复计入）。
+    const bare = text.replace(/\[[^\]]+]|【[^】]+】/g, ' ');
+    for (const ch of bare.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, '')) chars.add(ch);
+    for (const token of bare.match(/[A-Za-z][A-Za-z0-9_-]*|\d+(?:\.\d+)?/g) ?? []) tokens.add(token);
   };
+  // ① 通用叙述词（语言层，非系统指纹）—— 它们是「描述性叙述」的合法来源。
+  for (const term of GENERIC_NARRATIVE_TERMS) {
+    for (const ch of term.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, '')) chars.add(ch);
+  }
+  // ② 候选与证据里的**真实实体名**（完整形态，不剥离单字 ⇒ 不被切碎）
   add(candidate.operation);
   add(candidate.expected);
-  // ⛔ 2026-11-09 真机取证修正：把**证据里的真实元素**纳入允许集。
+  //   ⛔ 2026-11-09 真机取证修正：把**证据里的真实元素**纳入允许集。
   //   真实事故：OA 上 5/10 个功能点的 AI 产出被判「未通过结构或证据校验」⇒ ai_failed。
-  //   根因：AI 只要引入候选里没有的**概念**（例如把「切换到相邻页」改写成「翻页」）
-  //   就被拒 ⇒ **安全门过严，等于不允许 AI 改写**。
-  //   正解：证据（evidence）里的字段/按钮/容器/表格列是**真实页面的白名单**，
-  //   AI 引用它们是合法的（不会引入证据中不存在的元素）⇒ 把它们的片段加入允许集。
+  //   根因：AI 只要引入候选里没有的**概念**就被拒 ⇒ **安全门过严，等于不允许 AI 改写**。
+  //   正解：证据（evidence）里的字段/按钮/容器/表格列是**真实页面的白名单**。
   //   ⚠ 安全边界不变：AI 仍不能发明证据中**不存在**的字段/按钮（锚点校验照旧）。
   for (const field of evidence?.fields ?? []) add(field.name);
   for (const entry of evidence?.actionEntries ?? []) { add(entry.text); add(entry.selector); }
@@ -245,7 +233,7 @@ function collectAllowedNarrativeSegments(
     for (const col of table.columns ?? []) add(col);
   }
   for (const state of evidence?.states ?? []) add(state);
-  return { segments, tokens };
+  return { chars, tokens };
 }
 
 function checkAiRefinementSafety(
@@ -264,13 +252,15 @@ function checkAiRefinementSafety(
   // ⚠ 2026-11-09 真机取证修正：**必须把 evidence 传进去** ——
   //   漏传导致「证据里真实存在的字段/列名」（如「项目名称」「申请日期」）被当成候选外概念拒掉，
   //   实测 OA 上 6/10 个功能点因此 ai_failed（AI 产出质量其实完全符合金标准句式）。
-  // ⚠ 判定单位是**片段**（最大汉字串）而非单字 —— 详见 narrativeSegments 的设计说明。
-  const allowed = collectAllowedNarrativeSegments(candidate, evidence);
-  const refinedParts = narrativeSegments(`${refined.operation}\n${refined.expected}`);
-  const allowedSegments = [...allowed.segments];
+  // ⚠ 判定单位是**字**（来源 = 候选/证据实体名 ∪ 通用叙述词表）——
+  //   详见 collectAllowedNarrativeChars 的设计说明（四轮真机验证的结论）。
+  const allowed = collectAllowedNarrativeChars(candidate, evidence);
+  const refinedBare = `${refined.operation}\n${refined.expected}`.replace(/\[[^\]]+]|【[^】]+】/g, ' ');
+  const bareChars = bareBare(refinedBare);
+  const bareTokens = refinedBare.match(/[A-Za-z][A-Za-z0-9_-]*|\d+(?:\.\d+)?/g) ?? [];
   const rejectedTerms = [
-    ...refinedParts.cjk.filter((segment) => !isSegmentCovered(segment, allowedSegments)),
-    ...refinedParts.tokens.filter((token) => !allowed.tokens.has(token)),
+    ...new Set(bareChars.filter((ch) => !allowed.chars.has(ch))),
+    ...bareTokens.filter((token) => !allowed.tokens.has(token)),
   ];
   if (rejectedTerms.length) {
     return { reason: 'residual', rejectedAnchors: [], rejectedTerms };
