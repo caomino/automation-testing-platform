@@ -437,6 +437,28 @@ const NAVIGATION_TAGS = new Set([
 ]);
 
 /**
+ * 是否属于「数据值型元素」—— 其可见文本是**纯数字**（通用形态判据，非系统指纹）。
+ *
+ * 真实事故（2026-11-09 真机）：OA 列表页的**序号列单元格**被语义层标为可交互，
+ * 于是被当成「功能按钮」采集 ⇒ `actionEntries` 里出现 `text: '50'` / `text: '3'`
+ * 这类**行号数字** ⇒ 证据里既没有「查询」等真实按钮文本，
+ * 又让下游 AI 安全门失去锚点来源（AI 写【查询】被误判为「发明控件」）。
+ *
+ * 判据依据（与具体系统无关）：
+ *   **动作控件的文本是「动作词」，数据单元格的文本是「数据值」**；
+ *   纯数字（可含千分位/小数/百分号）只可能是数据值 —— 序号、ID、数量、金额。
+ *   ⇒ 纯数字文本的元素不是动作入口，不参与按钮遍历。
+ *
+ * ⚠ 只看**文本形态**，不引用任何系统名/类名/文案清单（HARD RULE #0）。
+ */
+function isDataValueElement(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  // 允许 50 / 1,234 / 3.5 / 12% / 1,234.56 —— 都是数据值形态
+  return /^[\d,.\s%+-]*\d[\d,.\s%+-]*$/.test(trimmed);
+}
+
+/**
  * 是否属于「会离开当前功能页的导航元素」（通用判据，HTML 规范层面，非系统指纹）。
  *
  * 关键点：**不能只看标签**。大量后台把动作按钮写成
@@ -1643,6 +1665,12 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
         // 排除 Tab/折叠等容器节点（由下方容器循环单独处理，避免重复点击同一节点）
         if ((element.containers ?? []).some((container) => container.kind === 'tab' || container.kind === 'collapse')) return false;
         if (!text || writeWords.test(text)) return false;
+        // ⛔ 2026-11-09 真机取证修正：排除**纯数字文本**的元素（序号/ID/数量等数据单元格）。
+        //   真实事故：OA 列表的序号列被语义层标为可交互 ⇒ 被当成功能按钮采集
+        //   ⇒ actionEntries 里出现 text='50'/'3' 这类**行号**，
+        //   既丢失了真实按钮文本（如「查询」），也让下游 AI 安全门失去锚点来源。
+        //   判据：动作控件的文本是**动作词**，纯数字只可能是**数据值**（通用形态，非系统指纹）。
+        if (isDataValueElement(text)) return false;
         // 排除导航/结构标签：链接与列表项是「进入另一个页面」的入口，不是本页功能按钮。
         // 误点会离开当前功能页（真实事故：点侧栏菜单 li → 内容整页被换 → 后续按钮全部
         // 点不到 / 15s 超时 → 功能点证据只剩 base）。判据是 HTML 标签语义

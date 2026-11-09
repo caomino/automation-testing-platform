@@ -1603,3 +1603,63 @@ describe('批次H：浏览器实例不可用时熔断二次探索', () => {
     expect(navCalls).toBeLessThanOrEqual(2);
   });
 });
+
+/**
+ * ⛔ 2026-11-09 真机回归：**纯数字文本的元素不是动作控件**。
+ *
+ * 真实事故：OA 列表页的**序号列单元格**被语义层标为可交互 ⇒ 被当成功能按钮遍历
+ *   ⇒ `actionEntries` 里出现 `text: '50'` / `text: '3'` 这类**行号数字**，
+ *   证据里既没有真实按钮文本（如「查询」），又让下游 AI 安全门失去锚点来源
+ *   （AI 写【查询】被误判为「发明控件」而 ai_failed）。
+ *
+ * 判据（通用形态，零系统指纹）：动作控件的文本是**动作词**，纯数字只可能是**数据值**。
+ */
+describe('动作按钮遍历：排除数据值型元素（2026-11-09 真机回归）', () => {
+  const listPage: ExploredElement[] = [
+    {
+      ref: 'e1', tag: 'table', selector: 'table', text: '列表', interactive: false,
+      label: '列表', isFormControl: false, suggestedAction: 'navigate',
+      tableInfo: {
+        columns: ['序号', '名称'], rowCount: 2, hasPagination: false,
+        hasSorting: false, sortableColumns: [], hasFilter: false, isVirtualList: false,
+      },
+    },
+    // 序号列单元格：语义层误标为可交互（真实事故形态）
+    {
+      ref: 'e2', tag: 'td', selector: 'tbody tr:nth-child(1) td:nth-child(1)',
+      text: '50', interactive: true, isFormControl: false, suggestedAction: 'click',
+    },
+    {
+      ref: 'e3', tag: 'td', selector: 'tbody tr:nth-child(2) td:nth-child(1)',
+      text: '3', interactive: true, isFormControl: false, suggestedAction: 'click',
+    },
+    // 真实按钮：文本是动作词
+    {
+      ref: 'e4', tag: 'button', selector: "button:has-text('查询')",
+      text: '查询', interactive: true, isFormControl: false, suggestedAction: 'click',
+    },
+  ];
+
+  it('序号等纯数字单元格不进 actionEntries，真实动作按钮仍进', async () => {
+    const engine = makeEngine(listPage);
+    // 点击后返回**不同**的元素集（真实点击会打开弹窗/切状态 ⇒ 指纹变化 ⇒ 才会追加 actionEntry）。
+    // 恒定返回同一批元素会被快照指纹去重挡掉，那是刻意的去重设计，不是不采集。
+    const afterClick: ExploredElement[] = [
+      ...listPage,
+      {
+        ref: 'e5', tag: 'div', selector: '.result-panel', text: '查询结果',
+        interactive: false, isFormControl: false, suggestedAction: 'navigate',
+      },
+    ];
+    (engine.extractPageElements as unknown as { mockResolvedValue: (v: unknown) => void })
+      .mockResolvedValueOnce(listPage)
+      .mockResolvedValue(afterClick);
+
+    const res = await exploreFeatureEvidence(engine, { featureId: 'tp_num', actionKind: 'list', url: 'https://x.com/list' });
+
+    const entryTexts = res.evidence.actionEntries.map((entry) => entry.text);
+    expect(entryTexts).not.toContain('50');
+    expect(entryTexts).not.toContain('3');
+    expect(entryTexts).toContain('查询');
+  });
+});
