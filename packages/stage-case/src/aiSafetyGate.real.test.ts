@@ -151,3 +151,61 @@ describe('真机样本 3：放宽通用叙述词后，安全边界不得放松',
     await expect(refineScenarioText(ctx, candidate, evidence, aiOk(text))).resolves.toBeNull();
   });
 });
+
+// ────────────────────────────────────────────────────────────────────────────
+// 真机样本 4：叙述层判定单位从「单字」改为「片段」
+//
+// 为什么必须改（2026-11-09 真机取证）：
+//   中文按**单字**切分时，判定等价于「AI 不得引入任何一个候选里没出现过的汉字」。
+//   而中文的**同义改写**天然会换字 ⇒ 每轮 AI 措辞不同就误拒
+//   （真机先后出现「实际/列表/记录」与「完整/呈现」两组词，逐词补白名单是打地鼠）。
+//   实测证明所有**字面级**判据都不可行：字级覆盖率 / 子句重合率 / 动宾结构
+//   在 legit 与 leak 之间**分布交叉**；「实际」与「患者」形态完全相同。
+//
+// 正解：判定单位 = **未被通用叙述词/方括号切断的最大汉字串**（片段），
+//   允许集 = 候选与证据的全部片段，AI 片段与允许片段**双向包含**即放行。
+//   判据只依赖**文本形态**，零枚举、零系统指纹（HARD RULE #0）。
+// ────────────────────────────────────────────────────────────────────────────
+describe('真机样本 4：叙述层按「片段」判定（而非单字）', () => {
+  const evidence = evidenceOf(
+    ['流程名称:', '项目名称:'],
+    ['序号', '流程名称', '项目名称', '发起人', '当前处理角色', '启动时间', '结束时间', '总耗时', '流程状态', '操作'],
+    [],
+  );
+
+  it('候选写「列标题」、AI 改写为「表头」（同义替换）⇒ 放行', async () => {
+    const candidate = {
+      operation: '在【我的流程的列表】页面，查看表格列 【流程名称】 的列标题和单元格内容',
+      expected: '列表展示 【流程名称】 列，内容可读取。',
+    } as never;
+    const text = JSON.stringify({
+      operation: '在【我的流程的列表】页面，查看【流程名称】列的表头显示和数据内容展示',
+      expected: '【流程名称】列在表格中正确显示，表头名称可读，单元格内容完整呈现且可正常读取',
+    });
+    await expect(refineScenarioText(ctx, candidate, evidence, aiOk(text))).resolves.not.toBeNull();
+  });
+
+  it('AI 引入「完整/呈现/实际」等同义改写 ⇒ 放行（不因换字误拒）', async () => {
+    const candidate = {
+      operation: '在【已办任务的列表】页面，查看分页控件并切换到相邻页（不修改数据）',
+      expected: '分页控件可用，列表按页展示数据。',
+    } as never;
+    const text = JSON.stringify({
+      operation: '在【已办任务的列表】页面，查看分页控件并切换到相邻页',
+      expected: '分页控件功能正常，列表数据按分页规则正确切换显示，页面总数和数据总量显示准确，列表数据与分页控件状态保持一致',
+    });
+    await expect(refineScenarioText(ctx, candidate, evidence, aiOk(text))).resolves.not.toBeNull();
+  });
+
+  it('AI 凭空引入新概念（患者/出院/批准）⇒ 拒绝（片段整体不命中）', async () => {
+    const candidate = {
+      operation: '在【我的流程的列表】页面，查看表格列 【流程名称】 的列标题和单元格内容',
+      expected: '列表展示 【流程名称】 列，内容可读取。',
+    } as never;
+    const text = JSON.stringify({
+      operation: '在【我的流程的列表】页面，查看表格列 【流程名称】 的列标题和单元格内容\n患者变为已出院，点击批准',
+      expected: '列表展示 【流程名称】 列，内容可读取。',
+    });
+    await expect(refineScenarioText(ctx, candidate, evidence, aiOk(text))).resolves.toBeNull();
+  });
+});
