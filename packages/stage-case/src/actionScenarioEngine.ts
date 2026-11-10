@@ -3,6 +3,8 @@ import { normalizeCoverageKeyFamilies, familyOfKey, type CoverageKeyFamily } fro
 import {
   extractStructuralEvidence,
   natureOfCoverageKey,
+  polarityOfCoverageKey,
+  polarityRank,
   supportsDerivedOutcome,
   type StructuralEvidence,
 } from './coverageApplicability';
@@ -957,19 +959,46 @@ function buildScenarioDrafts(
   return drafts;
 }
 
+/**
+ * 按**场景极性**排序草稿（正向/中性在前，反向 · 异常在后）。
+ *
+ * ## 为什么必须排序
+ * 公司金标准实测：**反向 · 异常出现在 Step1 的用例 = 0/223 = 0%**。
+ * 范式是 `Step1 中性/正向（建上下文） → Step2 正向（核心成功） → 中间 正向/中性 → 末尾 反向·异常`。
+ * 旧实现按**覆盖键字典序**排列 ⇒ 反向步可能排在正向步之前 ⇒ 违反金标准铁律。
+ *
+ * ## 排序依据
+ * 极性由**场景类别**决定（覆盖键的结构形态，见 `coverageApplicability.polarityOfCoverageKey`），
+ * ⛔ **不是**文案关键词匹配 —— 文案会被 AI 润色改写，关键词匹配不稳定且不可测。
+ *
+ * ## 稳定性
+ * `Array.prototype.sort` 自 ES2019 起**保证稳定** ⇒ 同极性内部的原有相对顺序保持不变。
+ *
+ * @param drafts 场景草稿
+ * @returns 排序后的新数组（不修改入参）
+ */
+function orderDraftsByPolarity(drafts: readonly ScenarioDraft[]): ScenarioDraft[] {
+  return [...drafts].sort((left, right) =>
+    polarityRank(polarityOfCoverageKey(left.coverageKey))
+    - polarityRank(polarityOfCoverageKey(right.coverageKey)));
+}
+
 /** 根据独立 required matrix 和同 featureId 证据生成确定性候选。
  * 契约修正（feature-driven §5.2 / §5.3）：一个功能点只有一个用例编号 = featureId，
  * 所有场景作为同一 caseNo 下的连续 Step1..N；scenarioId/coverageKey 仅作隐藏身份，不进入 caseNo。
  *
  * ⚠ 2026-11-10 金标准对齐（T1-01）：Step 文本为 **`Step` + 数字、无空格**（`Step1`…`Step10`）。
- *   旧实现产出 `Step 1`（带空格），与金标准 887/887 条实测形态不一致。 */
+ *   旧实现产出 `Step 1`（带空格），与金标准 887/887 条实测形态不一致。
+ * ⚠ 2026-11-11 批5（T5-04）：**先渲染 → 按极性排序 → 再编号**（反向 · 异常永不打头）。 */
 export function generateActionScenarios(
   profile: FeatureProfile,
   evidence: FeatureEvidence | undefined,
   ctx: ActionScenarioContext,
 ): ScenarioCandidate[] {
   const drafts = buildScenarioDrafts(profile, evidence, ctx);
-  return drafts.map((draft, index) => {
+  // ⚠ 批5（T5-04）：**先渲染 → 按极性排序 → 再编号** ⇒ 反向 · 异常永不打头。
+  const ordered = orderDraftsByPolarity(drafts);
+  return ordered.map((draft, index) => {
     const needsReview = draft.level === 'needs_review';
     const stepIndex = index + 1;
     return {
@@ -1009,7 +1038,7 @@ export function buildCoverageManifest(
   evidence: FeatureEvidence | undefined,
   _ctx: ActionScenarioContext,
 ): CoverageManifest {
-  const drafts = buildScenarioDrafts(profile, evidence, _ctx);
+  const drafts = orderDraftsByPolarity(buildScenarioDrafts(profile, evidence, _ctx));
   const requiredKeys = unique(drafts.map((draft) => draft.coverageKey));
   const observedKeys = unique(drafts.filter((draft) => draft.level === 'observed').map((draft) => draft.coverageKey));
   const derivedKeys = unique(drafts.filter((draft) => draft.level === 'derived').map((draft) => draft.coverageKey));
