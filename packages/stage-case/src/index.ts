@@ -35,6 +35,7 @@ import { planCoverage } from './coveragePlanner';
 import { polishCandidates, AiPolishFailure, type AiFormatRejection } from './aiGenerator';
 import { mergeCaseProducts, extractCaseRows } from './merge';
 import { strongValidate } from './strongValidation';
+import { buildUncoveredFeatureIssues, partitionCandidates, renumberSteps } from './deliveryPolicy';
 import { AI_FAILURE_CATEGORY_LABEL, type CaseAIClient } from './aiCaseRows';
 import { createEvidenceDigest } from './evidenceDigest';
 
@@ -416,12 +417,21 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     //   `derived` = 该场景的行为由**结构性质**推导（字段必填属性 / 弹窗容器 / 可写动作…），
     //   只读探索无法直接观测 ⇒ 它**不是实测**，但它是**可执行的结构事实**，必须可见。
     //   ⛔ `needsReview === true` 的候选**一律不得放行**（无依据 ⇒ 必须人工补充）。
-    const visibleCandidates = unsafeEvidence
-      ? []
-      : candidates.filter((candidate) =>
-        (candidate.evidenceLevel === 'observed' || candidate.evidenceLevel === 'derived')
-        && !candidate.needsReview);
-    if (visibleCandidates.length === 0) {
+    // ⚠ 2026-11-12 批7（T7-01）：**降级可见** —— 生成侧状态必须传导到产物行。
+    //   旧实现把 `needs_review` 的候选**直接丢弃** ⇒ `CaseRow.needsReview` / `reviewReason`
+    //   （契约里早已存在）**从未被使用** ⇒ 实库 1677 行 100% 是 `needsReview=false`，
+    //   用户看到的是「全部生成成功」，而生成侧 81.7% 其实是 `evidence_missing`。
+    //   正解（两级语义严格区分）：
+    //     · 行级「这一行存在但证据不足」⇒ **该功能点已有可交付内容**时，
+    //       证据不足的覆盖点也**作为行交付**并打上待复核标记（不再静默丢弃）；
+    //     · 功能点级「这个功能点一条用例都没有」⇒ 行级无法表达（根本没有行），
+    //       落在 `featureResults`（status + reasons），并在产物质量门里显式提示。
+    const partition = unsafeEvidence
+      ? { deliverable: [], pending: [] }
+      : partitionCandidates(candidates);
+    const deliverableCandidates = partition.deliverable;
+    const pendingCandidates = partition.pending;
+    if (deliverableCandidates.length === 0) {
       featureResults.push(makeResult(
         item,
         resultIndex,
@@ -459,7 +469,7 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     const aiFormatRejections: AiFormatRejection[] = [];
     if (mode === 'ai' && opts?.aiClient) {
       try {
-        const outcome = await polishCandidates(visibleCandidates, ctx, effectiveEvidence, opts.aiClient);
+        const outcome = await polishCandidates(deliverableCandidates, ctx, effectiveEvidence, opts.aiClient);
         polished = outcome.polished;
         aiFormatRejections.push(...outcome.formatRejections);
         for (const rejection of aiFormatRejections) {
@@ -490,7 +500,13 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       `AI 润色被拒（类别=${AI_FAILURE_CATEGORY_LABEL.format}；候选=${rejection.scenarioId}）：${rejection.detail}；该步已回退确定性文案`,
     );
 
-    const rows = assembleFeatureRows(item, profile, visibleCandidates, mode, polished, batchId);
+    // ⚠ 批7（T7-01）：交付集合 = **全部候选**（含待复核项），并**重新连续编号**。
+    //   · 待复核项也进产物 ⇒ 行级带上 `needsReview=true` + `reviewReason`
+    //     （语义：「这一行存在但证据不足」），不再静默消失；
+    //   · 重编号 ⇒ 剔除候选后不会留下 Step 空洞（原实现会产出 Step1/Step3 这类不连续编号）。
+    //   ⚠ AI 只润色**可交付**候选（待复核项的内容尚未证实，不应由 AI 改写）。
+    const deliveredCandidates = renumberSteps(candidates);
+    const rows = assembleFeatureRows(item, profile, deliveredCandidates, mode, polished, batchId);
     for (const row of rows) {
       row.featureFingerprint = item.fingerprint;
       row.generationMode = mode;
@@ -498,7 +514,11 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     }
     batchRows.push(...rows);
 
-    featureResults.push(makeResult(item, resultIndex, 'generated', [...coverageReasons, ...aiFormatReasons], coverage.decisions));
+    // ⚠ 批7（T7-01）：**部分覆盖**也要落账 —— 哪些覆盖点证据不足、已以待复核步骤交付。
+    const pendingReasons = pendingCandidates.length > 0
+      ? [`待人工复核的覆盖点（证据不足，已作为待复核步骤交付）：${pendingCandidates.map((candidate) => candidate.coverageKey).join('、')}`]
+      : [];
+    featureResults.push(makeResult(item, resultIndex, 'generated', [...coverageReasons, ...pendingReasons, ...aiFormatReasons], coverage.decisions));
   }
 
   // 普通选中生成跳过的已存在功能点 → skipped_existing（不覆盖、不重复）
@@ -552,12 +572,22 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
   // 强校验
   const strongIssues = strongValidate(outputBase);
   const { detected: complexLogicDetected, issues: complexityIssues } = detectComplexity(input.featureTable);
-  outputBase.qualityGateIssues = [...complexityIssues, ...strongIssues.map((i) => ({
-    caseRowId: i.featureId ?? 'unknown',
-    type: (i.code === 'COMPANY_STYLE' ? '泛化' : '缺证据') as QualityGateIssue['type'],
-    message: i.message,
-    blocking: i.blocking,
-  }))];
+  outputBase.qualityGateIssues = [
+    ...complexityIssues,
+    ...strongIssues.map((i) => ({
+      caseRowId: i.featureId ?? 'unknown',
+      type: (i.code === 'COMPANY_STYLE' ? '泛化' : '缺证据') as QualityGateIssue['type'],
+      message: i.message,
+      blocking: i.blocking,
+    })),
+    // ⚠ 批7（T7-01）：**功能点级降级也必须在产物里留痕**。
+    //   「这个功能点一条用例都没有」是功能点级事实 —— `case_tables` 里**没有行**可承载，
+    //   若只写进 `featureResults`，则只看用例表/导出件的用户依然看不到降级信号。
+    //   ⇒ 追加为**阻断级**质量门问题（产物输出的一部分，前端与导出链路都能读到）。
+    //   ⚠ 不参与 `strongIssues` 的阻断判定（那是「产物行本身不合法」），
+    //     故**不改变**「全量生成失败时保留历史产物」的既有语义。
+    ...buildUncoveredFeatureIssues(featureResults),
+  ];
   outputBase.complexLogicDetected = complexLogicDetected;
 
   // 全量生成若强校验存在阻断问题 → 不替换当前完整产物（spec §12）。
