@@ -31,7 +31,7 @@ import { generateActionScenarios, buildCoverageManifest } from './actionScenario
 import { QUERY_MERGED_REASON, buildQueryLandingIndex, hasListQueryKeys, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
 import type { ScenarioContext } from './templateScenarioEngine';
 import { planCoverage } from './coveragePlanner';
-import { polishCandidates } from './aiGenerator';
+import { polishCandidates, type AiFormatRejection } from './aiGenerator';
 import { mergeCaseProducts, extractCaseRows } from './merge';
 import { strongValidate } from './strongValidation';
 import type { CaseAIClient } from './aiCaseRows';
@@ -368,9 +368,20 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
 
     // 6. 有 AI 模式：任务级润色（失败则整体 ai_failed，不静默降级）
     let polished: Map<string, { operation: string; expected: string }> | null = null;
+    // ⚠ 批6（T6-01）：被**形态闸门**拒绝的候选（只拒该条润色 ⇒ 回退确定性文案）。
+    //   这里先记日志；T6-04 起会同时写进 featureResults.reasons（可观测）。
+    const aiFormatRejections: AiFormatRejection[] = [];
     if (mode === 'ai' && opts?.aiClient) {
       try {
-        polished = await polishCandidates(visibleCandidates, ctx, effectiveEvidence, opts.aiClient);
+        const outcome = await polishCandidates(visibleCandidates, ctx, effectiveEvidence, opts.aiClient);
+        polished = outcome.polished;
+        aiFormatRejections.push(...outcome.formatRejections);
+        for (const rejection of aiFormatRejections) {
+          logger?.warn?.(
+            `case: 功能点 ${item.featureId} 候选 ${rejection.scenarioId} 的 AI 润色未通过形态校验，`
+            + `已回退确定性文案：${rejection.detail}`,
+          );
+        }
       } catch (e) {
         featureResults.push(makeResult(item, resultIndex, 'ai_failed', [`AI 调用失败：${e instanceof Error ? e.message : e}`], emptyDecision()));
         logger?.warn?.(`case: 功能点 ${item.featureId} AI 调用失败`);

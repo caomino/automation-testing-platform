@@ -27,6 +27,75 @@ export function isVagueText(text: string): boolean {
   return VAGUE_PHRASES.some((p) => text.includes(p));
 }
 
+/**
+ * 句末句号（金标准口径：887 条实测 0 条带句末句号）。
+ *
+ * ⚠ 判据只依赖**文本形态**（通用），不含任何系统名/控件名（HARD RULE #0）。
+ * ⚠ 只看**句末**；句中标点原样保留（不误伤）。
+ */
+export function hasTrailingPeriod(text: string): boolean {
+  return /[。.]\s*$/.test(text);
+}
+
+/**
+ * 机械序号前缀（如 `1.` / `2、`）—— 金标准口径：887 条实测 0 条带序号前缀。
+ *
+ * ⚠ 只匹配**行首**序号（中段出现的数字不算，如「含 3 个字段」）。
+ */
+export function hasMechanicalNumberPrefix(text: string): boolean {
+  return /^\s*\d+[.、]/.test(text);
+}
+
+/**
+ * 占位符残留：未替换的模板记号或空实体括号（`【】` / `[]` / `{{…}}` / `${…}`）。
+ *
+ * ⚠ 全部是**结构性**记号，不含中文词表 —— 避免「按词查残留」的打地鼠式维护。
+ */
+export function hasPlaceholderResidue(text: string): boolean {
+  return /(?:【\s*】|\[\s*\]|\{\{[^}]*\}\}|\$\{[^}]*\})/.test(text);
+}
+
+/**
+ * 英文 `Step` 字样（金标准口径：887 条实测 0 条含 Step）。
+ *
+ * ⚠ 判据只依赖**文本形态**（大小写不敏感），不含任何系统名（HARD RULE #0）。
+ */
+export function containsStepWord(text: string): boolean {
+  return /step/i.test(text);
+}
+
+/**
+ * 多行文本（金标准口径：887 条实测 0 条为多行；操作说明必须是连贯单句）。
+ *
+ * ⚠ 同时覆盖 \r\n / \r / \n 三种换行。
+ */
+export function isMultiline(text: string): boolean {
+  return /[\r\n]/.test(text);
+}
+
+/**
+ * 文本长度区间（**通用阈值**，对任意系统成立 —— HARD RULE #0 零系统指纹）。
+ *
+ * ⚠ **刻意不照抄实测均值当硬阈值**：均值是**分布中心**，不是**合法边界** ——
+ *   把均值当阈值会把「写得比平均短一点 / 长一点」的正常文案误杀。
+ * ⚠ 取**宽松区间**（两端都远离实测分布）：
+ *   · 下限 10 —— 低于任何实测最小值（金标准 887 条实测 operation 均值 30.24 字、expected 均值 23.72 字；
+ *     本仓确定性路径实测 operation 25–69 字、expected 11–40 字）
+ *     ⇒ 只拦「空泛到没有信息量」的短句（如 expected 只写「成功」）；
+ *   · 上限 200 —— 远高于任何实测最大值 ⇒ 只拦「搬运整段原文 / 失控输出」这类形态异常。
+ * ⚠ operation 与 expected 使用**同一区间** ⇒ 不做按字段、按系统的差异化调参。
+ */
+export const OPERATION_TEXT_MIN = 10;
+export const OPERATION_TEXT_MAX = 200;
+export const EXPECTED_TEXT_MIN = 10;
+export const EXPECTED_TEXT_MAX = 200;
+
+/** 文本长度是否落在允许区间内（按去首尾空白后的字符数计） */
+export function isTextLengthInRange(text: string, min: number, max: number): boolean {
+  const length = (text ?? '').trim().length;
+  return length >= min && length <= max;
+}
+
 export interface CompanyStyleIssue {
   field: 'operation' | 'expected';
   message: string;

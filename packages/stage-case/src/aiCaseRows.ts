@@ -33,6 +33,17 @@ function appendAiLog(file: string, content: string): void {
 import * as fs from 'fs';
 import type { CaseRow, FeatureEvidence, ScenarioCandidate } from '@test-platform/contracts';
 import { SCENARIO_SUFFIX, SCENARIO_LABEL, type ScenarioKey, type ScenarioContext } from './templateScenarioEngine';
+import {
+  containsStepWord,
+  hasMechanicalNumberPrefix,
+  hasTrailingPeriod,
+  isMultiline,
+  isTextLengthInRange,
+  OPERATION_TEXT_MAX,
+  OPERATION_TEXT_MIN,
+  EXPECTED_TEXT_MAX,
+  EXPECTED_TEXT_MIN,
+} from './companyStyle';
 
 /** 与 infra-ai 的 AIClient 结构兼容（complete 返回 {text, usage?}） */
 export interface CaseAIClient {
@@ -271,6 +282,130 @@ function checkAiRefinementSafety(
   return null;
 }
 
+/* ────────────────────────────────────────────────────────────────────────────
+ * AI 安全门 · 第三关：**形态关**（批6 T6-01）
+ *
+ * ## 职责边界（唯一归属地，避免「同一问题报两次」）
+ *   · 语义两关（锚点越界 / 残词越界）—— **只归 AI 路径**（本文件），归 aiCaseRows.ts；
+ *   · 形态关（本关）—— 判 **AI 产出的文案**，实现与判据在 aiCaseRows.ts（规则本体）
+ *     + companyStyle.ts（共享形态谓词）；
+ *   · 全量产物形态关（句末句号 / 机械序号前缀 / 占位符残留）—— 归 strongValidation.ts，
+ *     覆盖**模板路径 / 降级路径**（非 AI 路径）产出的最终产物行。
+ *   ⇒ 两处形态检查是**串联的两道闸**（准入 → 兜底），不是并联重复报告：
+ *     AI 文案若形态不合规 ⇒ 在本关就被拒 ⇒ **不会进入产物** ⇒ 产物关不会二次报同一问题。
+ *
+ * ## 判据口径
+ *   ⚠ 只看**文本形态**（正则 / 长度），**不含任何系统名、控件名、文案清单**（HARD RULE #0）。
+ *   ⚠ **不引入「按中文单字查残留」的语义类断言** —— 安全门原理上不可行
+ *     （形态相同的合法词与越界词无法区分，见 collectAllowedNarrativeChars 的四轮实测结论）。
+ *   ⚠ 长度阈值是**通用数值**（宽松区间），不按系统/按字段调参（理由见 companyStyle.ts）。
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/** AI 产出**形态违规**明细（一条 = 一个形态问题） */
+export interface AiFormatViolation {
+  /** 违规字段 */
+  field: 'operation' | 'expected';
+  /** 违规规则（通用命名，零系统指纹） */
+  rule: 'number_prefix' | 'step_word' | 'trailing_period' | 'multiline' | 'length';
+  /** 人类可读说明 */
+  message: string;
+}
+
+/**
+ * AI 产出**格式闸门**（第三关）：6 类形态断言。
+ *
+ * ① operation 不含机械序号前缀（`1.` / `2、` 这类行首序号 —— 编号是「步骤」列的职责）；
+ * ② operation 不含英文 `Step` 字样（大小写不敏感 —— 步骤编号不写进文案）；
+ * ③ operation 句末无句号 **且** 必须是连贯单行；
+ * ④ expected 句末无句号；
+ * ⑤ operation 长度落在宽松区间内；
+ * ⑥ expected 长度落在宽松区间内。
+ *
+ * @returns 违规明细（空数组 = 通过）
+ */
+export function checkAiRefinementFormat(
+  refined: { operation: string; expected: string },
+): AiFormatViolation[] {
+  const violations: AiFormatViolation[] = [];
+  const operation = refined.operation ?? '';
+  const expected = refined.expected ?? '';
+
+  // ① 机械序号前缀
+  if (hasMechanicalNumberPrefix(operation)) {
+    violations.push({
+      field: 'operation',
+      rule: 'number_prefix',
+      message: '操作说明带机械序号前缀（步骤编号由「步骤」列承担）',
+    });
+  }
+  // ② Step 字样
+  if (containsStepWord(operation)) {
+    violations.push({
+      field: 'operation',
+      rule: 'step_word',
+      message: '操作说明含 Step 字样（步骤编号不写进操作说明）',
+    });
+  }
+  // ③ 句末句号 + 多行
+  if (isMultiline(operation)) {
+    violations.push({ field: 'operation', rule: 'multiline', message: '操作说明必须是连贯单行' });
+  }
+  if (hasTrailingPeriod(operation)) {
+    violations.push({ field: 'operation', rule: 'trailing_period', message: '操作说明句末不得带句号' });
+  }
+  // ④ expected 句末句号
+  if (hasTrailingPeriod(expected)) {
+    violations.push({ field: 'expected', rule: 'trailing_period', message: '预期结果句末不得带句号' });
+  }
+  // ⑤⑥ 长度区间（通用阈值）
+  if (!isTextLengthInRange(operation, OPERATION_TEXT_MIN, OPERATION_TEXT_MAX)) {
+    violations.push({
+      field: 'operation',
+      rule: 'length',
+      message: `操作说明长度 ${operation.trim().length} 字，超出允许区间 ${OPERATION_TEXT_MIN}~${OPERATION_TEXT_MAX} 字`,
+    });
+  }
+  if (!isTextLengthInRange(expected, EXPECTED_TEXT_MIN, EXPECTED_TEXT_MAX)) {
+    violations.push({
+      field: 'expected',
+      rule: 'length',
+      message: `预期结果长度 ${expected.trim().length} 字，超出允许区间 ${EXPECTED_TEXT_MIN}~${EXPECTED_TEXT_MAX} 字`,
+    });
+  }
+  return violations;
+}
+
+/**
+ * AI 润色失败分类（批6 T6-04：失败原因必须**可观测**）。
+ *
+ * · `transport`（传输层）：调用异常 / 空响应 / 响应不可解析 —— 「没拿到可用产出」；
+ * · `anchor`（锚点越界）：AI 写出了候选与证据之外的方括号实体；
+ * · `residual`（残词越界）：AI 引入了候选与证据之外的叙述字符；
+ * · `format`（形态不合规）：AI 文案的形态不合规（序号前缀 / Step 字样 / 句末句号 / 多行 / 长度越界）。
+ */
+export type AiFailureCategory = 'transport' | 'anchor' | 'residual' | 'format';
+
+/** 失败分类的中文标签（写进 featureResults.reasons，供人一眼看懂） */
+export const AI_FAILURE_CATEGORY_LABEL: Record<AiFailureCategory, string> = {
+  transport: '传输',
+  anchor: '锚点越界',
+  residual: '残词越界',
+  format: '格式不合规',
+};
+
+/** AI 润色结果（带失败分类） */
+export type AiRefinementOutcome =
+  | { status: 'ok'; text: { operation: string; expected: string } }
+  | {
+    status: 'rejected';
+    category: AiFailureCategory;
+    detail: string;
+    /** 传输层失败的具体环节：`call` = 调用异常；`parse` = 响应不可解析 */
+    cause?: 'call' | 'parse';
+    rejectedAnchors?: string[];
+    rejectedTerms?: string[];
+  };
+
 /**
  * 锚点实体规范化：**取括号内文本 → 去首尾空白 → 去首尾装饰性标点**。
  *
@@ -281,8 +416,7 @@ function checkAiRefinementSafety(
  *
  * 判据只依赖**文本形态**（括号类型/首尾空白/首尾装饰性标点），
  * 与任何系统、框架、厂商无关（HARD RULE #0：零系统指纹）。
- */
-function normalizeAnchorTerm(raw: string): string {
+ */function normalizeAnchorTerm(raw: string): string {
   const inner = raw.replace(/^[【[]/, '').replace(/[】\]]$/, '');
   return inner
     .trim()
@@ -337,13 +471,18 @@ function collectBracketedEntities(text: string): string[] {
     .filter(Boolean);
 }
 
-/** AI 只能润色已确定候选的操作和预期，调用方保留候选元数据。 */
-export async function refineScenarioText(
+/**
+ * 内部实现：**传输层 + 语义两关**（锚点 / 残词）。
+ *
+ * ⚠ **不含形态第三关** —— 形态关在 refineScenarioTextWithOutcome 里叠加（顺序：语义两关 → 形态关）。
+ * ⚠ 传输层异常在此被**收敛为分类结果**（不再向上抛），以便上层写出「哪一类失败」。
+ */
+async function requestAiRefinement(
   ctx: ScenarioContext,
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
   evidence: FeatureEvidence | undefined,
   aiClient: CaseAIClient,
-): Promise<{ operation: string; expected: string } | null> {
+): Promise<AiRefinementOutcome> {
   // 基线提示词（**无知识库指令时逐字不变** —— 批次 F 的硬约束：
   // 知识库为空时，AI 收到的 prompt/system 必须与改动前完全一致）。
   const baseSystem = '你是测试用例文字润色助手。只能改写操作步骤和预期结果，不得新增字段、按钮、规则、场景或编号。只输出 JSON。';  const knowledge = (ctx.knowledgeInstructions ?? '').trim();
@@ -373,9 +512,15 @@ export async function refineScenarioText(
     '改写要求：优先复用上述现有操作步骤与预期结果中的原有措辞；确需换词时，只能使用允许证据中出现的名称。\n' +
     (knowledge ? `知识库指令：\n${knowledge}\n` : '') +
     '严格只返回 JSON：{"operation":"...","expected":"..."}。';
-  // 传输层错误（网络/鉴权/限流）直接抛出，由调用方在 AI 模式下标记为 ai_failed；
-  // 解析失败或安全校验不通过时返回 null，由任务级生成器统一标记 ai_failed。
-  const res = await aiClient.complete({ prompt, system, temperature: 0.3 });
+  // 传输层错误（网络/鉴权/限流）在此**收敛为分类结果**（不再向上抛），
+  // 以便上层写出「哪一类失败」；解析失败同样归入传输层（没拿到可用产出）。
+  let res: { text: string; usage?: unknown };
+  try {
+    res = await aiClient.complete({ prompt, system, temperature: 0.3 });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { status: 'rejected', category: 'transport', cause: 'call', detail: `AI 调用异常：${message}` };
+  }
   const text = (res?.text ?? '').trim();
   appendAiLog('ai_response_text.log', `--- AI TEXT ---\n${text}\n\n`);
   const refined = text ? parseAiJson(text) : null;
@@ -384,7 +529,12 @@ export async function refineScenarioText(
     // ⚠ 2026-11-09：写 stdout（后端日志可见）——此前只有文件日志，且写在**进程工作目录**下，
     //   排查时容易看错文件 ⇒ 误判成「AI 没被调用」。
     console.warn(`[ai-case] AI 响应解析失败，原文前 200 字：${text.slice(0, 200)}`);
-    return null;
+    return {
+      status: 'rejected',
+      category: 'transport',
+      cause: 'parse',
+      detail: 'AI 响应不是合法的 {"operation","expected"} JSON',
+    };
   }
   const rejection = checkAiRefinementSafety(refined, ctx, candidate, evidence);
   if (rejection) {
@@ -406,9 +556,84 @@ export async function refineScenarioText(
       `越界锚点=${JSON.stringify(rejection.rejectedAnchors.slice(0, 12))}；` +
       `越界词=${JSON.stringify(rejection.rejectedTerms.slice(0, 40))}`,
     );
-    return null;
+    return {
+      status: 'rejected',
+      category: rejection.reason === 'anchor' ? 'anchor' : 'residual',
+      detail: rejection.reason === 'anchor'
+        ? `越界锚点：${rejection.rejectedAnchors.slice(0, 12).join('、')}`
+        : `越界词：${rejection.rejectedTerms.slice(0, 40).join('、')}`,
+      rejectedAnchors: rejection.rejectedAnchors,
+      rejectedTerms: rejection.rejectedTerms,
+    };
   }
-  return refined;
+  return { status: 'ok', text: refined };
+}
+
+/**
+ * AI 只能润色已确定候选的操作和预期，调用方保留候选元数据。
+ *
+ * ⚠ 本函数**只做语义两关**（锚点 / 残词），**不做形态校验** ——
+ *   形态第三关由 refineScenarioTextWithOutcome 叠加（生产链路走那一条）。
+ *   保留这一层是为了让「语义关」能被**单独**回归
+ *   （真机样本逐字固化在 aiSafetyGate.real.test.ts：那些样本带句末句号/多行，
+ *   在语义关应当被接受；形态关是另一道独立的关）。
+ * ⚠ 调用异常仍**向上抛出**、响应不可解析仍**返回 null**（保持既有契约：
+ *   调用方据此标记 ai_failed；语义关不通过同样返回 null）。
+ */
+export async function refineScenarioText(
+  ctx: ScenarioContext,
+  candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
+  evidence: FeatureEvidence | undefined,
+  aiClient: CaseAIClient,
+): Promise<{ operation: string; expected: string } | null> {
+  const outcome = await requestAiRefinement(ctx, candidate, evidence, aiClient);
+  if (outcome.status === 'ok') return outcome.text;
+  if (outcome.category === 'transport' && outcome.cause === 'call') {
+    // 调用异常：保持既有契约 —— 向上抛出，由调用方标记 ai_failed。
+    throw new Error(outcome.detail);
+  }
+  return null;
+}
+
+/**
+ * AI 润色（**三关**：语义两关 → 形态第三关），返回**带失败分类**的结果。
+ *
+ * 失败分类（T6-04 可观测性）：
+ *   · `transport` —— 调用异常 / 空响应 / 响应不可解析；
+ *   · `anchor` —— 越界方括号实体；
+ *   · `residual` —— 越界叙述字符；
+ *   · `format` —— 形态不合规（序号前缀 / Step 字样 / 句末句号 / 多行 / 长度越界）。
+ *
+ * ⚠ **处置口径分层**（批6 T6-01）：
+ *   · `format` ⇒ **只拒该条润色**（该候选回退确定性文案），**不牵连整个功能点**；
+ *   · 其余三类 ⇒ 沿用既有口径（整功能点 ai_failed，不静默降级为模板）。
+ */
+export async function refineScenarioTextWithOutcome(
+  ctx: ScenarioContext,
+  candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
+  evidence: FeatureEvidence | undefined,
+  aiClient: CaseAIClient,
+): Promise<AiRefinementOutcome> {
+  const outcome = await requestAiRefinement(ctx, candidate, evidence, aiClient);
+  if (outcome.status !== 'ok') return outcome;
+  // 第三关：形态关（语义两关已通过）
+  const violations = checkAiRefinementFormat(outcome.text);
+  if (violations.length) {
+    appendAiLog('ai_rejected_format.log', JSON.stringify({
+      reason: 'format',
+      violations,
+      refined: outcome.text,
+    }, null, 2) + '\n');
+    console.warn(
+      `[ai-case] AI 产出未通过形态校验：${violations.map((violation) => `${violation.field}：${violation.message}`).join('；')}`,
+    );
+    return {
+      status: 'rejected',
+      category: 'format',
+      detail: violations.map((violation) => `${violation.field}：${violation.message}`).join('；'),
+    };
+  }
+  return outcome;
 }
 
 /**

@@ -1663,7 +1663,12 @@ describe('动作矩阵（端到端）+ AI 仅润色', () => {
         const operation =
           request.prompt.match(/现有操作步骤：\n([\s\S]*?)\n现有预期结果：/)?.[1] ?? '';
         const expected = request.prompt.match(/现有预期结果：\n([\s\S]*?)\n允许证据：/)?.[1] ?? '';
-        return { text: JSON.stringify({ operation: `${operation}\n验证结果`, expected }) };
+        // ⚠ 批6（T6-01）：AI 产出新增**形态闸门**（第三关）——
+        //   形态不合规（机械序号前缀 / Step 字样 / 句末句号 / 多行 / 长度越界）⇒
+        //   **只拒该条润色**（该候选回退确定性文案），不牵连整个功能点。
+        //   本 mock 原先返回多行文案（`${operation}\n验证结果`）⇒ 会被形态关拒掉
+        //   ⇒ 断言拿不到「验证结果」。故改为**单行合规改写**（形态规则见 aiCaseRows.checkAiRefinementFormat）。
+        return { text: JSON.stringify({ operation: `${operation}并验证结果`, expected }) };
       },
     };
     const input: CaseInput = {
