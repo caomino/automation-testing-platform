@@ -136,6 +136,53 @@ describe('列表用例形态：文案句式', () => {
   });
 });
 
+describe('列表用例形态：族键继承成员的观测状态', () => {
+  it('历史证据带逐列键时，折叠出的族键仍是「已观测」（不得降级为待复核）', () => {
+    const evidence = {
+      ...listEvidence({ columns: TEN_COLUMNS }),
+      coverageKeys: ['list.display', 'list.headers', 'list.column.列一', 'list.search.筛选字段'],
+    } as unknown as FeatureEvidence;
+    const candidates = generateActionScenarios(listProfile(), evidence, ctx);
+    for (const candidate of candidates) {
+      expect(candidate.needsReview).toBe(false);
+      expect(candidate.evidenceLevel).toBe('observed');
+    }
+    // 逐字段筛选键折叠成的族键同样是已观测
+    const search = candidates.find((candidate) => candidate.coverageKey === 'list.search');
+    expect(search).toBeDefined();
+    expect(search!.needsReview).toBe(false);
+  });
+
+  it('清单 observedKeys 带逐列键、但无表格证据时，族键仍继承已观测状态', () => {
+    // 回归用例：族键本身不在 observedKeys 里，只有它的成员在 ⇒ 必须继承成员的观测状态。
+    // 若不继承，该用例会被误降级为待复核（列表用例明明已观测却标成待复核）。
+    const evidence = {
+      featureId: 'F_LIST_SHAPE',
+      actionKind: 'list',
+      states: ['base'],
+      fields: [],
+      tables: [],
+      actionEntries: [],
+      containers: [],
+      evidenceLevel: 'observed',
+      coverageKeys: [],
+      coverageManifest: {
+        actionKind: 'list' as const,
+        requiredKeys: ['list.column.列一'],
+        observedKeys: ['list.column.列一'],
+        needsReviewKeys: [],
+      },
+      needsReview: false,
+      uncovered: [],
+    } as unknown as FeatureEvidence;
+    const candidates = generateActionScenarios(listProfile(), evidence, ctx);
+    const display = candidates.find((candidate) => candidate.coverageKey === 'list.display');
+    expect(display).toBeDefined();
+    expect(display!.needsReview).toBe(false);
+    expect(display!.evidenceLevel).toBe('observed');
+  });
+});
+
 describe('列表用例形态：其它列表子键保持独立步', () => {
   it('分页 / 排序 / 空态 / 筛选各成独立 Step', () => {
     const candidates = generateActionScenarios(

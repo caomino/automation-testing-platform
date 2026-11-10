@@ -1,5 +1,5 @@
 import type { ActionKind, CoverageManifest, FeatureEvidence, FeatureProfile, ScenarioCandidate } from '@test-platform/contracts';
-import { normalizeCoverageKeyFamilies, type CoverageKeyFamily } from './coverageKeyFamily';
+import { normalizeCoverageKeyFamilies, familyOfKey, type CoverageKeyFamily } from './coverageKeyFamily';
 
 export interface ActionScenarioContext {
   featureName: string;
@@ -203,6 +203,15 @@ function isObserved(coverageKey: string, profile: FeatureProfile, evidence: Feat
     return evidence.coverageManifest?.observedKeys.includes(coverageKey) === true;
   }
   if (observedCoverageKeys(evidence).has(coverageKey)) return true;
+  // ⚠ 2026-11-11 批2（T2-02 回归修复）：**族键继承族内成员的观测状态**。
+  //   历史证据带的是逐列 / 逐字段键（如 list.search.keyword），折叠成族键后
+  //   族键本身不在 observedKeys 里 ⇒ 若不继承，会被误判为「未观测」，
+  //   导致明明已观测的列表用例被降级成待复核。
+  //   规则：族内**任一成员**已观测 ⇒ 该族已观测。
+  for (const observedKey of observedCoverageKeys(evidence)) {
+    const match = familyOfKey(observedKey);
+    if (match && match.familyKey === coverageKey) return true;
+  }
 
   const source = sourceOf(profile, evidence);
   if (source === 'openapi') {
