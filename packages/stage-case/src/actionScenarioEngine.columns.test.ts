@@ -72,7 +72,8 @@ describe('批次E：Step 注入真实列名', () => {
     expect(display).toBeDefined();
     expect(display!.operation).toContain('查看列表区域的默认数据、加载状态和提示信息');
     expect(display!.operation).not.toContain('等列');
-    expect(display!.expected).toBe('列表区域可读取，页面无异常。');
+    // ⚠ 预期结果句末不带句号（金标准口径，T1-03）：「列表区域可读取，页面无异常」
+    expect(display!.expected).toBe('列表区域可读取，页面无异常');
   });
 
   it('list.column.X 逐列生成 Step（列名逐条出现）', () => {

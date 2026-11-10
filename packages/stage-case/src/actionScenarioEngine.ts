@@ -289,6 +289,18 @@ function styleText(text: string): string {
   return text.replace(/\[([^\]]+)\]/g, '【$1】');
 }
 
+/**
+ * 去掉预期结果**句末**的句号（金标准口径）。
+ *
+ * 判据来源：公司金标准《区域影像测试用例.xls》实解析 —— 887 条预期结果**句末无句号**
+ * （0 条带句号）。旧实现保留了生成模板里的句末 `。`，与金标准不一致。
+ *
+ * ⚠ 只去**句末**一个符号（`。` / `.`），句中的标点与内容原样保留。
+ */
+function stripTrailingPeriod(text: string): string {
+  return text.replace(/[。.]\s*$/, '');
+}
+
 function actionText(evidence: FeatureEvidence | undefined, kind: ActionKind, fallback: string): string {
   return evidence?.actionEntries.find((entry) => entry.actionKind === kind && entry.observed)?.text || fallback;
 }
@@ -355,7 +367,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     scenarioName,
     priority,
     operation: composeOperation(`${ctx.subModule}的${ctx.testPoint}`, action),
-    expected: styleText(observation),
+    expected: stripTrailingPeriod(styleText(observation)),
   });
 
   const api = evidence?.structuredDesign?.api;
