@@ -18,6 +18,12 @@ export interface ActionScenarioContext {
   featureName: string;
   subModule: string;
   testPoint: string;
+  /**
+   * **页面真名**（证据侧页面身份，见 `pageIdentity.resolvePageRealName`）。
+   *
+   * ⚠ 批8（D-05）：页面标签优先用它；为空 ⇒ 回落到「子模块的测试点」拼接（诚实降级）。
+   */
+  pageName?: string;
 }
 
 /**
@@ -683,12 +689,17 @@ function entityRef(name: string | undefined, fallback: string): string {
 }
 
 /**
- * 页面标签：子模块 + 测试点（缺一即退化，不留空括号 / 悬空助词）。
+ * 页面标签：**页面真名**优先，拿不到 ⇒ 回落到「子模块 + 的 + 测试点」。
  *
- * ⚠ 批7（T7-03）：旧实现恒写 `${subModule}的${testPoint}` ⇒ 子模块为空时产出
- *   「在【的新增】页面」这种**结构残缺**的标签。
+ * ⚠ 批8（D-05）：旧实现恒写 `${subModule}的${testPoint}` ⇒ 产出「我的流程的列表」这种
+ *   **拼接**标签（金标准写的是页面真名「在【检查室】页面」）。
+ *   ⇒ 优先用**证据侧页面真名**（导航路径末段 / 证据页面入口，见 pageIdentity）；
+ *   ⚠ 证据侧拿不到 ⇒ **诚实降级**回旧拼接（不臆造页面名，也不做「去掉『的』」这种字符串手术）。
+ * ⚠ 批7（T7-03）：子模块为空时不得产出「在【的新增】页面」这种**结构残缺**的标签。
  */
 function pageLabel(ctx: ActionScenarioContext): string {
+  const realName = String(ctx.pageName ?? '').trim();
+  if (realName) return realName;
   const sub = String(ctx.subModule ?? '').trim();
   const point = String(ctx.testPoint ?? '').trim();
   if (sub && point) return `${sub}的${point}`;

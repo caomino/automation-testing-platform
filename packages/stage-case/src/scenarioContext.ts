@@ -18,6 +18,14 @@ export interface ScenarioContext {
   testPoint: string;
   precondition: string;
   /**
+   * **页面真名**（证据侧页面身份，见 `pageIdentity.resolvePageRealName`）。
+   *
+   * ⚠ 批8（D-05）：页面标签**优先**用它（金标准写的是「在【检查室】页面」这种页面真名，
+   *   不是「子模块 + 的 + 测试点」的拼接）；
+   * ⚠ 为空 = 证据侧拿不到页面身份 ⇒ 页面标签**诚实降级**为旧拼接，**不臆造**。
+   */
+  pageName?: string;
+  /**
    * 知识库指令（用户 2026-10-27：用知识库中的提示词控制 AI 写测试用例）。
    * 由编排器按「系统级优先、否则项目级」解析后透传；为空时 AI 提示词与改动前逐字一致。
    * ⚠ 仅影响 AI 的**文风与组织方式**；`isSafeAiRefinement` 的实体安全校验不受影响。

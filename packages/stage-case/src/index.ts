@@ -28,6 +28,7 @@ import {
 } from './featureSnapshot';
 import { gateFeatureEvidence } from './evidenceGate';
 import { resolveFeatureScope } from './featureScope';
+import { resolvePageRealName } from './pageIdentity';
 import { generateActionScenarios, buildCoverageManifest } from './actionScenarioEngine';
 import { QUERY_MERGED_REASON, buildQueryLandingIndex, hasListQueryKeys, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
 import type { ScenarioContext } from './scenarioContext';
@@ -345,11 +346,16 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     // ⚠ 证据门（gateFeatureEvidence）刻意用**原始 evidence**：它判的是「证据身份是否
     //   与本功能点相符」（featureId / 系统 / 版本 / 动作入口），与查询维度归属无关；
     //   而落位只剥离**覆盖键**，不触碰任何身份字段 ⇒ 两者对 gate 而言可证等价。
+    // ⚠ 批8（D-05）：**页面真名**（证据侧页面身份：导航路径末段 / 证据页面入口）。
+    //   页面标签优先用它（金标准写的是「在【检查室】页面」这种页面真名，不是「子模块的测试点」拼接）；
+    //   ⚠ 拿不到 ⇒ 空串 ⇒ 页面标签诚实降级回旧拼接（**不臆造**，见 pageIdentity）。
+    const pageRealName = resolvePageRealName({ profile: item.profile, evidence });
     const ctx: ScenarioContext = {
       subModule: item.subModule,
       featureName: item.featureName,
       testPoint: item.testPoint,
       precondition: input.metaConfig.precondition ?? '',
+      ...(pageRealName ? { pageName: pageRealName } : {}),
       // 知识库指令（批次 F）：透传给 AI 润色；为空时提示词与改动前逐字一致。
       ...(input.knowledgeInstructions ? { knowledgeInstructions: input.knowledgeInstructions } : {}),
     };
