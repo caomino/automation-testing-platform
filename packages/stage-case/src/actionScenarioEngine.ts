@@ -439,31 +439,31 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple('列表表头展示', action, expected);
   }
   if (coverageKey === 'list.empty') return simple('列表空态展示', '在无数据或空查询结果条件下查看列表空态', '列表展示明确的空态提示，不显示错误内容。');
-  if (coverageKey === 'list.pagination') return simple('列表分页', '查看分页控件并切换到相邻页（不修改数据）', '分页控件可用，列表按页展示数据。');
-  if (coverageKey === 'list.page_size') return simple('列表页大小', '查看分页区域提供的每页条数选择控件', '页大小控件的可选范围和当前选择状态可读取。');
-  if (coverageKey === 'list.page_jump') return simple('列表跳页', '查看分页区域的页码跳转控件及输入限制', '跳页控件存在，页码校验提示清晰。');
+  if (coverageKey === 'list.pagination') return simple('列表分页', '查看分页按钮并切换到相邻页（不修改数据）', '分页按钮可用，列表按页展示数据。');
+  if (coverageKey === 'list.page_size') return simple('列表页大小', '查看分页区域提供的每页条数选择按钮', '页大小按钮的可选范围和当前选择状态可读取。');
+  if (coverageKey === 'list.page_jump') return simple('列表跳页', '查看分页区域的页码跳转按钮及输入限制', '跳页按钮存在，页码校验提示清晰。');
   if (coverageKey === 'list.sort') return simple('列表排序', '查看可排序列表头并触发只读排序展示', '排序状态和排序结果在列表头或列表内容中可观察。');
-  if (coverageKey === 'list.selection') return simple('列表选择', '查看列表行选择控件及已选数量提示，不执行批量操作', '选择控件状态和批量操作前置条件清晰可见。');
+  if (coverageKey === 'list.selection') return simple('列表选择', '查看列表行选择按钮及已选数量提示，不执行批量操作', '选择按钮状态和批量操作前置条件清晰可见。');
   if (coverageKey === 'list.large_data') return simple('列表大数据量', '查看列表在较多数据或虚拟滚动状态下的加载与定位提示', '列表加载状态可观察，页面保持可用。');
   if (coverageKey === 'list.refresh') return simple('列表刷新', '查看列表刷新入口及刷新前后的加载提示，不提交业务数据', '刷新过程和结果提示清晰，列表结构保持完整。');
   if (coverageKey === 'list.permission') return simple('列表访问权限', '以无列表访问权限的角色进入页面', '系统限制访问或展示明确的权限提示。');
   if (listColumn) return simple(`列表列展示-${listColumn}`, `查看表格列 [${listColumn}] 的列标题和单元格内容`, `列表展示 [${listColumn}] 列，内容可读取。`);
-  if (sortColumn) return simple(`列表列排序-${sortColumn}`, `查看 [${sortColumn}] 列的排序控件并触发排序展示`, `[${sortColumn}] 列的排序状态和结果可观察。`);
+  if (sortColumn) return simple(`列表列排序-${sortColumn}`, `查看 [${sortColumn}] 列的排序按钮并触发排序展示`, `[${sortColumn}] 列的排序状态和结果可观察。`);
   if (coverageKey.startsWith('list.search.')) {
     const searchField = coverageKey.slice('list.search.'.length);
-    return simple(`列表筛选-${searchField}`, `在 [${searchField}] 筛选控件输入页面允许的查询条件并查看列表`, `[${searchField}] 筛选条件被应用，列表结果可读取。`);
+    return simple(`列表筛选-${searchField}`, `在 [${searchField}] 筛选按钮输入页面允许的查询条件并查看列表`, `[${searchField}] 筛选条件被应用，列表结果可读取。`);
   }
 
   if (coverageKey.startsWith('query.field.')) return simple(`查询条件-${coverageKey.slice('query.field.'.length)}`, `在 [${coverageKey.slice('query.field.'.length)}] 输入页面允许的有效查询条件并执行查询`, '查询结果与该查询条件匹配。');
   if (coverageKey === 'query.clear') {
     const queryField = evidence?.fields[0]?.name;
     const clearControl = actionText(evidence, 'query', '清空');
-    return simple('清空查询条件', `清空${queryField ? `[${queryField}]查询条件` : '查询条件'}并点击[${clearControl}]控件执行查询`, '查询条件被清空，列表恢复默认展示。');
+    return simple('清空查询条件', `清空${queryField ? `[${queryField}]查询条件` : '查询条件'}并点击[${clearControl}]按钮执行查询`, '查询条件被清空，列表恢复默认展示。');
   }
   if (coverageKey === 'query.empty') return simple('查询无结果', '输入页面允许但无匹配结果的查询条件并执行查询', '系统展示明确的无结果状态。');
   if (coverageKey === 'query.combination') return simple('组合查询', '填写两个已采集查询字段并执行查询', '查询结果同时满足已填写条件。');
-  if (coverageKey === 'query.date_range') return simple('日期范围查询', '使用页面已采集的日期控件设置合法日期范围并执行查询', '日期范围条件被正确应用到查询结果。');
-  if (coverageKey === 'query.fuzzy') return simple('模糊查询', '在文本查询控件输入部分关键字并执行查询', '系统按页面支持的模糊匹配规则展示结果。');
+  if (coverageKey === 'query.date_range') return simple('日期范围查询', '使用页面已采集的日期按钮设置合法日期范围并执行查询', '日期范围条件被正确应用到查询结果。');
+  if (coverageKey === 'query.fuzzy') return simple('模糊查询', '在文本查询按钮输入部分关键字并执行查询', '系统按页面支持的模糊匹配规则展示结果。');
   if (coverageKey === 'query.performance') return simple('查询性能', '执行页面允许的查询并观察加载状态和结果返回', '查询过程有明确反馈，页面不异常。');
   if (coverageKey === 'query.permission') return simple('查询权限', '以无查询权限角色执行查询', '系统限制查询或展示明确权限提示。');
   // query.entry：查询入口本身（未采集到具名查询字段时也会落到这里）。
@@ -476,14 +476,14 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple(
       '查询入口',
       namedField
-        ? `在 [${namedField}] 输入页面允许的有效查询条件，点击[${queryControl}]控件执行查询`
-        : `查看页面的查询条件区与[${queryControl}]控件，并执行一次允许的查询`,
+        ? `在 [${namedField}] 输入页面允许的有效查询条件，点击[${queryControl}]按钮执行查询`
+        : `查看页面的查询条件区与[${queryControl}]按钮，并执行一次允许的查询`,
       '查询条件被应用，列表结果可读取。',
       'P0',
     );
   }
 
-  if (coverageKey === 'create.ready') return simple('新增表单准备', '打开新增视图并查看表单字段和操作控件', '新增表单结构可读取，字段状态符合页面定义。', 'P0');
+  if (coverageKey === 'create.ready') return simple('新增表单准备', '打开新增视图并查看表单字段和操作按钮', '新增表单结构可读取，字段状态符合页面定义。', 'P0');
   if (coverageKey === 'update.ready') return simple('修改表单准备', '在安全样例条件下打开修改视图并查看表单字段', '修改表单结构可读取，未执行保存。', 'P0');
   if (coverageKey === 'update.echo') return simple('修改数据回显', '打开修改视图并查看已采集字段的回显值', `[${ctx.testPoint}] 字段回显与当前记录展示一致。`, 'P0');
   if (coverageKey.startsWith('update.echo.')) {
@@ -492,17 +492,17 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple(`修改回显-${echoField}`, `打开修改视图并核对[${echoField}]的回显值[${value}]`, `[${echoField}]回显值为[${value}]，与当前记录展示一致。`, 'P0');
   }
   if (coverageKey === 'update.no_safe_sample') return simple('修改安全样例前置', '确认是否存在只读安全样例及独立修改入口，不点击任意行内操作', '缺少安全样例时保留待复核原因，不执行修改。');
-  if (coverageKey === 'create.cancel' || coverageKey === 'update.cancel') return simple(`${coverageKey.startsWith('create') ? '新增' : '修改'}取消`, '打开表单后使用取消或关闭控件，不执行保存', '表单关闭后不产生业务数据变更。');
+  if (coverageKey === 'create.cancel' || coverageKey === 'update.cancel') return simple(`${coverageKey.startsWith('create') ? '新增' : '修改'}取消`, '打开表单后使用取消或关闭按钮，不执行保存', '表单关闭后不产生业务数据变更。');
   if (coverageKey === 'create.uniqueness') return simple('新增唯一性', '使用页面已采集字段准备可能重复的输入条件，不提交数据', '系统对重复数据的规则或提示可观察。');
   if (coverageKey === 'create.permission' || coverageKey === 'update.permission') return simple('表单操作权限', '以无操作权限角色查看对应表单入口', '系统限制操作或展示明确权限提示。');
   if (coverageKey === 'create.server_rule') return simple('服务端规则', '查看表单提交前可见的规则提示和校验信息，不执行提交', '已采集的服务端或业务规则提示可追溯。');
   if (coverageKey === 'update.concurrency') return simple('修改并发控制', '查看页面展示的版本、锁定或并发提示信息，不提交修改', '并发控制条件或待复核原因清晰可见。');
   if (coverageKey === 'update.constraints') return simple('修改字段约束', '查看修改表单中已采集字段的格式、范围或枚举约束', '字段约束与页面采集结果一致。');
-  if (coverageKey === 'update.readonly') return simple('修改只读字段', '查看修改表单中不可编辑字段的控件状态', '只读字段不可编辑或有明确提示。');
+  if (coverageKey === 'update.readonly') return simple('修改只读字段', '查看修改表单中不可编辑字段的按钮状态', '只读字段不可编辑或有明确提示。');
   if (coverageKey === 'create.required' || coverageKey === 'update.required') {
     const kind = coverageKey.startsWith('create') ? 'create' : 'update';
     const submit = actionText(evidence, kind, '保存');
-    return simple('表单必填校验', `保持[${fieldName}]为空并点击[${submit}]控件提交`, '必填字段展示明确校验提示。');
+    return simple('表单必填校验', `保持[${fieldName}]为空并点击[${submit}]按钮提交`, '必填字段展示明确校验提示。');
   }
   if (coverageKey === 'create.format') return simple('表单格式校验', '对页面带格式约束的字段输入不符合约束的值', '字段展示格式校验提示。');
   if (coverageKey === 'create.length') return simple('表单长度校验', '对页面带长度约束的字段输入边界长度值', '字段长度限制按页面定义生效。');
@@ -513,7 +513,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const action = kind === 'create' ? '新增' : '修改';
     if (rule === 'required') {
       const submit = actionText(evidence, kind === 'create' ? 'create' : 'update', '保存');
-      return simple(`${action}必填-${fieldName}`, `保持[${fieldName}]为空并点击[${submit}]控件提交`, `[${fieldName}] 展示必填校验提示。`, 'P0');
+      return simple(`${action}必填-${fieldName}`, `保持[${fieldName}]为空并点击[${submit}]按钮提交`, `[${fieldName}] 展示必填校验提示。`, 'P0');
     }
     if (rule === 'pattern') return simple(`${action}格式-${fieldName}`, `在 [${fieldName}] 输入不符合 ${fieldConstraint(field)} 的值并查看校验提示`, `[${fieldName}] 按 ${fieldConstraint(field)} 展示校验提示。`);
     if (rule === 'length' || rule === 'range') return simple(`${action}${rule === 'length' ? '长度' : '范围'}-${fieldName}`, `在 [${fieldName}] 输入 ${fieldConstraint(field)} 的边界值并查看校验提示`, `[${fieldName}] 的 ${fieldConstraint(field)} 生效。`);
@@ -528,11 +528,11 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   // 自相矛盾的「标记为待人工复核」畸形文案。实测真实系统必现。
   if (coverageKey === 'create.entry') {
     const submit = actionText(evidence, 'create', '保存');
-    return simple('新增入口', `打开新增视图，查看表单字段与操作控件（保存控件：[${submit}]），不提交数据`, '新增表单可打开，字段与操作控件结构可读取。', 'P0');
+    return simple('新增入口', `打开新增视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不提交数据`, '新增表单可打开，字段与操作按钮结构可读取。', 'P0');
   }
   if (coverageKey === 'update.entry') {
     const submit = actionText(evidence, 'update', '保存');
-    return simple('修改入口', `在安全样例条件下打开修改视图，查看表单字段与操作控件（保存控件：[${submit}]），不执行保存`, '修改表单可打开，字段与操作控件结构可读取。', 'P0');
+    return simple('修改入口', `在安全样例条件下打开修改视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不执行保存`, '修改表单可打开，字段与操作按钮结构可读取。', 'P0');
   }
   if (coverageKey === 'detail.entry') {
     return simple('详情入口', '打开只读详情视图，查看字段展示与返回入口', '详情字段与页面展示一致，可返回列表页面。', 'P0');
@@ -540,8 +540,8 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey === 'import.file_type') {
     return simple('导入文件类型', '查看导入入口的文件类型要求与模板说明，不上传文件', '导入文件类型限制清晰可见。');
   }
-  if (coverageKey.endsWith('.confirm') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除确认提示', '在不执行删除的前提下，查看删除确认弹窗和确认控件', '确认弹窗展示影响范围，且本次不执行确认。');
-  if (coverageKey.endsWith('.cancel') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除取消', '在不执行删除的前提下，查看删除确认弹窗的取消控件', '取消控件可见，取消后不产生数据变更。');
+  if (coverageKey.endsWith('.confirm') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除确认提示', '在不执行删除的前提下，查看删除确认弹窗和确认按钮', '确认弹窗展示影响范围，且本次不执行确认。');
+  if (coverageKey.endsWith('.cancel') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除取消', '在不执行删除的前提下，查看删除确认弹窗的取消按钮', '取消按钮可见，取消后不产生数据变更。');
   if (coverageKey.includes('.relation')) return simple('删除关联限制', '查看删除前的关联数据提示或限制说明，不执行删除', '关联限制和待复核条件清晰可见。');
   if (coverageKey.includes('.soft_delete')) return simple('删除保留策略', '查看页面或结构化证据中的软删除/保留说明，不执行删除', '删除后的保留策略或待复核原因可追溯。');
   if (coverageKey.endsWith('.permission') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除权限', '以无删除权限角色查看删除入口', '系统限制删除操作或展示明确权限提示。');
@@ -589,7 +589,7 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
   const updateEchoReview = coverageKey.startsWith('update.echo.')
     && !isObserved(coverageKey, profile, evidence);
   const reason = dialogReview
-    ? `已观察到删除弹窗，但未观察到${coverageKey.endsWith('.confirm') ? '确认' : '取消'}控件`
+    ? `已观察到删除弹窗，但未观察到${coverageKey.endsWith('.confirm') ? '确认' : '取消'}按钮`
     : updateEchoReview
       ? `未观察到字段【${coverageKey.slice('update.echo.'.length)}】的具体回显值`
     : reviewReason(evidence, `未观察到 ${coverageKey} 所需的安全页面或设计证据`);

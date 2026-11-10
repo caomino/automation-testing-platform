@@ -107,8 +107,8 @@ describe('T1-03：预期结果句末不带句号', () => {
     const candidates = generateActionScenarios(profile('F_LIST', '列表展示', 'list'), listEvidence(), ctx);
     const pagination = candidates.find((candidate) => candidate.coverageKey === 'list.pagination');
     expect(pagination).toBeDefined();
-    // 模板原文为「分页控件可用，列表按页展示数据。」⇒ 只去句末句号，句中逗号保留
-    expect(pagination!.expected).toBe('分页控件可用，列表按页展示数据');
+    // 模板原文为「分页按钮可用，列表按页展示数据。」⇒ 只去句末句号，句中逗号保留
+    expect(pagination!.expected).toBe('分页按钮可用，列表按页展示数据');
   });
 
   it('列表默认展示：句末句号去掉，句中顿号与逗号不受影响', () => {
