@@ -11,7 +11,8 @@ import {
   type StructuralEvidence,
 } from './coverageApplicability';
 // ⚠ 批7（T7-03）：占位符残留判定（形态谓词单一真源在 companyStyle）。
-import { hasPlaceholderResidue } from './companyStyle';
+// ⚠ 批8（D-06b）：尾随装饰标点的**类**判据同样住在 companyStyle（文案形态单一真源）。
+import { hasPlaceholderResidue, stripTrailingPunctuation } from './companyStyle';
 
 export interface ActionScenarioContext {
   featureName: string;
@@ -358,6 +359,29 @@ function styleText(text: string): string {
 }
 
 /**
+ * **展示名**：证据派生的实体名（字段名 / 列名 / 控件名 …）进文案前的形态归一。
+ *
+ * ⚠ 批8（D-06b）：采集侧常把页面 label 原文照抄（`流程名称:` / `项目名称：`），
+ *   直接进文案就像语法错误（金标准里字段名**不带尾随标点**：`【院区/科室】` / `【名称】`）。
+ *   ⇒ 展示前去掉**尾随**装饰标点（Unicode `Po` / `Pd` 类，见 companyStyle.stripTrailingPunctuation）。
+ *   · 只去**尾随**一段 ⇒ `院区/科室` 的中间斜杠原样保留（语义分隔符）；
+ *   · 纯标点的名字**不被清空**（清空 = 名字消失 = 假内容）。
+ *
+ * ⚠ **只用于展示**：覆盖键（`query.field.<名>`）的拼装、键与证据的匹配一律仍用**原始名** ——
+ *   键本身就是拿原始名拼的，改了就对不上（会误判「字段没采到」）。
+ *
+ * @param raw 原始名（可为空）
+ */
+function displayName(raw: string | undefined): string {
+  return stripTrailingPunctuation(String(raw ?? ''));
+}
+
+/** 展示名列表：逐个归一，并丢掉归一后为空的空名。 */
+function displayNames(names: readonly (string | undefined)[]): string[] {
+  return names.map((name) => displayName(name)).filter((name) => name.length > 0);
+}
+
+/**
  * 去掉预期结果**句末**的句号（金标准口径）。
  *
  * 判据来源：公司金标准《区域影像测试用例.xls》实解析 —— 887 条预期结果**句末无句号**
@@ -381,7 +405,7 @@ function stripTrailingPeriod(text: string): string {
  * @param kind 动作类别
  */
 function observedActionText(evidence: FeatureEvidence | undefined, kind: ActionKind): string {
-  return evidence?.actionEntries.find((entry) => entry.actionKind === kind && entry.observed)?.text ?? '';
+  return displayName(evidence?.actionEntries.find((entry) => entry.actionKind === kind && entry.observed)?.text ?? '');
 }
 
 /**
@@ -488,14 +512,17 @@ export function composeOperation(pageLabel: string, action: string): string {
  *
  * 优先用**族成员携带**的清单（= 已观测到的实体名，折叠不丢信息）；
  * 成员未携带时按表格证据补齐（历史证据只带 `list.display` 的情形）。
+ *
+ * ⚠ 批8（D-06b）：这里的清单**只用于展示** ⇒ 逐个去掉尾随装饰标点
+ *   （`流程名称:` → `流程名称`）；族成员本身仍保留原始名（键与证据匹配要用原始名）。
  */
 function familyLabels(family: CoverageKeyFamily | undefined, evidence: FeatureEvidence | undefined): string[] {
-  if (family && family.labels.length > 0) return family.labels;
+  if (family && family.labels.length > 0) return displayNames(family.labels);
   const table = evidence?.tables?.[0];
   if (!table) return [];
-  if (family?.familyId === 'list.sort') return table.sortableColumns ?? [];
-  if (family?.familyId === 'list.search') return table.filterFields ?? [];
-  return table.columns ?? [];
+  if (family?.familyId === 'list.sort') return displayNames(table.sortableColumns ?? []);
+  if (family?.familyId === 'list.search') return displayNames(table.filterFields ?? []);
+  return displayNames(table.columns ?? []);
 }
 
 /**
@@ -566,12 +593,17 @@ function resultAreaWord(evidence: FeatureEvidence | undefined): string {
 function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidence | undefined): QueryVariantDraft[] {
   const fields = namedEvidenceFields(evidence);
   // 字段名清单：优先用族内成员携带的（= 已观测到的），否则取证据里的具名控件。
-  const labels = family.labels.length > 0 ? family.labels : fields.map((field) => field.name);
+  // ⚠ 批8（D-06b）：展示前去掉**尾随**装饰标点（`流程名称:` → `流程名称`）。
+  const labels = displayNames(family.labels.length > 0 ? family.labels : fields.map((field) => field.name));
   // 可枚举控件（带可选项）⇒ 支撑「随机取一条」。
   const enumField = fields.find((field) => (field.options?.length ?? 0) > 0);
   // 可录入控件（无枚举项、非只读、非禁用）⇒ 支撑「录入值」。
   const inputField = fields.find((field) => (field.options?.length ?? 0) === 0
     && field.readonly !== true && field.disabled !== true);
+  // ⚠ 批8（D-06b）：**展示名**为空（原始名是纯标点）⇒ 该控件没法在文案里被指名
+  //   ⇒ 对应变体**不产出**（诚实降级，不写出空括号 `【】` 这种没法执行的文案）。
+  const enumName = displayName(enumField?.name);
+  const inputName = displayName(inputField?.name);
   // 列表数据 ⇒ 支撑「用已有数据反查」。
   const hasListData = (evidence?.tables?.[0]?.rowCount ?? 0) > 0;
   const area = resultAreaWord(evidence);
@@ -579,10 +611,10 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
   const prefix = family.familyId === 'list.query' ? '列表内查询' : '查询';
   const variants: QueryVariantDraft[] = [];
 
-  if (enumField) {
-    const action = inputField && inputField.name !== enumField.name
-      ? `随机在【${enumField.name}】下拉框选择一条数据，并录入【${inputField.name}】等有效查询条件，执行查询`
-      : `随机在【${enumField.name}】下拉框选择一条数据，执行查询`;
+  if (enumField && enumName) {
+    const action = inputField && inputName && inputName !== enumName
+      ? `随机在【${enumName}】下拉框选择一条数据，并录入【${inputName}】等有效查询条件，执行查询`
+      : `随机在【${enumName}】下拉框选择一条数据，执行查询`;
     variants.push({
       variantId: QUERY_VARIANT_RANDOM,
       scenarioName: `${prefix}-随机条件`,
@@ -592,21 +624,21 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
     });
   }
 
-  if (hasListData && inputField) {
+  if (hasListData && inputField && inputName) {
     variants.push({
       variantId: QUERY_VARIANT_EXISTING,
       scenarioName: `${prefix}-已有数据`,
-      action: `从列表数据中选择一条已存在的【${inputField.name}】值，在【${inputField.name}】查询条件中录入该值并执行查询`,
+      action: `从列表数据中选择一条已存在的【${inputName}】值，在【${inputName}】查询条件中录入该值并执行查询`,
       expected: `查询成功，${area}显示匹配的数据`,
       priority: 'P0',
     });
   }
 
-  if (inputField) {
+  if (inputField && inputName) {
     variants.push({
       variantId: QUERY_VARIANT_ABSENT,
       scenarioName: `${prefix}-无匹配数据`,
-      action: `在【${inputField.name}】查询条件中录入系统中不存在的值，执行查询`,
+      action: `在【${inputName}】查询条件中录入系统中不存在的值，执行查询`,
       expected: `查询成功，${area}显示为空`,
       priority: 'P0',
     });
@@ -640,11 +672,13 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
  *   实库 1677 行里有 384 行含这类占位符（22.9%），这样的步骤**没法执行**。
  *   ⇒ 拿不到名字时改用通用措辞（页面带该约束的字段），**绝不写占位符**。
  *
+ * ⚠ 批8（D-06b）：名字进文案前去掉**尾随**装饰标点（`流程名称:` → `流程名称`）。
+ *
  * @param name 实体名（可为空）
  * @param fallback 名字未知时的通用措辞（零系统指纹）
  */
 function entityRef(name: string | undefined, fallback: string): string {
-  const trimmed = String(name ?? '').trim();
+  const trimmed = displayName(name);
   return trimmed ? `[${trimmed}]` : fallback;
 }
 
@@ -667,9 +701,11 @@ function pageLabel(ctx: ActionScenarioContext): string {
 function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined, family?: CoverageKeyFamily): RenderedScenario {
   const field = fieldForKey(coverageKey, evidence);
   // ⚠ 批7（T7-03）：**不写「页面字段」占位** —— 字段名未知时改用通用措辞。
-  const fieldName = field?.name ?? '';
-  const listColumn = coverageKey.startsWith('list.column.') ? coverageKey.slice('list.column.'.length) : '';
-  const sortColumn = coverageKey.startsWith('list.sort.') ? coverageKey.slice('list.sort.'.length) : '';
+  // ⚠ 批8（D-06b）：字段名进文案前去掉**尾随**装饰标点（`流程名称:` → `流程名称`）；
+  //   ⚠ 覆盖键与证据的匹配仍用**原始名**（`fieldForKey` 不受影响）。
+  const fieldName = displayName(field?.name);
+  const listColumn = coverageKey.startsWith('list.column.') ? displayName(coverageKey.slice('list.column.'.length)) : '';
+  const sortColumn = coverageKey.startsWith('list.sort.') ? displayName(coverageKey.slice('list.sort.'.length)) : '';
   const simple = (scenarioName: string, action: string, observation: string, priority: ScenarioCandidate['priority'] = 'P1'): RenderedScenario => ({
     scenarioName,
     priority,
@@ -689,7 +725,9 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (api && coverageKey.startsWith('api.body.field.')) {
     const name = coverageKey.slice('api.body.field.'.length);
     const bodyField = evidence?.fields.find((item) => item.name === name);
-    return simple(`请求体字段-${name}`, `在请求体中设置 [${name}]，验证 ${fieldConstraint(bodyField)} 对应的边界或非法输入`, `请求体字段 [${name}] 按 ${fieldConstraint(bodyField)} 得到明确校验结果。`);
+    // ⚠ 批8（D-06b）：请求体字段名来自**证据字段** ⇒ 展示前归一（匹配仍用原始名 `name`）。
+    const shown = displayName(name);
+    return simple(`请求体字段-${shown}`, `在请求体中设置 [${shown}]，验证 ${fieldConstraint(bodyField)} 对应的边界或非法输入`, `请求体字段 [${shown}] 按 ${fieldConstraint(bodyField)} 得到明确校验结果。`);
   }
   if (api && coverageKey.startsWith('api.response.')) {
     const status = coverageKey.slice('api.response.'.length);
@@ -705,21 +743,28 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   const workflow = evidence?.structuredDesign?.workflow;
   const transitionId = coverageKey.split('.')[2];
   const transition = workflow?.transitions.find((item) => item.id === transitionId);
-  if (workflow && coverageKey.startsWith('workflow.transition.') && transition) return simple(`流程转换-${transition.action}`, `由 [${transition.from}] 状态执行 [${transition.action}]，不实际提交状态变更，核对目标状态 [${transition.to}]`, `转换 [${transition.action}] 的来源状态为 [${transition.from}]，目标状态为 [${transition.to}]。`, 'P0');
+  // ⚠ 批8（D-06b）：工作流的状态 / 动作名同样走展示归一（尾随装饰标点）。
+  const wfFrom = displayName(transition?.from);
+  const wfTo = displayName(transition?.to);
+  const wfAction = displayName(transition?.action);
+  if (workflow && coverageKey.startsWith('workflow.transition.') && transition) return simple(`流程转换-${wfAction}`, `由 [${wfFrom}] 状态执行 [${wfAction}]，不实际提交状态变更，核对目标状态 [${wfTo}]`, `转换 [${wfAction}] 的来源状态为 [${wfFrom}]，目标状态为 [${wfTo}]。`, 'P0');
   if (workflow && coverageKey.startsWith('workflow.role.') && transition) {
-    const role = coverageKey.split('.')[3];
-    const allowed = transition.actorRoles.includes(role);
-    return simple(`流程角色-${role}`, `以 [${role}] 角色在 [${transition.from}] 状态查看 [${transition.action}] 入口`, allowed ? `[${role}] 属于允许角色，可执行 [${transition.action}] 并迁移到 [${transition.to}]。` : `[${role}] 不属于允许角色，系统应拒绝 [${transition.action}]，状态保持 [${transition.from}]。`);
+    // ⚠ 角色名**原始值**用于与设计稿的 allowed 列表比对（匹配语义）；
+    //   展示时才归一（`role` 只进文案）。
+    const rawRole = coverageKey.split('.')[3];
+    const role = displayName(rawRole);
+    const allowed = transition.actorRoles.includes(rawRole);
+    return simple(`流程角色-${role}`, `以 [${role}] 角色在 [${wfFrom}] 状态查看 [${wfAction}] 入口`, allowed ? `[${role}] 属于允许角色，可执行 [${wfAction}] 并迁移到 [${wfTo}]。` : `[${role}] 不属于允许角色，系统应拒绝 [${wfAction}]，状态保持 [${wfFrom}]。`);
   }
   if (workflow && coverageKey.startsWith('workflow.precondition.') && transition) {
     const index = Number(coverageKey.split('.')[3]);
     const condition = transition.preconditions[index];
-    return simple('流程前置条件', `在 [${transition.from}] 状态核对执行 [${transition.action}] 前置条件：${condition ?? '未声明'}`, `仅满足“${condition ?? '未声明'}”时允许执行 [${transition.action}]。`);
+    return simple('流程前置条件', `在 [${wfFrom}] 状态核对执行 [${wfAction}] 前置条件：${condition ?? '未声明'}`, `仅满足“${condition ?? '未声明'}”时允许执行 [${wfAction}]。`);
   }
   if (workflow && coverageKey.startsWith('workflow.postcondition.') && transition) {
     const index = Number(coverageKey.split('.')[3]);
     const condition = transition.postconditions[index];
-    return simple('流程后置条件', `查看 [${transition.action}] 从 [${transition.from}] 到 [${transition.to}] 后的后置条件：${condition ?? '未声明'}`, `转换完成后满足“${condition ?? '未声明'}”，状态为 [${transition.to}]。`);
+    return simple('流程后置条件', `查看 [${wfAction}] 从 [${wfFrom}] 到 [${wfTo}] 后的后置条件：${condition ?? '未声明'}`, `转换完成后满足“${condition ?? '未声明'}”，状态为 [${wfTo}]。`);
   }
 
   // 列表列名清单（用于把「列表展示 / 表头」的文案写成**真实列名**，
@@ -787,16 +832,19 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (listColumn) return simple(`列表列展示-${listColumn}`, `查看表格列 [${listColumn}] 的列标题和单元格内容`, `列表展示 [${listColumn}] 列，内容可读取。`);
   if (sortColumn) return simple(`列表列排序-${sortColumn}`, `查看 [${sortColumn}] 列的排序按钮并触发排序展示`, `[${sortColumn}] 列的排序状态和结果可观察。`);
   if (coverageKey.startsWith('list.search.')) {
-    const searchField = coverageKey.slice('list.search.'.length);
+    const searchField = displayName(coverageKey.slice('list.search.'.length));
     return simple(`列表筛选-${searchField}`, `在 [${searchField}] 筛选按钮输入页面允许的查询条件并查看列表`, `[${searchField}] 筛选条件被应用，列表结果可读取。`);
   }
 
-  if (coverageKey.startsWith('query.field.')) return simple(`查询条件-${coverageKey.slice('query.field.'.length)}`, `在 [${coverageKey.slice('query.field.'.length)}] 输入页面允许的有效查询条件并执行查询`, '查询结果与该查询条件匹配。');
+  if (coverageKey.startsWith('query.field.')) {
+    const queryField = displayName(coverageKey.slice('query.field.'.length));
+    return simple(`查询条件-${queryField}`, `在 [${queryField}] 输入页面允许的有效查询条件并执行查询`, '查询结果与该查询条件匹配。');
+  }
   // ⚠ 批3（T3-03）兜底：查询族键（`query.fields` / `list.query`）正常路径下会展开成
   //   业务动作变体（见 queryFamilyVariants），只有**证据不足以展开任何变体**时
   //   才会落到这里 ⇒ 产出一条通用查询步（诚实降级，不臆造具体动作与数据）。
   if (coverageKey === 'query.fields' || coverageKey === 'list.query') {
-    const namedField = namedEvidenceFields(evidence)[0]?.name;
+    const namedField = displayName(namedEvidenceFields(evidence)[0]?.name);
     const area = resultAreaWord(evidence);
     return simple(
       '查询条件',
@@ -808,7 +856,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     );
   }
   if (coverageKey === 'query.clear') {
-    const queryField = evidence?.fields[0]?.name;
+    const queryField = displayName(evidence?.fields[0]?.name);
     const clearControl = observedActionText(evidence, 'query');
     // ⚠ 批5（T5-05）：证据里没有查询入口文本 ⇒ **不虚构按钮名**，改用动作类别措辞。
     return simple(
@@ -830,7 +878,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   // 但若渲染侧缺分支就会掉进末尾「证据缺失」兜底 → 产出「标记为待人工复核」的畸形文案，
   // 与 evidenceLevel='observed' 自相矛盾（实测真实系统必现）。
   if (coverageKey === 'query.entry') {
-    const namedField = evidence?.fields.find((field) => field.name && field.name.trim().length > 0)?.name;
+    const namedField = displayName(evidence?.fields.find((field) => field.name && field.name.trim().length > 0)?.name);
     const queryControl = observedActionText(evidence, 'query');
     // ⚠ 批5（T5-05）：无证据支撑的按钮名一律不写（改用动作类别措辞）。
     return simple(
@@ -851,7 +899,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey === 'update.ready') return simple('修改表单准备', '在安全样例条件下打开修改视图并查看表单字段', '修改表单结构可读取，未执行保存。', 'P0');
   if (coverageKey === 'update.echo') return simple('修改数据回显', '打开修改视图并查看已采集字段的回显值', `[${ctx.testPoint}] 字段回显与当前记录展示一致。`, 'P0');
   if (coverageKey.startsWith('update.echo.')) {
-    const echoField = coverageKey.slice('update.echo.'.length);
+    const echoField = displayName(coverageKey.slice('update.echo.'.length));
     // ⚠ 批7（T7-03）：**回显值没采到就不写值** —— 旧实现写死「未采集」，
     //   那三个字会**直接进入交付文案**（实测存在「回显值[未采集]」这种没法执行的用例）。
     const rawValue = fieldForKey(coverageKey, evidence)?.defaultValue;
@@ -990,7 +1038,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
 
   if (coverageKey.endsWith('.entry')) {
     const kind = coverageKey.slice(0, -'.entry'.length);
-    const entry = evidence?.actionEntries.find((item) => item.observed && item.actionKind === kind)?.text;
+    const entry = displayName(evidence?.actionEntries.find((item) => item.observed && item.actionKind === kind)?.text);
     if (entry) return simple(`${entry}入口`, `查看[${entry}]入口及其影响范围，不执行写入操作`, `[${entry}]入口可见，操作范围与当前功能证据一致。`, 'P0');
   }
 
@@ -1007,8 +1055,8 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey === 'auth.deny' || coverageKey === 'permission.deny') return simple('角色拒绝', '以无权限角色访问对应入口', '系统拒绝访问或展示明确权限提示。');
   if (coverageKey === 'workflow.entry') return simple('流程入口', '查看流程状态和可执行转换入口，不执行状态变更', '流程入口和当前状态可读取。', 'P0');
   if (coverageKey === 'workflow.transition') return simple('流程状态转换', '查看流程转换入口及前后置条件说明，不执行转换', '转换条件和结果可追溯。');
-  if (coverageKey.startsWith('workflow.transition.')) return simple(`流程转换-${coverageKey.slice('workflow.transition.'.length)}`, `查看状态转换 [${coverageKey.slice('workflow.transition.'.length)}] 的角色、前后置条件和入口`, `状态转换 ${coverageKey.slice('workflow.transition.'.length)} 的状态条件可追溯。`);
-  if (coverageKey.startsWith('workflow.role.')) return simple(`流程角色-${coverageKey.slice('workflow.role.'.length)}`, `查看角色 [${coverageKey.slice('workflow.role.'.length)}] 对流程操作的许可范围`, '角色许可或拒绝规则可追溯。');
+  if (coverageKey.startsWith('workflow.transition.')) { const transitionId = displayName(coverageKey.slice('workflow.transition.'.length)); return simple(`流程转换-${transitionId}`, `查看状态转换 [${transitionId}] 的角色、前后置条件和入口`, `状态转换 ${transitionId} 的状态条件可追溯。`); }
+  if (coverageKey.startsWith('workflow.role.')) { const role = displayName(coverageKey.slice('workflow.role.'.length)); return simple(`流程角色-${role}`, `查看角色 [${role}] 对流程操作的许可范围`, '角色许可或拒绝规则可追溯。'); }
   if (coverageKey.startsWith('workflow.precondition.') || coverageKey.startsWith('workflow.postcondition.')) return simple('流程前后置条件', `查看流程转换的${coverageKey.includes('.precondition.') ? '前置' : '后置'}条件证据`, '流程条件与结构化工作流证据一致。');
 
   if (coverageKey.startsWith('api.response.')) return simple(`接口响应-${coverageKey.slice('api.response.'.length)}`, `查看结构化 API 证据中的响应码 ${coverageKey.slice('api.response.'.length)} 和响应结构`, `接口响应码 ${coverageKey.slice('api.response.'.length)} 的响应结构可追溯。`);
@@ -1080,7 +1128,7 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
   const reason = dialogReview
     ? `已观察到删除弹窗，但未观察到${coverageKey.endsWith('.confirm') ? '确认' : '取消'}按钮`
     : updateEchoReview
-      ? `未观察到字段【${coverageKey.slice('update.echo.'.length)}】的具体回显值`
+      ? `未观察到字段【${displayName(coverageKey.slice('update.echo.'.length))}】的具体回显值`
     : reviewReason(evidence, `未观察到 ${coverageKey} 所需的安全页面或设计证据`);
   return {
     coverageKey,

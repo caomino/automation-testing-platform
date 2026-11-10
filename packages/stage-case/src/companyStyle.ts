@@ -38,6 +38,47 @@ export function hasTrailingPeriod(text: string): boolean {
 }
 
 /**
+ * **尾随装饰性标点**类（Unicode General_Category 判据 —— **不是**「具体标点清单」）。
+ *
+ * ## 为什么必须定义成「类」
+ *   金标准实测：字段名一律**不带尾随标点**（`【院区/科室】` / `【名称】`）。
+ *   采集侧却常把页面 label 原文照抄进证据（`流程名称:` / `项目名称：`）
+ *   ⇒ 渲染出的「在【流程名称:】页面…」像一句语法错误。
+ *   若按「本系统出现过的标点」列清单，换个系统（英文 / 德语 / 法语 label）立刻失效
+ *   ⇒ 必须是**跨语言通用**的判据。
+ *
+ * ## 类的定义（Unicode 通用类别，标准自带、不含任何系统信息）
+ *   · `Po`（Other Punctuation，其他标点）：`:` `：` `,` `，` `、` `;` `；` `。` `.` `!` `！` `?` `？` `/` `…`
+ *   · `Pd`（Dash Punctuation，连接标点）：`-` `—` `–`
+ *   任何语言、任何系统的 label 只要以「标点类」收尾都会被覆盖 ⇒ 对任意系统成立（HARD RULE #0）。
+ *
+ * ## 刻意排除（去掉会改语义）
+ *   · `Pe` / `Ps`（闭合 / 开启括号）：`名称（旧）`、`字段[0]` 里的括号是**名字本体**，去掉就变了名字；
+ *   · `Pc`（连接符，如 `_`）：同属名字本体；
+ *   · 名称**中间**的标点：只处理**尾随**一段 —— `院区/科室` 的 `/` 是语义分隔符，必须保留。
+ */
+const TRAILING_DECORATIVE_PUNCTUATION = /[\p{Po}\p{Pd}]+$/u;
+
+/**
+ * 去掉**尾随**装饰性标点（展示用）。
+ *
+ * ⚠ 只处理**尾随**一段；名称中间的标点原样保留（`院区/科室` 不变）。
+ * ⚠ **至少保留一个字符**：纯标点的名字（如 `:`）不会被清空 ——
+ *   清空 = 名字消失 = 产出「没法执行」的假内容（与批7 的占位符口径一致）。
+ * ⚠ 本函数只用于**展示**：覆盖键（`query.field.<名>`）的拼装与证据匹配仍须用**原始名**，
+ *   否则键与证据对不上（键本身就是拿原始名拼的）。
+ *
+ * @param name 原始名（可为空）
+ * @returns 去掉尾随装饰标点后的展示名
+ */
+export function stripTrailingPunctuation(name: string): string {
+  const trimmed = String(name ?? '').trim();
+  if (!trimmed) return '';
+  const stripped = trimmed.replace(TRAILING_DECORATIVE_PUNCTUATION, '').trim();
+  return stripped.length > 0 ? stripped : trimmed;
+}
+
+/**
  * 机械序号前缀（如 `1.` / `2、`）—— 金标准口径：887 条实测 0 条带序号前缀。
  *
  * ⚠ 只匹配**行首**序号（中段出现的数字不算，如「含 3 个字段」）。
