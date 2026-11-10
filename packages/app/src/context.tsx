@@ -8,6 +8,7 @@ import { mergeDeliveryEdited } from "./services/caseDelivery";
 import type { DeliveryEditedFlags } from "./services/caseDelivery";
 import * as dataApi from "./services/dataApi";
 import type { CaseRow, CaseSheet, DesignSource, FeatureEvidence, FeatureProfile, FeatureProvenance, FeatureRow, QualityGateIssue, CaseGenerationContext } from '@test-platform/contracts';
+import type { GenerationRecord } from './screens/uncoveredFeatures';
 
 // ===== 类型定义 =====
 
@@ -406,7 +407,8 @@ export interface AppState {
   featureDesignSources: string[];
   caseQualityGateIssues: QualityGateIssue[];
   /** 生成批次元数据列表（spec §6.5 / §17.7：每组用例可追溯其生成来源 batchId/mode/aiConfigId） */
-  caseGenerations: CaseGenerationContext[];
+  /** 生成批次元数据列表（spec §6.5 / §17.7）+ **功能点级明细**（批7 T7-02：未覆盖功能点可见） */
+  caseGenerations: GenerationRecord[];
 }
 
 // ===== Actions =====
@@ -495,7 +497,7 @@ export type Action =
   | { type: "PIPELINE_SET_FEATURE_EVIDENCE"; evidence: Record<string, FeatureEvidence> }
   | { type: "PIPELINE_SET_FEATURE_ARTIFACT_META"; provenance: FeatureProvenance[]; designSources: string[] }
   | { type: "PIPELINE_UPDATE_CASE"; rows: CaseRowView[]; groups: CaseGroupView[]; meta: MetaHeader; workbook?: CaseSheet[]; issues?: QualityGateIssue[] }
-  | { type: "PIPELINE_SET_CASE_GENERATIONS"; generations: CaseGenerationContext[] }
+  | { type: "PIPELINE_SET_CASE_GENERATIONS"; generations: GenerationRecord[] }
   | { type: "PIPELINE_SET_CASE_QUALITY_ISSUES"; issues: QualityGateIssue[] }
   | { type: "PIPELINE_UPDATE_MODULE_TREE"; nodes: ModuleNodeView[] }
   | { type: "PIPELINE_UPDATE_DEFECT"; rows: DefectRowView[] }
@@ -1544,7 +1546,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           dispatch({ type: "CASE_UPDATE_META", patch: meta as Partial<MetaHeader> });
         }
         if (gens && Array.isArray(gens)) {
-          dispatch({ type: "PIPELINE_SET_CASE_GENERATIONS", generations: gens as CaseGenerationContext[] });
+          dispatch({ type: "PIPELINE_SET_CASE_GENERATIONS", generations: gens as GenerationRecord[] });
           // ⚠ 2026-10-30：把**最近一批**的功能点处理结果明细恢复成「阻塞问题」，
           //   这样刷新页面后仍能看到失败原因（旧实现只在 HTTP 响应里活一次）。
           const latest = (gens as Array<CaseGenerationContext & { featureResults?: unknown[] }>)[0];
@@ -1921,7 +1923,7 @@ export function useApp() {
           // ⭐ 无论成败都刷新批次：后端已落库该批次，页面批次记录必须与 API 一致。
           const gens = await dataApi.getCaseGenerations(identity.projectId, identity.systemId).catch(() => null);
           if (gens && Array.isArray(gens) && isActiveSystem(identity)) {
-            dispatch({ type: "PIPELINE_SET_CASE_GENERATIONS", generations: gens as CaseGenerationContext[] });
+            dispatch({ type: "PIPELINE_SET_CASE_GENERATIONS", generations: gens as GenerationRecord[] });
           }
         }
         dispatch({ type: "ADD_ACTIVITY", item: { id: "p-" + Date.now(), time: new Date().toLocaleTimeString(), text: `用例生成` } });

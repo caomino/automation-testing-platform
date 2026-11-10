@@ -6,6 +6,7 @@ import { buildCaseInput } from "../services/pipeline";
 import { resolveScreenshotRows } from "../services/caseScreenshot";
 import { DEFAULT_CONCLUSION_RULE } from "../services/caseDelivery";
 import { aggregateBlockingReasons, summarizeBlockingReasons } from "./blockingSummary";
+import { summarizeUncoveredFeatures, summarizeUncoveredText } from "./uncoveredFeatures";
 import type { CaseGroupView, CaseStepView } from "../context";
 
 const COL_WIDTHS = [9, 22, 5, 22, 22, 6, 6, 4, 4];
@@ -292,6 +293,15 @@ export function Case() {
       .filter((key) => requiredCoverageKeys.size === 0 || requiredCoverageKeys.has(key)),
   ), [caseGroups, requiredCoverageKeys]);
   const needsReviewCount = useMemo(() => caseGroups.filter((group) => group.needsReview).length, [caseGroups]);
+  // ⚠ 2026-11-12 批7（T7-02）：**功能点级未覆盖可见**。
+  //   真实事故：功能点表 10 条、实际有用例的只有 6 条 —— 另外 4 个功能点**一条用例都没有**，
+  //   而用例表内没有任何「此处应有却为空」的痕迹 ⇒ 用户以为「一切正常」。
+  //   数据来源：批次记录上的**功能点级明细**（后端已透传 `featureResults`，见 case-generation 接口）。
+  //   ⚠ 同一功能点只认**最新批次**的结果；只统计当前功能点表里的功能点（换代后不残留旧代提示）。
+  const uncoveredSummary = useMemo(
+    () => summarizeUncoveredFeatures(caseGenerations, { currentFeatureIds }),
+    [caseGenerations, currentFeatureIds],
+  );
   const blockingMessages = useMemo(() => [
     ...caseQualityGateIssues.filter((issue) => issue.blocking).map((issue) => issue.message),
     ...Object.values(featureEvidence).flatMap((evidence: any) => (evidence?.coverageManifest?.missingKeys ?? []).map((key: string) => `${evidence?.featureId} 缺少已观测覆盖：${key}`)),
@@ -741,6 +751,7 @@ export function Case() {
         </span>
         {requiredCoverageKeys.size > 0 && <Tag tone="info">覆盖 {observedCoverageKeys.size}/{requiredCoverageKeys.size}</Tag>}
         {needsReviewCount > 0 && <Tag tone="warn">待复核 {needsReviewCount}</Tag>}
+        {uncoveredSummary.count > 0 && <Tag tone="warn">未产出用例 {uncoveredSummary.count}</Tag>}
         <span style={{ marginLeft: "auto" }} />
         {caseAiOn && <Tag tone="info">AI 辅助已开启</Tag>}
         {isStaleGeneration && <Tag tone="warn">用例产物已失效 {staleCaseCount}</Tag>}
@@ -773,6 +784,32 @@ export function Case() {
           </div>
           有 {staleCaseCount} 个用例组的编号不在当前功能点表中（功能点已重新生成）。
           请回到「功能点审核」页重新确认功能点，然后点击「全部生成」重新生成用例。
+        </div>
+      )}
+
+      {/* ⚠ 2026-11-12 批7（T7-02）：**功能点级未覆盖的显式提示** ——
+          「有 N 个功能点没产出用例」必须在首屏可见（真实事故：10 个功能点里 4 个一条用例都没有，
+          而用例表内没有任何痕迹 ⇒ 用户以为「全部生成成功」）。逐条明细仍在下方阻塞面板里展开。 */}
+      {uncoveredSummary.count > 0 && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: "10px 12px",
+            borderRadius: 8,
+            border: "1px solid rgba(217, 119, 6, 0.35)",
+            background: "rgba(217, 119, 6, 0.08)",
+            color: "var(--mut, #64748b)",
+            fontSize: 12,
+            lineHeight: 1.7,
+          }}
+        >
+          <div style={{ fontWeight: 600, color: "#b45309", marginBottom: 2 }}>
+            ⚠ {summarizeUncoveredText(uncoveredSummary)}
+          </div>
+          {uncoveredSummary.reasonSummary.length > 0 && (
+            <div>原因摘要：{uncoveredSummary.reasonSummary.join("；")}</div>
+          )}
+          <div>这些功能点不会出现在用例表中 —— 请补齐证据或修正功能点入口后重新生成。</div>
         </div>
       )}
 
