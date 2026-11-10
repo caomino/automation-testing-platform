@@ -140,6 +140,8 @@ export function toCaseView(sheets: CaseSheet[]): { rows: CaseRowView[]; groups: 
           content: r.content,
           moduleName,
           precondition: sheet.meta?.precondition ?? '',
+          // ⛔ 2026-11-10：把**块级**截图占位引用透传到视图模型（此前前端从不读 ⇒ 4 个 sheet 只显示 1 行占位）。
+          screenshotRef: sheet.screenshotRef,
           scenarioId: r.scenarioId,
           scenarioName: r.scenarioName,
           priority: r.priority,

@@ -147,6 +147,15 @@ export interface CaseGroupView {
   content: string;
   moduleName: string;
   precondition: string;
+  /**
+   * 所属用例块（sheet）的软件截图占位引用。
+   *
+   * ⛔ 2026-11-10：前端此前**从不读**后端已写好的 `CaseSheet.screenshotRef`
+   *   ⇒ 库里每个 sheet 各存了一份截图占位，界面却只显示 1 行硬编码占位。
+   *   这里把块级引用透传到视图模型，界面/导出才能**按块**呈现截图位。
+   *   （契约侧 `CaseSheet.screenshotRef` 本就是 @frozen 的可选字段，无需改动。）
+   */
+  screenshotRef?: string;
   scenarioId?: string;
   scenarioName?: string;
   priority?: 'P0' | 'P1' | 'P2';

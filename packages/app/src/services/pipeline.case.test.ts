@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildCaseInput, createPipelineService, toCaseView } from './pipeline';
+import { resolveScreenshotRows } from './caseScreenshot';
 import type { FeatureRowView, MetaHeader } from '../context';
 import type { CaseInput, CaseSheet, FeatureEvidence } from '@test-platform/contracts';
 
@@ -299,5 +300,102 @@ describe('toCaseView — 生成用例元数据', () => {
     expect(result.groups[0].coverageKeys).toEqual(['create.ready']);
     expect(result.groups[0].scenarioId).toBe('HIS_USER_01.create.01');
     expect(result.groups[0].needsReview).toBe(false);
+  });
+});
+
+describe('toCaseView — 块级截图占位透传（2026-11-10）', () => {
+  const sheetMeta = currentCaseWorkbook[0].meta;
+
+  it('每个 sheet 的 screenshotRef 透传到其用例分组（此前前端从不读）', () => {
+    const result = toCaseView([
+      {
+        sheetName: '检查室',
+        meta: sheetMeta,
+        screenshotRef: '检查室-截图占位',
+        rows: [
+          {
+            caseNo: 'HIS_USER_01',
+            content: '新增用户',
+            step: 'Step1',
+            operation: '查看表单',
+            expected: '表单可读',
+            firstResult: '\\',
+            regressionResult: '\\',
+            conclusion: '\\',
+            id: 'row-1',
+            featureId: 'HIS_USER_01',
+            targetTestPoint: '新增用户',
+          },
+        ],
+      },
+      {
+        sheetName: '排班',
+        meta: sheetMeta,
+        screenshotRef: '排班-截图占位',
+        rows: [
+          {
+            caseNo: 'HIS_USER_02',
+            content: '排班新增',
+            step: 'Step1',
+            operation: '打开排班',
+            expected: '排班可读',
+            firstResult: '\\',
+            regressionResult: '\\',
+            conclusion: '\\',
+            id: 'row-2',
+            featureId: 'HIS_USER_02',
+            targetTestPoint: '排班新增',
+          },
+        ],
+      },
+    ]);
+
+    const byCaseNo = new Map(result.groups.map((g) => [g.caseNo, g]));
+    expect(byCaseNo.get('HIS_USER_01')?.screenshotRef).toBe('检查室-截图占位');
+    expect(byCaseNo.get('HIS_USER_02')?.screenshotRef).toBe('排班-截图占位');
+  });
+
+  it('sheet 没有 screenshotRef 时视图里为 undefined（不臆造占位）', () => {
+    const result = toCaseView([
+      {
+        sheetName: '检查室',
+        meta: sheetMeta,
+        rows: [
+          {
+            caseNo: 'HIS_USER_01',
+            content: '新增用户',
+            step: 'Step1',
+            operation: '查看表单',
+            expected: '表单可读',
+            firstResult: '\\',
+            regressionResult: '\\',
+            conclusion: '\\',
+            id: 'row-1',
+            featureId: 'HIS_USER_01',
+            targetTestPoint: '新增用户',
+          },
+        ],
+      },
+    ]);
+    expect(result.groups[0].screenshotRef).toBeUndefined();
+  });
+});
+
+describe('resolveScreenshotRows — 截图占位文案解析（2026-11-10）', () => {
+  it('缺省时返回金标准默认两行', () => {
+    expect(resolveScreenshotRows(undefined)).toEqual(['软件截图', '[请在此处粘贴截图]']);
+    expect(resolveScreenshotRows('')).toEqual(['软件截图', '[请在此处粘贴截图]']);
+    expect(resolveScreenshotRows('   ')).toEqual(['软件截图', '[请在此处粘贴截图]']);
+  });
+
+  it('多行引用取前两行（后端写入形态：软件截图\\n[请在此处粘贴截图]）', () => {
+    expect(resolveScreenshotRows('软件截图\n[请在此处粘贴截图]')).toEqual([
+      '软件截图',
+      '[请在此处粘贴截图]',
+    ]);
+  });
+
+  it('单行引用补默认占位行', () => {
+    expect(resolveScreenshotRows('自定义截图位')).toEqual(['自定义截图位', '[请在此处粘贴截图]']);
   });
 });
