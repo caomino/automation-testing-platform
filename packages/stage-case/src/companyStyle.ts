@@ -47,12 +47,41 @@ export function hasMechanicalNumberPrefix(text: string): boolean {
 }
 
 /**
- * 占位符残留：未替换的模板记号或空实体括号（`【】` / `[]` / `{{…}}` / `${…}`）。
+ * 平台自己的「**未知值**」记号（封闭清单）。
  *
- * ⚠ 全部是**结构性**记号，不含中文词表 —— 避免「按词查残留」的打地鼠式维护。
+ * ⚠ 这不是「UI 控件中文文案清单」，而是**平台渲染层在拿不到事实时写下的记号** ——
+ *   它由本仓库的渲染代码产生，与任何具体系统无关（HARD RULE #0）。
+ * ⚠ 命中即视为「占位符残留」：交付文案里出现它 ⇒ 这一步没法执行。
+ */
+export const UNKNOWN_VALUE_MARKERS = ['未采集'] as const;
+
+/**
+ * 平台自己的「**未知实体**」记号（封闭清单）。
+ *
+ * ⚠ 只认**被方括号包住**的形态（`【页面字段】` / `[页面字段]`）——
+ *   正常文案里出现同名词（如「页面字段是否可读」）**不算**残留，避免误杀。
+ */
+export const UNKNOWN_ENTITY_TOKENS = ['页面字段'] as const;
+
+/**
+ * 占位符残留：未替换的模板记号或空实体括号（`【】` / `[]` / `{{…}}` / `${…}`），
+ * 以及平台自己的**未知值 / 未知实体**记号。
+ *
+ * ⚠ 全部是**结构性**记号或平台自有记号，不含系统指纹 —— 对任意系统成立（HARD RULE #0）。
+ *
+ * ## 为什么必须拦住（真实事故）
+ *   实库 1677 行里 **384 行（22.9%）** 含 `[]` / `【页面字段】` / `未采集` 等占位符 ——
+ *   这样的用例**没法执行**，但此前一路进了交付文案。
  */
 export function hasPlaceholderResidue(text: string): boolean {
-  return /(?:【\s*】|\[\s*\]|\{\{[^}]*\}\}|\$\{[^}]*\})/.test(text);
+  if (!text) return false;
+  // ① 空实体括号 / 模板记号（结构形态）
+  if (/(?:【\s*】|\[\s*\]|\{\{[^}]*\}\}|\$\{[^}]*\})/.test(text)) return true;
+  // ② 平台自己的未知值记号
+  if (UNKNOWN_VALUE_MARKERS.some((marker) => text.includes(marker))) return true;
+  // ③ 平台自己的未知实体记号（只认被方括号包住的形态）
+  return UNKNOWN_ENTITY_TOKENS.some((token) =>
+    new RegExp(`[【\\[\\s]*${token}\\s*[】\\]]`).test(text));
 }
 
 /**

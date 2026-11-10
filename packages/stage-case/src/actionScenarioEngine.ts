@@ -2,6 +2,7 @@ import type { ActionKind, CoverageManifest, FeatureEvidence, FeatureProfile, Sce
 import { normalizeCoverageKeyFamilies, familyOfKey, type CoverageKeyFamily } from './coverageKeyFamily';
 import {
   extractStructuralEvidence,
+  fieldNameOfCoverageKey,
   hasFormAbandonPath,
   natureOfCoverageKey,
   polarityOfCoverageKey,
@@ -9,6 +10,8 @@ import {
   supportsDerivedOutcome,
   type StructuralEvidence,
 } from './coverageApplicability';
+// ⚠ 批7（T7-03）：占位符残留判定（形态谓词单一真源在 companyStyle）。
+import { hasPlaceholderResidue } from './companyStyle';
 
 export interface ActionScenarioContext {
   featureName: string;
@@ -322,11 +325,30 @@ function fieldForKey(coverageKey: string, evidence: FeatureEvidence | undefined)
   return evidence?.fields.find((field) => field.name === fieldName);
 }
 
+/**
+ * 字段约束的**可读描述**。
+ *
+ * ⚠ 批7（T7-03）：**只渲染已采集到的那一侧**。
+ *   旧实现写 `长度范围 ${minLength ?? '未采集'}-${maxLength ?? '未采集'}` ——
+ *   采集到上限、没采到下限时，「未采集」三个字**直接进了交付文案**
+ *   （实测：实库存在「长度范围 未采集-11」这种没法执行的用例）。
+ *   ⇒ 宁可不写那一侧，也不写占位符。
+ */
 function fieldConstraint(field: FeatureEvidence['fields'][number] | undefined): string {
   if (!field) return '页面已采集的字段约束';
   if (field.pattern) return `格式规则 ${field.pattern}`;
-  if (field.minLength !== undefined || field.maxLength !== undefined) return `长度范围 ${field.minLength ?? '未采集'}-${field.maxLength ?? '未采集'}`;
-  if (field.minimum !== undefined || field.maximum !== undefined) return `数值范围 ${field.minimum ?? '未采集'}-${field.maximum ?? '未采集'}`;
+  if (field.minLength !== undefined || field.maxLength !== undefined) {
+    const parts: string[] = [];
+    if (field.minLength !== undefined) parts.push(`最小长度 ${field.minLength}`);
+    if (field.maxLength !== undefined) parts.push(`最大长度 ${field.maxLength}`);
+    return parts.join('，');
+  }
+  if (field.minimum !== undefined || field.maximum !== undefined) {
+    const parts: string[] = [];
+    if (field.minimum !== undefined) parts.push(`最小值 ${field.minimum}`);
+    if (field.maximum !== undefined) parts.push(`最大值 ${field.maximum}`);
+    return parts.join('，');
+  }
   if (field.options?.length) return `可选项 ${field.options.join('、')}`;
   return '页面已采集的字段约束';
 }
@@ -409,10 +431,17 @@ function reviewScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence |
 
 function schemaConstraint(schema: { type?: string; format?: string; minLength?: number; maxLength?: number; minimum?: number; maximum?: number; pattern?: string; enum?: string[] } | undefined): string {
   if (!schema) return '设计文档未声明额外约束';
+  // ⚠ 批7（T7-03）：同 `fieldConstraint` —— **只写已声明的那一侧**，不写「未声明」占位。
+  const lengthParts: string[] = [];
+  if (schema.minLength !== undefined) lengthParts.push(`最小长度 ${schema.minLength}`);
+  if (schema.maxLength !== undefined) lengthParts.push(`最大长度 ${schema.maxLength}`);
+  const rangeParts: string[] = [];
+  if (schema.minimum !== undefined) rangeParts.push(`最小值 ${schema.minimum}`);
+  if (schema.maximum !== undefined) rangeParts.push(`最大值 ${schema.maximum}`);
   const parts = [
     schema.type ? `类型 ${schema.type}` : '', schema.format ? `格式 ${schema.format}` : '', schema.pattern ? `格式规则 ${schema.pattern}` : '',
-    schema.minLength !== undefined || schema.maxLength !== undefined ? `长度 ${schema.minLength ?? '未声明'}-${schema.maxLength ?? '未声明'}` : '',
-    schema.minimum !== undefined || schema.maximum !== undefined ? `范围 ${schema.minimum ?? '未声明'}-${schema.maximum ?? '未声明'}` : '',
+    lengthParts.length > 0 ? `长度 ${lengthParts.join('，')}` : '',
+    rangeParts.length > 0 ? `范围 ${rangeParts.join('，')}` : '',
     schema.enum?.length ? `枚举 ${schema.enum.join('、')}` : '',
   ].filter(Boolean);
   return parts.join('；') || '设计文档未声明额外约束';
@@ -604,16 +633,47 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
  *   再单独保留一份展开实现 ⇒ 又一次「两套派生实现」的口径漂移风险（批2 T2-03 已清理过一次）。
  */
 
+/**
+ * 实体引用：名字已知 ⇒ `[名字]`；**未知 ⇒ 通用措辞**。
+ *
+ * ⚠ 批7（T7-03）：旧实现对未知字段写死 `【页面字段】` —— 那是**占位符**，
+ *   实库 1677 行里有 384 行含这类占位符（22.9%），这样的步骤**没法执行**。
+ *   ⇒ 拿不到名字时改用通用措辞（页面带该约束的字段），**绝不写占位符**。
+ *
+ * @param name 实体名（可为空）
+ * @param fallback 名字未知时的通用措辞（零系统指纹）
+ */
+function entityRef(name: string | undefined, fallback: string): string {
+  const trimmed = String(name ?? '').trim();
+  return trimmed ? `[${trimmed}]` : fallback;
+}
+
+/**
+ * 页面标签：子模块 + 测试点（缺一即退化，不留空括号 / 悬空助词）。
+ *
+ * ⚠ 批7（T7-03）：旧实现恒写 `${subModule}的${testPoint}` ⇒ 子模块为空时产出
+ *   「在【的新增】页面」这种**结构残缺**的标签。
+ */
+function pageLabel(ctx: ActionScenarioContext): string {
+  const sub = String(ctx.subModule ?? '').trim();
+  const point = String(ctx.testPoint ?? '').trim();
+  if (sub && point) return `${sub}的${point}`;
+  if (point) return point;
+  if (sub) return sub;
+  return '当前页面';
+}
+
 /** Pure coverage-key renderer: produces visible, executable text without changing candidate metadata. */
 function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined, family?: CoverageKeyFamily): RenderedScenario {
   const field = fieldForKey(coverageKey, evidence);
-  const fieldName = field?.name ?? '页面字段';
+  // ⚠ 批7（T7-03）：**不写「页面字段」占位** —— 字段名未知时改用通用措辞。
+  const fieldName = field?.name ?? '';
   const listColumn = coverageKey.startsWith('list.column.') ? coverageKey.slice('list.column.'.length) : '';
   const sortColumn = coverageKey.startsWith('list.sort.') ? coverageKey.slice('list.sort.'.length) : '';
   const simple = (scenarioName: string, action: string, observation: string, priority: ScenarioCandidate['priority'] = 'P1'): RenderedScenario => ({
     scenarioName,
     priority,
-    operation: composeOperation(`${ctx.subModule}的${ctx.testPoint}`, action),
+    operation: composeOperation(pageLabel(ctx), action),
     expected: stripTrailingPeriod(styleText(observation)),
   });
 
@@ -792,8 +852,22 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey === 'update.echo') return simple('修改数据回显', '打开修改视图并查看已采集字段的回显值', `[${ctx.testPoint}] 字段回显与当前记录展示一致。`, 'P0');
   if (coverageKey.startsWith('update.echo.')) {
     const echoField = coverageKey.slice('update.echo.'.length);
-    const value = fieldForKey(coverageKey, evidence)?.defaultValue ?? '未采集';
-    return simple(`修改回显-${echoField}`, `打开修改视图并核对[${echoField}]的回显值[${value}]`, `[${echoField}]回显值为[${value}]，与当前记录展示一致。`, 'P0');
+    // ⚠ 批7（T7-03）：**回显值没采到就不写值** —— 旧实现写死「未采集」，
+    //   那三个字会**直接进入交付文案**（实测存在「回显值[未采集]」这种没法执行的用例）。
+    const rawValue = fieldForKey(coverageKey, evidence)?.defaultValue;
+    const hasValue = rawValue !== undefined && String(rawValue).trim().length > 0;
+    const value = hasValue ? `[${String(rawValue).trim()}]` : '';
+    const target = entityRef(echoField, '页面已采集字段');
+    return simple(
+      `修改回显${echoField ? `-${echoField}` : ''}`,
+      hasValue
+        ? `打开修改视图并核对${target}的回显值${value}`
+        : `打开修改视图并核对${target}的回显内容`,
+      hasValue
+        ? `${target}回显值为${value}，与当前记录展示一致。`
+        : `${target}回显内容可读取，与当前记录展示一致。`,
+      'P0',
+    );
   }
   if (coverageKey === 'update.no_safe_sample') return simple('修改安全样例前置', '确认是否存在只读安全样例及独立修改入口，不点击任意行内操作', '缺少安全样例时保留待复核原因，不执行修改。');
   if (coverageKey === 'create.cancel' || coverageKey === 'update.cancel') {
@@ -820,11 +894,13 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const submit = observedActionText(evidence, kind);
     // ⚠ 批5（T5-05）：证据里没有该动作入口 ⇒ **不虚构按钮名**（「点击【保存】按钮」），
     //   改用动作类别措辞（「执行提交」）—— 在从未见过的系统上，那个控件未必叫「保存」。
+    // ⚠ 批7（T7-03）：字段名未知 ⇒ **通用措辞**，不写「【页面字段】」占位。
+    const target = entityRef(fieldName, '页面带必填约束的字段');
     return simple(
       '表单必填校验',
       submit
-        ? `保持[${fieldName}]为空并点击[${submit}]按钮提交`
-        : `保持[${fieldName}]为空后执行提交`,
+        ? `保持${target}为空并点击[${submit}]按钮提交`
+        : `保持${target}为空后执行提交`,
       '必填字段展示明确校验提示，本次提交未生效。',
     );
   }
@@ -835,22 +911,25 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey.startsWith('create.') || coverageKey.startsWith('update.')) {
     const [kind, rule] = coverageKey.split('.');
     const action = kind === 'create' ? '新增' : '修改';
+    // ⚠ 批7（T7-03）：字段名未知 ⇒ 通用措辞 + 场景名不带空后缀（不留「…必填-」这种残缺名）。
+    const target = entityRef(fieldName, '页面带该约束的字段');
+    const suffix = fieldName ? `-${fieldName}` : '';
     if (rule === 'required') {
       const submit = observedActionText(evidence, kind === 'create' ? 'create' : 'update');
       // ⚠ 批5（T5-05）：无证据支撑的控件名不写，改用动作类别措辞。
       return simple(
-        `${action}必填-${fieldName}`,
+        `${action}必填${suffix}`,
         submit
-          ? `保持[${fieldName}]为空并点击[${submit}]按钮提交`
-          : `保持[${fieldName}]为空后执行提交`,
-        `[${fieldName}] 展示必填校验提示，本次提交未生效。`,
+          ? `保持${target}为空并点击[${submit}]按钮提交`
+          : `保持${target}为空后执行提交`,
+        `${target} 展示必填校验提示，本次提交未生效。`,
         'P0',
       );
     }
-    if (rule === 'pattern') return simple(`${action}格式-${fieldName}`, `在 [${fieldName}] 输入不符合 ${fieldConstraint(field)} 的值并查看校验提示`, `[${fieldName}] 按 ${fieldConstraint(field)} 展示校验提示。`);
-    if (rule === 'length' || rule === 'range') return simple(`${action}${rule === 'length' ? '长度' : '范围'}-${fieldName}`, `在 [${fieldName}] 输入 ${fieldConstraint(field)} 的边界值并查看校验提示`, `[${fieldName}] 的 ${fieldConstraint(field)} 生效。`);
-    if (rule === 'enum') return simple(`${action}枚举-${fieldName}`, `查看 [${fieldName}] 的 ${fieldConstraint(field)}`, `[${fieldName}] 仅展示已采集的可选项。`);
-    if (rule === 'readonly') return simple(`修改只读-${fieldName}`, `查看 [${fieldName}] 的只读或禁用状态`, `[${fieldName}] 不允许编辑或有明确说明。`);
+    if (rule === 'pattern') return simple(`${action}格式${suffix}`, `在 ${target} 输入不符合 ${fieldConstraint(field)} 的值并查看校验提示`, `${target} 按 ${fieldConstraint(field)} 展示校验提示。`);
+    if (rule === 'length' || rule === 'range') return simple(`${action}${rule === 'length' ? '长度' : '范围'}${suffix}`, `在 ${target} 输入 ${fieldConstraint(field)} 的边界值并查看校验提示`, `${target} 的 ${fieldConstraint(field)} 生效。`);
+    if (rule === 'enum') return simple(`${action}枚举${suffix}`, `查看 ${target} 的 ${fieldConstraint(field)}`, `${target} 仅展示已采集的可选项。`);
+    if (rule === 'readonly') return simple(`修改只读${suffix}`, `查看 ${target} 的只读或禁用状态`, `${target} 不允许编辑或有明确说明。`);
   }
 
   if (coverageKey === 'delete.entry' || coverageKey === 'batch_delete.entry') return simple(coverageKey.startsWith('batch') ? '批量删除入口' : '删除入口', '查看删除入口、影响范围和风险提示，不执行删除', '删除入口和风险提示可读取。', 'P0');
@@ -938,7 +1017,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   // 兜底：无安全页面或设计证据时，必须诚实标注证据缺失并待人工复核，不得伪装成可执行的完整用例（设计文档 §9 禁止假完整用例、§13 要求 evidence_missing/needs_review）。
   return simple(
     `证据缺失·${coverageKey}`,
-    `【${ctx.testPoint}】证据缺失：${coverageKey} —— 只读探索未采集到该覆盖点所需的安全页面或设计证据，标记为待人工复核（evidence_missing）。`,
+    `【${ctx.testPoint}】证据缺失：${coverageKey} —— 只读探索未取得该覆盖点所需的安全页面或设计证据，标记为待人工复核（evidence_missing）。`,
     `因 ${coverageKey} 无安全页面或设计证据，本场景不得伪造成可完成用例；待人工补充该系统真实信息后重新生成。`,
     'P1',
   );
@@ -1012,6 +1091,23 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
 }
 
 /**
+ * 该覆盖键命名的字段**是否真的被采集到**。
+ *
+ * ⚠ 批7（T7-03）：形如 `create.required.<字段名>` 的键，其字段名来自采集到的字段；
+ *   若证据里**根本没有**这个字段 ⇒ 该键是陈旧 / 臆造的 ⇒ **不进候选**
+ *   （宁可少覆盖，不可产出假内容 —— 与批3/批5 的「诚实降级」口径一致）。
+ * ⚠ 证据里**一个具名字段都没有**时不做判定（无法判断 ≠ 不存在）⇒ 保留，
+ *   由渲染层改用通用措辞（不写占位符）。
+ */
+function keyNamesKnownField(coverageKey: string, evidence: FeatureEvidence | undefined): boolean {
+  const fields = (evidence?.fields ?? []).filter((field) => field.name && field.name.trim().length > 0);
+  if (fields.length === 0) return true;
+  const named = fieldNameOfCoverageKey(coverageKey);
+  if (!named) return true;
+  return fields.some((field) => field.name === named);
+}
+
+/**
  * 场景草稿（**覆盖清单与用例产出的唯一口径**）。
  *
  * ⚠ 2026-11-11 批5（T5-02）：本函数是「清单要求什么」与「用例产出什么」的**同一份实现**。
@@ -1023,7 +1119,7 @@ function buildScenarioDrafts(
   profile: FeatureProfile,
   evidence: FeatureEvidence | undefined,
   ctx: ActionScenarioContext,
-): ScenarioDraft[] {
+): { drafts: ScenarioDraft[]; rejected: ScenarioDraft[] } {
   const observedRaw = observedScenarioKeys(profile, evidence);
   const reviewRaw = reviewScenarioKeys(profile, evidence, observedRaw);
   // ⚠ 2026-11-11 批2（T2-02）：**同族覆盖键必须在候选生成层折叠**。
@@ -1036,6 +1132,8 @@ function buildScenarioDrafts(
   //   而是按证据可支持的业务动作展开成多步（随机取值 / 用已有数据反查 / 查不存在的数据 / 清空条件）。
   const drafts: ScenarioDraft[] = [];
   for (const family of families) {
+    // ⚠ 批7（T7-03）：覆盖键命名的字段**没被采集到** ⇒ 该键不进候选（不产出假内容）。
+    if (!keyNamesKnownField(family.familyKey, evidence)) continue;
     const variants = isQueryFamily(family) ? queryFamilyVariants(family, evidence) : [];
     if (variants.length === 0) {
       drafts.push(draftFor(family.familyKey, profile, evidence, ctx, family));
@@ -1057,14 +1155,24 @@ function buildScenarioDrafts(
         coverageKey: variantKey,
         scenarioName: variant.scenarioName,
         priority: variant.priority,
-        operation: composeOperation(`${ctx.subModule}的${ctx.testPoint}`, variant.action),
+        operation: composeOperation(pageLabel(ctx), variant.action),
         expected: stripTrailingPeriod(styleText(variant.expected)),
         level,
         reason: level === 'needs_review' ? reason : '',
       });
     }
   }
-  return drafts;
+  // ⚠ 2026-11-12 批7（T7-03）：**占位符残留的草稿不进产物**。
+  //   渲染层若写出了未替换的占位符（空实体括号 / 未知字段 / 未采集到的值），
+  //   该草稿**直接丢弃** —— 宁可少覆盖，不可产出没法执行的假内容。
+  //   被丢弃的覆盖键由 `buildCoverageManifest` 记入 `needsReviewKeys` ⇒ **缺口可见**（不静默）。
+  const usable: ScenarioDraft[] = [];
+  const rejected: ScenarioDraft[] = [];
+  for (const draft of drafts) {
+    if (hasPlaceholderResidue(draft.operation) || hasPlaceholderResidue(draft.expected)) rejected.push(draft);
+    else usable.push(draft);
+  }
+  return { drafts: usable, rejected };
 }
 
 /**
@@ -1103,7 +1211,7 @@ export function generateActionScenarios(
   evidence: FeatureEvidence | undefined,
   ctx: ActionScenarioContext,
 ): ScenarioCandidate[] {
-  const drafts = buildScenarioDrafts(profile, evidence, ctx);
+  const { drafts } = buildScenarioDrafts(profile, evidence, ctx);
   // ⚠ 批5（T5-04）：**先渲染 → 按极性排序 → 再编号** ⇒ 反向 · 异常永不打头。
   const ordered = orderDraftsByPolarity(drafts);
   return ordered.map((draft, index) => {
@@ -1146,11 +1254,21 @@ export function buildCoverageManifest(
   evidence: FeatureEvidence | undefined,
   _ctx: ActionScenarioContext,
 ): CoverageManifest {
-  const drafts = orderDraftsByPolarity(buildScenarioDrafts(profile, evidence, _ctx));
-  const requiredKeys = unique(drafts.map((draft) => draft.coverageKey));
-  const observedKeys = unique(drafts.filter((draft) => draft.level === 'observed').map((draft) => draft.coverageKey));
-  const derivedKeys = unique(drafts.filter((draft) => draft.level === 'derived').map((draft) => draft.coverageKey));
-  const reviewKeys = unique(drafts.filter((draft) => draft.level === 'needs_review').map((draft) => draft.coverageKey));
+  const { drafts, rejected } = buildScenarioDrafts(profile, evidence, _ctx);
+  const ordered = orderDraftsByPolarity(drafts);
+  // ⚠ 批7（T7-03）：被拦下的覆盖键**仍在 required 槽位**（它是「应当覆盖」的义务）
+  //   ⇒ 覆盖清单不会把它当成「不需要覆盖」，缺口因此**可见**。
+  const requiredKeys = unique([
+    ...ordered.map((draft) => draft.coverageKey),
+    ...rejected.map((draft) => draft.coverageKey),
+  ]);
+  const observedKeys = unique(ordered.filter((draft) => draft.level === 'observed').map((draft) => draft.coverageKey));
+  const derivedKeys = unique(ordered.filter((draft) => draft.level === 'derived').map((draft) => draft.coverageKey));
+  // ⚠ 批7（T7-03）：被占位符残留拦下的覆盖键**记入待复核槽位** ⇒ 覆盖缺口**可见**，不静默消失。
+  const reviewKeys = unique([
+    ...ordered.filter((draft) => draft.level === 'needs_review').map((draft) => draft.coverageKey),
+    ...rejected.map((draft) => draft.coverageKey),
+  ]);
   return {
     actionKind: profile.actionKind,
     requiredKeys,
