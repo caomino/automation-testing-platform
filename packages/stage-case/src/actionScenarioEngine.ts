@@ -1,4 +1,5 @@
 import type { ActionKind, CoverageManifest, FeatureEvidence, FeatureProfile, ScenarioCandidate } from '@test-platform/contracts';
+import { normalizeCoverageKeyFamilies, type CoverageKeyFamily } from './coverageKeyFamily';
 
 export interface ActionScenarioContext {
   featureName: string;
@@ -232,6 +233,9 @@ function isObserved(coverageKey: string, profile: FeatureProfile, evidence: Feat
   if (coverageKey === 'list.sort') return table?.hasSorting === true || !!table?.sortableColumns?.length;
   if (coverageKey.startsWith('list.column.')) return (table?.columns ?? []).includes(coverageKey.slice('list.column.'.length));
   if (coverageKey.startsWith('list.sort.')) return table?.sortableColumns?.includes(coverageKey.slice('list.sort.'.length)) === true;
+  // ⚠ 族键形态（见 coverageKeyFamily）：折叠后逐列/逐字段键不再单独出现，
+  // 族键的「已观测」判定改由**族的存在性**决定。
+  if (coverageKey === 'list.search') return (table?.filterFields ?? []).length > 0;
 
   const fields = evidence.fields;
   if (coverageKey.startsWith('query.field.')) return fields.some((field) => field.name === coverageKey.slice('query.field.'.length));
@@ -357,8 +361,23 @@ export function composeOperation(pageLabel: string, action: string): string {
   return styleText(`在【${pageLabel}】页面，${actionText}`);
 }
 
+/**
+ * 取列表族内的实体名清单（列名 / 可排序列名 / 筛选字段名）。
+ *
+ * 优先用**族成员携带**的清单（= 已观测到的实体名，折叠不丢信息）；
+ * 成员未携带时按表格证据补齐（历史证据只带 `list.display` 的情形）。
+ */
+function familyLabels(family: CoverageKeyFamily | undefined, evidence: FeatureEvidence | undefined): string[] {
+  if (family && family.labels.length > 0) return family.labels;
+  const table = evidence?.tables?.[0];
+  if (!table) return [];
+  if (family?.familyId === 'list.sort') return table.sortableColumns ?? [];
+  if (family?.familyId === 'list.search') return table.filterFields ?? [];
+  return table.columns ?? [];
+}
+
 /** Pure coverage-key renderer: produces visible, executable text without changing candidate metadata. */
-function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined): RenderedScenario {
+function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined, family?: CoverageKeyFamily): RenderedScenario {
   const field = fieldForKey(coverageKey, evidence);
   const fieldName = field?.name ?? '页面字段';
   const listColumn = coverageKey.startsWith('list.column.') ? coverageKey.slice('list.column.'.length) : '';
@@ -415,38 +434,68 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple('流程后置条件', `查看 [${transition.action}] 从 [${transition.from}] 到 [${transition.to}] 后的后置条件：${condition ?? '未声明'}`, `转换完成后满足“${condition ?? '未声明'}”，状态为 [${transition.to}]。`);
   }
 
-  // 列表列名清单（用于把「列表默认展示 / 表头展示」的文案写成**真实列名**，
-  // 与目标形态一致：期望结果里复述「…列均可正常显示」）。
-  const tableColumns = evidence?.tables?.[0]?.columns ?? [];
-  const columnSummary = tableColumns.length > 0 ? tableColumns.join('、') : '';
+  // 列表列名清单（用于把「列表展示 / 表头」的文案写成**真实列名**，
+  // 与金标准一致：列名清单落在**预期结果**里，操作说明保持一句动作）。
+  //
+  // ⚠ 2026-11-11 批2（T2-02）金标准对齐：列表用例的文案形态改为
+  //   「在【<页面真名>】页面，查看当前页面的列表数据内容」+
+  //   「列表正常展示<列1>、<列2>、…等字段信息」。
+  //   旧实现把列名同时塞进 operation 与 expected（两句各复述一遍），
+  //   且逐列再各出一个 Step ⇒ 既冗余又长。
+  //   判据只依赖文案结构，不含任何系统名/页面名/列名硬编码（HARD RULE #0）。
+  const listColumns = familyLabels(family, evidence);
+  const columnSummary = listColumns.length > 0 ? listColumns.join('、') : '';
 
   if (coverageKey === 'list.display') {
-    const action = columnSummary
-      ? `查看列表区域显示的${columnSummary}等列和内容，加载状态和提示信息`
-      : '查看列表区域的默认数据、加载状态和提示信息';
+    const action = '查看当前页面的列表数据内容';
     const expected = columnSummary
-      ? `列表区域正常展示，列显示完整，${columnSummary}等列均可正常显示`
-      : '列表区域可读取，页面无异常。';
+      ? `列表正常展示${columnSummary}等字段信息`
+      : '列表正常展示当前页面的列表数据，加载状态与提示信息清晰';
     return simple('列表默认展示', action, expected, 'P0');
   }
   if (coverageKey === 'list.headers') {
+    // 兜底分支：`list.headers` 正常会被折叠进列族（见 coverageKeyFamily），
+    // 此处保留仅用于未折叠键的防御性渲染。
     const action = columnSummary
-      ? `查看列表区域的表头与列标题（${columnSummary}）`
-      : '查看表格表头及列标题';
+      ? `观察并核对列表的表头字段信息（${columnSummary}）`
+      : '观察并核对列表的表头字段信息';
     const expected = columnSummary
-      ? `表头结构清晰，${columnSummary}等列标题与页面展示一致`
-      : '表头结构清晰，列标题与页面展示一致。';
+      ? `列表正确展示${columnSummary}等列`
+      : '列表表头与列标题一致';
     return simple('列表表头展示', action, expected);
   }
   if (coverageKey === 'list.empty') return simple('列表空态展示', '在无数据或空查询结果条件下查看列表空态', '列表展示明确的空态提示，不显示错误内容。');
   if (coverageKey === 'list.pagination') return simple('列表分页', '查看分页按钮并切换到相邻页（不修改数据）', '分页按钮可用，列表按页展示数据。');
   if (coverageKey === 'list.page_size') return simple('列表页大小', '查看分页区域提供的每页条数选择按钮', '页大小按钮的可选范围和当前选择状态可读取。');
   if (coverageKey === 'list.page_jump') return simple('列表跳页', '查看分页区域的页码跳转按钮及输入限制', '跳页按钮存在，页码校验提示清晰。');
-  if (coverageKey === 'list.sort') return simple('列表排序', '查看可排序列表头并触发只读排序展示', '排序状态和排序结果在列表头或列表内容中可观察。');
+  if (coverageKey === 'list.sort') {
+    const sortable = familyLabels(family, evidence);
+    const sortableSummary = sortable.join('、');
+    const action = sortableSummary
+      ? `查看可排序列表头（${sortableSummary}）并触发只读排序展示`
+      : '查看可排序列表头并触发只读排序展示';
+    const expected = sortableSummary
+      ? `${sortableSummary}等列的排序状态和排序结果可观察`
+      : '排序状态和排序结果在列表头或列表内容中可观察';
+    return simple('列表排序', action, expected);
+  }
   if (coverageKey === 'list.selection') return simple('列表选择', '查看列表行选择按钮及已选数量提示，不执行批量操作', '选择按钮状态和批量操作前置条件清晰可见。');
   if (coverageKey === 'list.large_data') return simple('列表大数据量', '查看列表在较多数据或虚拟滚动状态下的加载与定位提示', '列表加载状态可观察，页面保持可用。');
   if (coverageKey === 'list.refresh') return simple('列表刷新', '查看列表刷新入口及刷新前后的加载提示，不提交业务数据', '刷新过程和结果提示清晰，列表结构保持完整。');
   if (coverageKey === 'list.permission') return simple('列表访问权限', '以无列表访问权限的角色进入页面', '系统限制访问或展示明确的权限提示。');
+  if (coverageKey === 'list.search') {
+    const filters = familyLabels(family, evidence);
+    const filterSummary = filters.join('、');
+    const action = filterSummary
+      ? `在列表筛选区按【${filterSummary}】等条件执行筛选并查看列表`
+      : '在列表筛选区执行一次筛选并查看列表';
+    const expected = filterSummary
+      ? `${filterSummary}等筛选条件被应用，列表结果可读取`
+      : '筛选条件被应用，列表结果可读取';
+    return simple('列表筛选', action, expected);
+  }
+  // ⚠ 以下分支为**未折叠键**的防御性兜底：正常路径下逐列 / 逐字段键已被族归一折叠
+  // （见 coverageKeyFamily），不应再单独成步。
   if (listColumn) return simple(`列表列展示-${listColumn}`, `查看表格列 [${listColumn}] 的列标题和单元格内容`, `列表展示 [${listColumn}] 列，内容可读取。`);
   if (sortColumn) return simple(`列表列排序-${sortColumn}`, `查看 [${sortColumn}] 列的排序按钮并触发排序展示`, `[${sortColumn}] 列的排序状态和结果可观察。`);
   if (coverageKey.startsWith('list.search.')) {
@@ -581,7 +630,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   );
 }
 
-function draftFor(coverageKey: string, profile: FeatureProfile, evidence: FeatureEvidence | undefined, ctx: ActionScenarioContext): ScenarioDraft {
+function draftFor(coverageKey: string, profile: FeatureProfile, evidence: FeatureEvidence | undefined, ctx: ActionScenarioContext, family?: CoverageKeyFamily): ScenarioDraft {
   const observed = isObserved(coverageKey, profile, evidence);
   const dialogReview = (coverageKey === 'delete.confirm' || coverageKey === 'delete.cancel')
     && (evidence?.containers ?? []).some((container) => container.kind === 'dialog')
@@ -595,7 +644,7 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
     : reviewReason(evidence, `未观察到 ${coverageKey} 所需的安全页面或设计证据`);
   return {
     coverageKey,
-    ...renderScenarioText(coverageKey, ctx, evidence),
+    ...renderScenarioText(coverageKey, ctx, evidence, family),
     observed,
     reason,
   };
@@ -612,10 +661,16 @@ export function generateActionScenarios(
   evidence: FeatureEvidence | undefined,
   ctx: ActionScenarioContext,
 ): ScenarioCandidate[] {
-  const observedKeys = observedScenarioKeys(profile, evidence);
-  const reviewKeys = reviewScenarioKeys(profile, evidence, observedKeys);
-  return [...observedKeys, ...reviewKeys].map((coverageKey, index) => {
-    const draft = draftFor(coverageKey, profile, evidence, ctx);
+  const observedRaw = observedScenarioKeys(profile, evidence);
+  const reviewRaw = reviewScenarioKeys(profile, evidence, observedRaw);
+  // ⚠ 2026-11-11 批2（T2-02）：**同族覆盖键必须在候选生成层折叠**。
+  //   步数由「1 覆盖键 = 1 Step」决定（见下方 map）⇒ 只在渲染层合并文案无效，
+  //   产出仍是逐列的 N 步。折叠后每个族 = 1 Step，族内成员集合（列名等）
+  //   作为元数据随族键传给渲染层 ⇒ 步数收敛且信息零丢失。
+  const families = normalizeCoverageKeyFamilies([...observedRaw, ...reviewRaw], evidence);
+  return families.map((family, index) => {
+    const coverageKey = family.familyKey;
+    const draft = draftFor(coverageKey, profile, evidence, ctx, family);
     const needsReview = !draft.observed;
     const stepIndex = index + 1;
     return {
@@ -642,8 +697,15 @@ export function buildCoverageManifest(
   evidence: FeatureEvidence | undefined,
   _ctx: ActionScenarioContext,
 ): CoverageManifest {
-  const observedKeys = observedScenarioKeys(profile, evidence);
-  const reviewKeys = reviewScenarioKeys(profile, evidence, observedKeys);
+  const observedRaw = observedScenarioKeys(profile, evidence);
+  const reviewRaw = reviewScenarioKeys(profile, evidence, observedRaw);
+  // ⚠ 清单口径必须与候选生成层**完全一致**（同一族键归一真源）：
+  //   否则会出现「清单要求逐列键、用例却只产出族键」的缺口，
+  //   或覆盖率分母口径漂移（本批起分母从「列数级」变为「族级」）。
+  const observedKeys = normalizeCoverageKeyFamilies(observedRaw, evidence).map((family) => family.familyKey);
+  const reviewKeys = normalizeCoverageKeyFamilies(reviewRaw, evidence)
+    .map((family) => family.familyKey)
+    .filter((key) => !observedKeys.includes(key));
   const requiredKeys = unique([...observedKeys, ...reviewKeys]);
   return { actionKind: profile.actionKind, requiredKeys, observedKeys, needsReviewKeys: reviewKeys, missingKeys: reviewKeys };
 }
