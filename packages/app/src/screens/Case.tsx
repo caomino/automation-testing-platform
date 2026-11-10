@@ -571,7 +571,14 @@ export function Case() {
                 ) : (
                   <>
                     <span onClick={() => startEditCell(group.groupId, undefined, field, value)} style={{ cursor: "text" }}>{value || ""}</span>
-                    {field === "content" && group.scenarioName && <div><Tag tone="info">{group.scenarioName}{group.priority ? ` ${group.priority}` : ''}</Tag></div>}
+                    {/* ⛔ 2026-11-10 用户诉求「取消蓝色的字」：content 列不再渲染场景名/优先级蓝色标签。
+                        理由：① 用户列举的「列表默认展示 P0」「查询条件-流程名称 P1」是同一个蓝字块，
+                        只去 priority 不满足诉求；② 产物中仅少数行有该标签、其余为空 ⇒ 同列有的显示有的不显示，
+                        呈现自相矛盾；③ scenarioName 是**字段级标签**（如「列表默认展示」「查询条件-用户名」），
+                        与「测试内容」列承载的**业务动作名**（「查询」「列表展示」「新增」）语义不同层，
+                        且实测混入 DOM 片段（提示文字被当成字段名）；④ 数据不丢 —— scenarioName/priority
+                        仍保留在 CaseGroupView/CaseRowView 中（详情与导出仍可查看），只是不在列表列上渲染。
+                        ⚠ 下方 needs_review 的「待复核」标记必须保留：它是待复核的可见性信号，不是装饰字。 */}
                     {field === "content" && group.needsReview && <div title={group.reviewReason}><Tag tone="warn">待复核</Tag></div>}
                   </>
                 );
