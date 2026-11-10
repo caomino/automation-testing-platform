@@ -36,6 +36,8 @@ import { polishCandidates, AiPolishFailure, type AiFormatRejection } from './aiG
 import { mergeCaseProducts, extractCaseRows } from './merge';
 import { strongValidate } from './strongValidation';
 import { buildUncoveredFeatureIssues, partitionCandidates, renumberSteps } from './deliveryPolicy';
+// ⚠ 批7（T7-04）：失败原因入库前清洗不可读字符（U+FFFD 等）。
+import { sanitizeText, sanitizeTexts } from './textSanitizer';
 import { AI_FAILURE_CATEGORY_LABEL, type CaseAIClient } from './aiCaseRows';
 import { createEvidenceDigest } from './evidenceDigest';
 
@@ -112,7 +114,11 @@ function makeResult(
     inputIndex,
     featureFingerprint: item.fingerprint,
     coverageDecisions,
-    reasons,
+    // ⚠ 批7（T7-04）：**入库前清洗不可读字符** —— 失败原因会原样落进
+    //   `case_generation_results`（并透传到前端/导出件）。
+    //   实库曾有 6 条原因含 U+FFFD（形如「未��位到功能点入口」）⇒ 用户看到的是乱码。
+    //   ⇒ 损坏位置换成可读占位，**不静默删掉**。
+    reasons: sanitizeTexts(reasons),
   };
   if (status === 'generated') return { ...base, status, generatedCaseGroup: true };
   return { ...base, status, generatedCaseGroup: false };
@@ -233,7 +239,8 @@ function assembleFeatureRows(
       coverageKeys: [c.coverageKey],
       evidenceLevel: c.evidenceLevel,
       needsReview: c.needsReview,
-      ...(c.needsReview ? { reviewReason: c.reviewReason } : {}),
+      // ⚠ 批7（T7-04）：行级复核原因同样清洗（它来自证据的 reviewReason，可能已损坏）。
+      ...(c.needsReview ? { reviewReason: sanitizeText(c.reviewReason ?? '') } : {}),
       origin: 'system_generated',
       confidence: c.evidenceLevel === 'observed' ? 1 : (mode === 'ai' ? 0.6 : 0.5),
       batchId,
