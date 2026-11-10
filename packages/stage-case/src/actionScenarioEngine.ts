@@ -256,6 +256,11 @@ function isObserved(coverageKey: string, profile: FeatureProfile, evidence: Feat
 
   const fields = evidence.fields;
   if (coverageKey.startsWith('query.field.')) return fields.some((field) => field.name === coverageKey.slice('query.field.'.length));
+  // ⚠ 批3（T3-02/T3-03）：查询族键（`query.fields` / `list.query`）的观测判定。
+  //   族内成员是逐字段键（如 query.field.名称），折叠后族键本身不在 observedKeys 里；
+  //   族继承规则能覆盖「证据自带覆盖键」的情形，但覆盖不到「按字段派生」的情形
+  //   （证据未带 coverageKeys 时），故此处显式判定：页面存在具名控件 ⇒ 查询能力已观测。
+  if (coverageKey === 'query.fields' || coverageKey === 'list.query') return fields.length > 0;
   if (coverageKey === 'query.clear' || coverageKey === 'query.empty') return fields.length > 0;
   if (coverageKey === 'query.combination') return fields.length > 1;
   if (coverageKey === 'query.date_range') return fields.some((field) => field.inputType === 'date' || field.inputType === 'datetime');
@@ -393,6 +398,158 @@ function familyLabels(family: CoverageKeyFamily | undefined, evidence: FeatureEv
   return table.columns ?? [];
 }
 
+/**
+ * 查询族的**业务动作变体**（批3 · T3-03）。
+ *
+ * ## 为什么不是「一个字段一步」
+ * 金标准实测：查询类用例的步骤是**业务动作变体**，不是逐字段展开：
+ *   ① 随机取一个可选项 + 录入有效条件 → 查询成功，列表显示匹配的数据
+ *   ② 用列表里已存在的数据反查       → 查询成功，列表显示匹配的数据
+ *   ③ 查一个不存在的数据             → 查询成功，列表显示为空
+ *   ④ 清空查询条件（重置）          → 查询成功，列表返回全量数据记录
+ * 逐字段展开会让步骤数随字段数线性膨胀（与批2 折叠列族的动机一致）。
+ *
+ * ## 诚实降级（不臆造）
+ * 每个变体只在**证据支持**时才生成：
+ * - 「随机取一条」需要证据里存在**可枚举控件**（带可选项）⇒ 没有则不生成；
+ * - 「用已有数据反查」需要证据里存在**列表数据**（行数 > 0）⇒ 没有则不生成；
+ * - 「查不存在的数据」需要证据里存在**可录入控件**（非枚举、非只读、非禁用）⇒ 没有则不生成；
+ * - 「清空条件」只需存在**具名筛选字段**（清空对任何筛选控件都成立）⇒ 没有则不生成。
+ * 宁可少一个变体，也不编造页面上不存在的控件或数据。
+ *
+ * ## 判据（HARD RULE #0）
+ * 变体判据只用**证据里的结构化字段元数据**（可选项 / 只读 / 禁用 / 表格行数），
+ * 字段名一律取自证据；⛔ 不硬编码任何控件名、按钮名、系统名。
+ */
+
+/** 变体标识（进入覆盖键：`<族键>.<变体标识>`）。 */
+const QUERY_VARIANT_RANDOM = 'random';
+const QUERY_VARIANT_EXISTING = 'existing';
+const QUERY_VARIANT_ABSENT = 'absent';
+const QUERY_VARIANT_RESET = 'reset';
+
+/** 一个业务动作变体。 */
+interface QueryVariantDraft {
+  /** 变体标识 */
+  variantId: string;
+  /** 场景名 */
+  scenarioName: string;
+  /** 动作（不含页面前缀，由 composeOperation 统一拼装） */
+  action: string;
+  /** 预期结果（必须可判定） */
+  expected: string;
+  /** 优先级 */
+  priority: ScenarioCandidate['priority'];
+}
+
+/** 是否查询族（独立查询用例组 `query.fields` / 并入列表组的查询 `list.query`）。 */
+function isQueryFamily(family: CoverageKeyFamily): boolean {
+  return family.familyId === 'query.fields' || family.familyId === 'list.query';
+}
+
+/** 具名控件（无名字段不参与查询文案与变体判定）。 */
+function namedEvidenceFields(evidence: FeatureEvidence | undefined): FeatureEvidence['fields'] {
+  return (evidence?.fields ?? []).filter((field) => field.name && field.name.trim().length > 0);
+}
+
+/** 结果区称谓：有表格证据 ⇒「列表」；无表格证据 ⇒「结果区」（不臆造列表）。 */
+function resultAreaWord(evidence: FeatureEvidence | undefined): string {
+  return (evidence?.tables?.length ?? 0) > 0 ? '列表' : '结果区';
+}
+
+/**
+ * 生成查询族的业务动作变体（判据见上方说明）。
+ *
+ * @param family 查询族（族内标签 = 筛选字段名清单）
+ * @param evidence 功能点证据（字段元数据 + 表格行数）
+ */
+function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidence | undefined): QueryVariantDraft[] {
+  const fields = namedEvidenceFields(evidence);
+  // 字段名清单：优先用族内成员携带的（= 已观测到的），否则取证据里的具名控件。
+  const labels = family.labels.length > 0 ? family.labels : fields.map((field) => field.name);
+  // 可枚举控件（带可选项）⇒ 支撑「随机取一条」。
+  const enumField = fields.find((field) => (field.options?.length ?? 0) > 0);
+  // 可录入控件（无枚举项、非只读、非禁用）⇒ 支撑「录入值」。
+  const inputField = fields.find((field) => (field.options?.length ?? 0) === 0
+    && field.readonly !== true && field.disabled !== true);
+  // 列表数据 ⇒ 支撑「用已有数据反查」。
+  const hasListData = (evidence?.tables?.[0]?.rowCount ?? 0) > 0;
+  const area = resultAreaWord(evidence);
+  // 场景名前缀区分落位：并入列表组 vs 独立查询组。
+  const prefix = family.familyId === 'list.query' ? '列表内查询' : '查询';
+  const variants: QueryVariantDraft[] = [];
+
+  if (enumField) {
+    const action = inputField && inputField.name !== enumField.name
+      ? `随机在【${enumField.name}】下拉框选择一条数据，并录入【${inputField.name}】等有效查询条件，执行查询`
+      : `随机在【${enumField.name}】下拉框选择一条数据，执行查询`;
+    variants.push({
+      variantId: QUERY_VARIANT_RANDOM,
+      scenarioName: `${prefix}-随机条件`,
+      action,
+      expected: `查询成功，${area}显示匹配的数据`,
+      priority: 'P0',
+    });
+  }
+
+  if (hasListData && inputField) {
+    variants.push({
+      variantId: QUERY_VARIANT_EXISTING,
+      scenarioName: `${prefix}-已有数据`,
+      action: `从列表数据中选择一条已存在的【${inputField.name}】值，在【${inputField.name}】查询条件中录入该值并执行查询`,
+      expected: `查询成功，${area}显示匹配的数据`,
+      priority: 'P0',
+    });
+  }
+
+  if (inputField) {
+    variants.push({
+      variantId: QUERY_VARIANT_ABSENT,
+      scenarioName: `${prefix}-无匹配数据`,
+      action: `在【${inputField.name}】查询条件中录入系统中不存在的值，执行查询`,
+      expected: `查询成功，${area}显示为空`,
+      priority: 'P0',
+    });
+  }
+
+  if (labels.length > 0) {
+    variants.push({
+      variantId: QUERY_VARIANT_RESET,
+      scenarioName: `${prefix}-重置条件`,
+      action: `清空【${labels[0]}】等查询条件后执行查询`,
+      expected: `查询成功，${area}返回全量数据记录`,
+      priority: 'P0',
+    });
+  }
+
+  return variants;
+}
+
+/**
+ * 族 → 覆盖键序列（**清单与用例产出的唯一口径**）。
+ *
+ * 查询族展开为业务动作变体（`<族键>.<变体标识>`），其余族 1 族 1 键。
+ * ⚠ 清单（buildCoverageManifest）与用例产出（generateActionScenarios）必须走同一个函数，
+ *   否则会出现「清单要求变体键、用例只产族键」或反之的口径错位。
+ */
+function expandFamilyCoverageKeys(
+  families: readonly CoverageKeyFamily[],
+  evidence: FeatureEvidence | undefined,
+): string[] {
+  const keys: string[] = [];
+  for (const family of families) {
+    if (isQueryFamily(family)) {
+      const variants = queryFamilyVariants(family, evidence);
+      if (variants.length > 0) {
+        for (const variant of variants) keys.push(`${family.familyKey}.${variant.variantId}`);
+        continue;
+      }
+    }
+    keys.push(family.familyKey);
+  }
+  return keys;
+}
+
 /** Pure coverage-key renderer: produces visible, executable text without changing candidate metadata. */
 function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined, family?: CoverageKeyFamily): RenderedScenario {
   const field = fieldForKey(coverageKey, evidence);
@@ -521,6 +678,21 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   }
 
   if (coverageKey.startsWith('query.field.')) return simple(`查询条件-${coverageKey.slice('query.field.'.length)}`, `在 [${coverageKey.slice('query.field.'.length)}] 输入页面允许的有效查询条件并执行查询`, '查询结果与该查询条件匹配。');
+  // ⚠ 批3（T3-03）兜底：查询族键（`query.fields` / `list.query`）正常路径下会展开成
+  //   业务动作变体（见 queryFamilyVariants），只有**证据不足以展开任何变体**时
+  //   才会落到这里 ⇒ 产出一条通用查询步（诚实降级，不臆造具体动作与数据）。
+  if (coverageKey === 'query.fields' || coverageKey === 'list.query') {
+    const namedField = namedEvidenceFields(evidence)[0]?.name;
+    const area = resultAreaWord(evidence);
+    return simple(
+      '查询条件',
+      namedField
+        ? `在【${namedField}】录入页面允许的有效查询条件，执行查询`
+        : '查看页面的查询条件区并执行一次允许的查询',
+      `查询成功，${area}显示匹配的数据`,
+      'P0',
+    );
+  }
   if (coverageKey === 'query.clear') {
     const queryField = evidence?.fields[0]?.name;
     const clearControl = actionText(evidence, 'query', '清空');
@@ -685,17 +857,42 @@ export function generateActionScenarios(
   //   产出仍是逐列的 N 步。折叠后每个族 = 1 Step，族内成员集合（列名等）
   //   作为元数据随族键传给渲染层 ⇒ 步数收敛且信息零丢失。
   const families = normalizeCoverageKeyFamilies([...observedRaw, ...reviewRaw], evidence);
-  return families.map((family, index) => {
-    const coverageKey = family.familyKey;
-    const draft = draftFor(coverageKey, profile, evidence, ctx, family);
+  // ⚠ 2026-11-11 批3（T3-03）：**查询族展开为业务动作变体**（金标准形态）。
+  //   查询族（`query.fields` 独立查询组 / `list.query` 并入列表组的查询）不再 1 族 1 步，
+  //   而是按证据可支持的业务动作展开成多步（随机取值 / 用已有数据反查 / 查不存在的数据 / 清空条件）。
+  const drafts: ScenarioDraft[] = [];
+  for (const family of families) {
+    const variants = isQueryFamily(family) ? queryFamilyVariants(family, evidence) : [];
+    if (variants.length === 0) {
+      drafts.push(draftFor(family.familyKey, profile, evidence, ctx, family));
+      continue;
+    }
+    // 变体的观测态随**族**判定：族已观测 ⇒ 由它展开出的变体已观测（族继承规则）。
+    const observed = isObserved(family.familyKey, profile, evidence);
+    const reason = observed
+      ? ''
+      : reviewReason(evidence, `未观察到 ${family.familyKey} 所需的安全页面或设计证据`);
+    for (const variant of variants) {
+      drafts.push({
+        coverageKey: `${family.familyKey}.${variant.variantId}`,
+        scenarioName: variant.scenarioName,
+        priority: variant.priority,
+        operation: composeOperation(`${ctx.subModule}的${ctx.testPoint}`, variant.action),
+        expected: stripTrailingPeriod(styleText(variant.expected)),
+        observed,
+        reason,
+      });
+    }
+  }
+  return drafts.map((draft, index) => {
     const needsReview = !draft.observed;
     const stepIndex = index + 1;
     return {
-      scenarioId: `${profile.featureId}__${coverageKey}`,
+      scenarioId: `${profile.featureId}__${draft.coverageKey}`,
       featureId: profile.featureId,
       actionKind: profile.actionKind,
       scenarioName: draft.scenarioName,
-      coverageKey,
+      coverageKey: draft.coverageKey,
       priority: draft.priority,
       caseNo: profile.featureId,
       step: `Step${stepIndex}`,
@@ -716,12 +913,13 @@ export function buildCoverageManifest(
 ): CoverageManifest {
   const observedRaw = observedScenarioKeys(profile, evidence);
   const reviewRaw = reviewScenarioKeys(profile, evidence, observedRaw);
-  // ⚠ 清单口径必须与候选生成层**完全一致**（同一族键归一真源）：
+  // ⚠ 清单口径必须与候选生成层**完全一致**（同一族键归一真源 + 同一展开函数）：
   //   否则会出现「清单要求逐列键、用例却只产出族键」的缺口，
   //   或覆盖率分母口径漂移（本批起分母从「列数级」变为「族级」）。
-  const observedKeys = normalizeCoverageKeyFamilies(observedRaw, evidence).map((family) => family.familyKey);
-  const reviewKeys = normalizeCoverageKeyFamilies(reviewRaw, evidence)
-    .map((family) => family.familyKey)
+  // ⚠ 批3（T3-03）：查询族在清单侧同样展开为业务动作变体键
+  //   （`query.fields.<变体>` / `list.query.<变体>`），否则分母与实际步数会错位。
+  const observedKeys = expandFamilyCoverageKeys(normalizeCoverageKeyFamilies(observedRaw, evidence), evidence);
+  const reviewKeys = expandFamilyCoverageKeys(normalizeCoverageKeyFamilies(reviewRaw, evidence), evidence)
     .filter((key) => !observedKeys.includes(key));
   const requiredKeys = unique([...observedKeys, ...reviewKeys]);
   return { actionKind: profile.actionKind, requiredKeys, observedKeys, needsReviewKeys: reviewKeys, missingKeys: reviewKeys };

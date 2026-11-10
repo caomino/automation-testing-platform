@@ -81,11 +81,16 @@ describe('覆盖键不得出现空后缀（无名字段不参与键生成）', (
     const candidates = generateActionScenarios(profile({ actionKind: 'query' }), ev, {
       subModule: '用户管理', featureName: '用户管理', testPoint: '查询用户',
     });
-    // ⚠ 2026-11-11 批3（T3-02）：逐字段键 `query.field.<名称>` **折叠为查询族键** `query.fields`
-    //   （字段名作为族标签保留，不丢信息）⇒ 步数不再随字段数线性膨胀。
-    expect(candidates.map((c) => c.coverageKey)).toContain('query.fields');
+    // ⚠ 2026-11-11 批3（T3-02/T3-03）：逐字段键 `query.field.<名称>` **折叠为查询族键**
+    //   `query.fields`，并按证据展开成**业务动作变体**（`<族键>.<变体>`）。
+    //   本例证据只有一个无选项的文本字段、无列表数据 ⇒ 只展开出
+    //   「查不存在的数据」「清空条件」两个变体（诚实降级，不臆造随机取值/已有数据变体）。
+    const keys = candidates.map((c) => c.coverageKey);
+    expect(keys.every((key) => key.startsWith('query.fields.'))).toBe(true);
+    expect(keys).toContain('query.fields.absent');
+    expect(keys).toContain('query.fields.reset');
     // 空后缀键仍然不得出现
-    expect(candidates.map((c) => c.coverageKey).every((k) => !k.endsWith('.'))).toBe(true);
+    expect(keys.every((k) => !k.endsWith('.'))).toBe(true);
   });
 });
 
