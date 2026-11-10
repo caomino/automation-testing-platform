@@ -81,7 +81,11 @@ describe('覆盖键不得出现空后缀（无名字段不参与键生成）', (
     const candidates = generateActionScenarios(profile({ actionKind: 'query' }), ev, {
       subModule: '用户管理', featureName: '用户管理', testPoint: '查询用户',
     });
-    expect(candidates.map((c) => c.coverageKey)).toContain('query.field.名称');
+    // ⚠ 2026-11-11 批3（T3-02）：逐字段键 `query.field.<名称>` **折叠为查询族键** `query.fields`
+    //   （字段名作为族标签保留，不丢信息）⇒ 步数不再随字段数线性膨胀。
+    expect(candidates.map((c) => c.coverageKey)).toContain('query.fields');
+    // 空后缀键仍然不得出现
+    expect(candidates.map((c) => c.coverageKey).every((k) => !k.endsWith('.'))).toBe(true);
   });
 });
 

@@ -81,11 +81,20 @@ describe('覆盖键族归一：族键折叠', () => {
     expect(families[0].labels).toEqual(['字段甲', '字段乙']);
   });
 
-  it('非 list 族不受影响：query.field.* 保持原样（本批不改 query 族）', () => {
-    const keys = ['query.field.字段甲', 'query.field.字段乙', 'create.required.字段丙'];
-    const families = normalizeCoverageKeyFamilies(keys);
-    expect(families.map((family) => family.familyKey)).toEqual(keys);
-    expect(families.every((family) => family.labels.length === 0)).toBe(true);
+  it('查询族（批3）：query.field.* 折叠为 query.fields，字段名集合完整保留', () => {
+    const families = normalizeCoverageKeyFamilies([
+      'query.field.字段甲',
+      'query.field.字段乙',
+      'create.required.字段丙',
+    ]);
+    // 非查询族的键不受影响
+    expect(families.map((family) => family.familyKey)).toEqual([
+      'query.fields',
+      'create.required.字段丙',
+    ]);
+    const queryFamily = findCoverageKeyFamily(families, 'query.fields');
+    expect(queryFamily?.labels).toEqual(['字段甲', '字段乙']);
+    expect(queryFamily?.members.map((member) => member.role)).toEqual(['queryable', 'queryable']);
   });
 
   it('其它族与列表族共存时互不串扰', () => {
@@ -104,8 +113,74 @@ describe('覆盖键族归一：族键折叠', () => {
       'list.empty',
       'list.sort',
       'list.search',
-      'query.field.字段丁',
+      'query.fields',
     ]);
+  });
+});
+
+/**
+ * 批3（T3-02）：查询族归一。
+ *
+ * 关键区分（决定归属规则能否落地）：
+ * - `query.fields`  = **独立查询用例组**的查询能力（`query.field.*`）；
+ * - `list.query`    = **并入列表用例组**的查询能力（`list.query.field.*`）；
+ * - `list.search`   = **表格自带**筛选区的字段（`list.search.*`）。
+ * 三者必须是三个不同的族 ⇒ 否则无法区分「该组自带查询」与「查询被并入列表组」。
+ */
+describe('覆盖键族归一：查询族（批3）', () => {
+  it('list.query.field.* 折叠为 list.query（并入列表组的查询能力）', () => {
+    const families = normalizeCoverageKeyFamilies([
+      'list.query.field.字段甲',
+      'list.query.field.字段乙',
+    ]);
+    expect(families).toHaveLength(1);
+    expect(families[0].familyKey).toBe('list.query');
+    expect(families[0].familyId).toBe('list.query');
+    expect(families[0].labels).toEqual(['字段甲', '字段乙']);
+  });
+
+  it('独立查询族与并入列表组的查询族是两个不同的族（不合并）', () => {
+    const families = normalizeCoverageKeyFamilies([
+      'query.field.字段甲',
+      'list.query.field.字段乙',
+    ]);
+    expect(families.map((family) => family.familyKey)).toEqual(['query.fields', 'list.query']);
+  });
+
+  it('表格自带筛选族与页面级查询族是两个不同的族（不合并）', () => {
+    const families = normalizeCoverageKeyFamilies([
+      'list.search.字段甲',
+      'list.query.field.字段乙',
+    ]);
+    expect(families.map((family) => family.familyKey)).toEqual(['list.search', 'list.query']);
+  });
+
+  it('族键不被自己的成员前缀吞掉（幂等）', () => {
+    expect(familyOfKey('query.fields')?.familyKey).toBe('query.fields');
+    expect(familyOfKey('list.query')?.familyKey).toBe('list.query');
+    expect(foldCoverageKeys(['query.fields', 'list.query'])).toEqual(['query.fields', 'list.query']);
+    expect(foldCoverageKeys(foldCoverageKeys(['query.fields', 'list.query']))).toEqual([
+      'query.fields',
+      'list.query',
+    ]);
+  });
+
+  it('业务动作变体键不会被折回父族（变体与族是不同层级）', () => {
+    const folded = foldCoverageKeys(['query.fields.变体甲', 'list.query.变体乙']);
+    expect(folded).toEqual(['query.fields.变体甲', 'list.query.变体乙']);
+  });
+
+  it('空后缀不是有效成员（无法定位具体字段）', () => {
+    expect(familyOfKey('query.field.')).toBeUndefined();
+    expect(familyOfKey('list.query.field.')).toBeUndefined();
+  });
+
+  it('形态判据对任意后缀成立（不依赖具体字段名）', () => {
+    const suffixes = ['zzz', 'a.b', 'A B', '字段-1', 'x/y', 'Q1'];
+    const families = normalizeCoverageKeyFamilies(suffixes.map((name) => `query.field.${name}`));
+    expect(families).toHaveLength(1);
+    expect(families[0].familyKey).toBe('query.fields');
+    expect(families[0].labels).toEqual(suffixes);
   });
 });
 
@@ -183,5 +258,32 @@ describe('覆盖键族归一：证据补齐实体名', () => {
   it('无证据时不补齐（不臆造列名）', () => {
     const families = normalizeCoverageKeyFamilies(['list.display']);
     expect(families[0].labels).toEqual([]);
+  });
+
+  it('查询族在成员未携带字段名时，用证据里的具名控件补齐（筛选字段清单不丢）', () => {
+    const evidence = {
+      fields: [
+        { ref: 'f1', selector: '#f1', name: '字段甲' },
+        { ref: 'f2', selector: '#f2', name: '字段乙' },
+      ],
+    } as unknown as FeatureEvidence;
+    const families = normalizeCoverageKeyFamilies(['query.fields'], evidence);
+    expect(findCoverageKeyFamily(families, 'query.fields')?.labels).toEqual(['字段甲', '字段乙']);
+  });
+
+  it('并入列表组的查询族同样用证据补齐字段清单', () => {
+    const evidence = {
+      fields: [{ ref: 'f1', selector: '#f1', name: '字段甲' }],
+    } as unknown as FeatureEvidence;
+    const families = normalizeCoverageKeyFamilies(['list.query'], evidence);
+    expect(findCoverageKeyFamily(families, 'list.query')?.labels).toEqual(['字段甲']);
+  });
+
+  it('证据里没有具名控件时不补齐（不臆造字段名）', () => {
+    const evidence = {
+      fields: [{ ref: 'f1', selector: '#f1', name: '' }],
+    } as unknown as FeatureEvidence;
+    const families = normalizeCoverageKeyFamilies(['query.fields'], evidence);
+    expect(findCoverageKeyFamily(families, 'query.fields')?.labels).toEqual([]);
   });
 });

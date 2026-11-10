@@ -24,14 +24,22 @@
  *   覆盖协议的既有契约常量，与具体系统无关；本文件不引入任何**新的**系统相关常量。
  *
  * ## 批次边界
- * 本批只归一 **list 族**。`query.field.*` 等 query 族的归一属于下一批（批 3），
- * 此处**刻意不动**（避免两批改动互相污染，也避免 query 用例被提前改形）。
+ * - 批 2：归一 **list 族**（`list.display` / `list.sort` / `list.search`）。
+ * - 批 3（T3-02）：归一 **查询族** —— `query.field.*` → `query.fields`，
+ *   `list.query.field.*` → `list.query`。
+ *   两者**刻意分成两个族**：`query.fields` 是「独立查询用例组」的查询能力，
+ *   `list.query` 是「列表用例组里并入的查询能力」（归属规则见 `run()` 的归因逻辑）。
+ *   两者混为一族 ⇒ 无法区分「该用例组自带查询」和「查询被并入列表组」。
+ *
+ * ## 族键与后缀前缀的**互不前缀**约束
+ * 族键不得是本族后缀前缀的前缀，否则自折叠（`list.query` 被 `list.query.field.` 吞掉）。
+ * 本文件所有族键均满足：`list.display` / `list.sort` / `list.search` / `query.fields` / `list.query`。
  */
 
 import type { FeatureEvidence } from '@test-platform/contracts';
 
 /** 族成员在族内的语义角色（结构性质，与具体系统无关）。 */
-export type FamilyMemberRole = 'primary' | 'header' | 'column' | 'sortable' | 'searchable';
+export type FamilyMemberRole = 'primary' | 'header' | 'column' | 'sortable' | 'searchable' | 'queryable';
 
 /** 族内单个成员。 */
 export interface FamilyMember {
@@ -113,6 +121,36 @@ const FAMILY_SPECS: readonly FamilySpec[] = [
     familyKey: 'list.search',
     exactMembers: [],
     suffixMembers: { prefix: 'list.search.', role: 'searchable' },
+  },
+  {
+    /**
+     * 「查询族（独立查询用例组）」：逐个查询字段各写一步 ⇒ 步骤数随字段数线性膨胀。
+     *
+     * 金标准实测：查询类用例的 4 个步骤是**业务动作变体**（随机取一个下拉项 / 用列表已有数据查 /
+     * 查不存在的数据 / 清空条件），**不是**「一个字段一步」⇒ 字段级键必须折叠成族，
+     * 由渲染层展开成业务动作变体（见 actionScenarioEngine）。
+     *
+     * 族键取 `query.fields`：⛔ 不是 `query.field.` 的前缀（否则本族会被自己的成员前缀吞掉），
+     *   展开出的变体键 `query.fields.<变体>` 也不会被折回本族。
+     */
+    familyId: 'query.fields',
+    familyKey: 'query.fields',
+    exactMembers: [{ key: 'query.fields', role: 'primary' }],
+    suffixMembers: { prefix: 'query.field.', role: 'queryable' },
+  },
+  {
+    /**
+     * 「并入列表组的查询族」：列表页自带筛选表单时的查询能力（探索侧 `list.query.field.*`）。
+     *
+     * ⚠ 与 `list.search` 区分：`list.search` 是**表格自带**筛选区的字段，
+     *   `list.query` 是**页面级**筛选表单（表格容器之外的具名控件）的筛选能力。
+     * ⚠ 与 `query.fields` 区分：`query.fields` 表示「该用例组自带独立查询用例」，
+     *   `list.query` 表示「查询被并入列表用例组」（归属规则见 stage-case `run()` 的归因逻辑）。
+     */
+    familyId: 'list.query',
+    familyKey: 'list.query',
+    exactMembers: [{ key: 'list.query', role: 'primary' }],
+    suffixMembers: { prefix: 'list.query.field.', role: 'queryable' },
   },
 ];
 
@@ -219,20 +257,26 @@ export function findCoverageKeyFamily(
 /**
  * 用证据补齐族内实体名清单（仅在成员未携带实体名时补齐，绝不覆盖已观测到的成员值）。
  *
- * ⚠ 补齐来源同样是**结构化**的：列族取表格列名、排序族取可排序列名、筛选族取筛选字段名，
- *   不含任何系统相关内容。
+ * ⚠ 补齐来源同样是**结构化**的：列族取表格列名、排序族取可排序列名、筛选族取筛选字段名、
+ *   查询族取页面级具名表单控件名；不含任何系统相关内容。
  */
 function enrichWithEvidence(families: readonly CoverageKeyFamily[], evidence?: FeatureEvidence): void {
   const table = evidence?.tables?.[0];
-  if (!table) return;
+  // 查询族（独立查询组 / 并入列表组的查询）的实体名 = 页面级具名表单控件名。
+  // ⚠ 走证据是为了在「族键已存在但成员键缺失」的历史/精简证据下也不丢字段清单。
+  const queryFieldNames = (evidence?.fields ?? [])
+    .map((field) => String(field.name ?? '').trim())
+    .filter((name) => name.length > 0);
   for (const family of families) {
     if (family.labels.length > 0) continue;
     if (family.familyId === 'list.columns') {
-      family.labels = [...table.columns];
+      family.labels = table ? [...table.columns] : [];
     } else if (family.familyId === 'list.sort') {
-      family.labels = [...(table.sortableColumns ?? [])];
+      family.labels = table ? [...(table.sortableColumns ?? [])] : [];
     } else if (family.familyId === 'list.search') {
-      family.labels = [...(table.filterFields ?? [])];
+      family.labels = table ? [...(table.filterFields ?? [])] : [];
+    } else if (family.familyId === 'query.fields' || family.familyId === 'list.query') {
+      family.labels = [...queryFieldNames];
     }
   }
 }
