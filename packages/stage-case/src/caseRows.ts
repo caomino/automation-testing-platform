@@ -8,6 +8,7 @@
  */
 import { DEFAULT_FEATURE_COLUMNS, type CaseRow, type FeatureEvidence, type FeatureProfile, type FeatureRow, type QualityGateIssue } from '@test-platform/contracts';
 import { buildCoverageManifest } from './actionScenarioEngine';
+import { foldCoverageKeys } from './coverageKeyFamily';
 
 const FC = DEFAULT_FEATURE_COLUMNS;
 
@@ -91,7 +92,10 @@ export function sanitizeCaseRowsAgainstFeatureRows(
     const actualKeys = new Set<string>();
     const observedActualKeys = new Set<string>();
     for (const row of caseRows.flat().filter((item) => item.featureId === featureId)) {
-      for (const key of row.coverageKeys ?? []) {
+      // ⚠ 2026-11-11 批2（T2-03）：行上的 coverageKeys 与 manifest 必须用**同一个**
+      //   族键归一真源（coverageKeyFamily）比较，否则会出现「清单要求族键、行却带
+      //   逐列键」的口径错位（例如历史产物里仍带 list.column.* 的行）。
+      for (const key of foldCoverageKeys(row.coverageKeys ?? [], featureEvidence?.[featureId])) {
         actualKeys.add(key);
         if (!row.needsReview && row.evidenceLevel !== 'needs_review') observedActualKeys.add(key);
       }

@@ -6,6 +6,8 @@
  */
 import type { ActionKind, CoverageManifest, FeatureEvidence } from '@test-platform/contracts';
 import type { CoverageCategory, CoverageDecision } from '@test-platform/contracts';
+import { foldCoverageKeys } from './coverageKeyFamily';
+import { observedListCoverageKeys } from './actionScenarioEngine';
 
 /** 权限类（明确覆盖角色/权限拒绝） */
 const PERMISSION_KEYS = new Set([
@@ -75,18 +77,7 @@ export function planCoverage(
     ...(actionKind === 'query' || actionKind === 'reset'
       ? namedFields.map((field) => `query.field.${field.name}`)
       : []),
-    ...(actionKind === 'list' && evidence.tables[0]
-      ? [
-        'list.display',
-        ...(evidence.tables[0].columns.length > 0 ? ['list.headers'] : []),
-        ...(evidence.tables[0].hasEmptyState ? ['list.empty'] : []),
-        ...(evidence.tables[0].hasPagination ? ['list.pagination'] : []),
-        ...(evidence.tables[0].hasSorting || (evidence.tables[0].sortableColumns?.length ?? 0) > 0 ? ['list.sort'] : []),
-        ...evidence.tables[0].columns.map((column) => `list.column.${column}`),
-        ...(evidence.tables[0].sortableColumns ?? []).map((column) => `list.sort.${column}`),
-        ...(evidence.tables[0].filterFields ?? []).map((field) => `list.search.${field}`),
-      ]
-      : []),
+    ...(actionKind === 'list' ? observedListCoverageKeys(evidence) : []),
     ...namedFields.flatMap((field) => [
       ...(field.required ? [`${actionKind}.required.${field.name}`] : []),
       ...(field.pattern ? [`${actionKind}.pattern.${field.name}`] : []),
@@ -96,8 +87,12 @@ export function planCoverage(
       ...(actionKind === 'update' && field.readonly ? [`update.readonly.${field.name}`] : []),
     ]),
   ] : [];
-  const requiredKeys = manifest?.requiredKeys ?? [...new Set(dynamicKeys)];
-  const observedKeys = new Set(manifest?.observedKeys ?? dynamicKeys);
+  // ⚠ 2026-11-11 批2（T2-03）：覆盖键**族归一**必须走单一真源（coverageKeyFamily），
+  //   与候选生成层（actionScenarioEngine）完全一致。
+  //   ⚠ 统计口径变化（预期内）：normal 类的**分母从「列数级」变为「族级」** ——
+  //     一个 10 列列表原先占 12 个分母位，折叠后只占 1 个。分母变小 ⇒ 覆盖率更真实。
+  const requiredKeys = foldCoverageKeys(manifest?.requiredKeys ?? [...new Set(dynamicKeys)], evidence);
+  const observedKeys = new Set(foldCoverageKeys(manifest?.observedKeys ?? dynamicKeys, evidence));
 
   const decisions = {} as Record<CoverageCategory, CoverageDecision>;
   const reasons: string[] = [];

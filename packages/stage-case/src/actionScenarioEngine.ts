@@ -80,7 +80,14 @@ function structuredObservedKeys(profile: FeatureProfile, evidence: FeatureEviden
   return [];
 }
 
-function tableObservedKeys(evidence: FeatureEvidence | undefined): string[] {
+/**
+ * 列表类覆盖键的派生（**单一真源**）。
+ *
+ * ⚠ 2026-11-11 批2（T2-03）：本函数此前在 `coveragePlanner` 里被**重复实现**了一份，
+ *   导致「覆盖清单口径」与「用例生成口径」各算各的（两套派生实现）。
+ *   现导出为共享实现，coveragePlanner 改为引用本函数 ⇒ 全仓只有一份列表派生逻辑。
+ */
+export function observedListCoverageKeys(evidence: FeatureEvidence | undefined): string[] {
   const table = evidence?.tables[0];
   if (!table) return [];
   return unique([
@@ -135,7 +142,7 @@ function observedScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence
     ...(profile.actionKind === 'update'
       ? evidence.fields.filter((field) => field.defaultValue !== undefined).map((field) => `update.echo.${field.name}`)
       : []),
-    ...(profile.actionKind === 'list' ? tableObservedKeys(evidence) : []),
+    ...(profile.actionKind === 'list' ? observedListCoverageKeys(evidence) : []),
   ];
   const derived = unique([
     ...structuredObservedKeys(profile, evidence),
