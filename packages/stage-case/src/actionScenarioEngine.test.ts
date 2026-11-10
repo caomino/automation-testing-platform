@@ -537,9 +537,11 @@ describe('review batch 2 coverage and AI gates', () => {
 
     const byKey = (rows: ReturnType<typeof generateActionScenarios>, key: string) =>
       rows.find((row) => row.coverageKey === key)!;
-    expect(byKey(list, 'list.column.用户名')).toEqual(
+    // ⚠ 批2（T2-02）：列表列族（list.display / list.headers / list.column.*）折叠为 1 步，
+    //   逐列键不再单独成步；列名清单落在 expected 里。
+    expect(byKey(list, 'list.display')).toEqual(
       expect.objectContaining({
-        scenarioName: expect.stringContaining('用户名'),
+        scenarioName: expect.stringContaining('列表'),
         operation: expect.stringContaining('列表'),
         expected: expect.stringContaining('用户名'),
       }),
@@ -660,7 +662,8 @@ describe('review batch 2 coverage and AI gates', () => {
           selector: '#list',
           columns: ['姓名'],
           rowCount: 1,
-          hasPagination: false,
+          // ⚠ 批2（T2-02）：列族折叠后清单只要求族键，行缺分页键 ⇒ 仍应报「缺少 coverageKey」。
+          hasPagination: true,
           hasSorting: false,
           hasFilter: false,
           hasEmptyState: false,

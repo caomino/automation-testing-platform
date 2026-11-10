@@ -5,9 +5,10 @@ import { generateActionScenarios } from './actionScenarioEngine';
 /**
  * 批次 E（2026-10-27）：Step 精细度 —— 把**实测到的真实列名**写进 Step 文案。
  *
- * 目标形态（用户截图）：列表类用例的「输入及操作说明」与「预期结果」都要复述真实列名，
- * 例如「查看列表区域显示的审核名称、权限子菜单…列和内容」/
- * 「列表区域正常展示，列显示完整，审核名称、权限子菜单…等列均可正常显示」。
+ * ⚠ 批2（T2-02）形态更新：列表用例**收敛为族级步数**后，
+ *   「真实列名」的落点从 operation + expected 两处，改为**只落在 expected**
+ *   （金标准句式：operation 一句动作，expected 复述列名清单）。
+ *   逐列成步已不再成立（list.display / list.headers / list.column.* 折叠为 1 步）。
  */
 
 function profile(actionKind: FeatureProfile['actionKind'] = 'list'): FeatureProfile {
@@ -45,46 +46,57 @@ function evidenceWithColumns(columns: string[]): FeatureEvidence {
 
 const ctx = { subModule: '用户管理', featureName: '用户管理', testPoint: '列表展示', precondition: '已登录' };
 
-describe('批次E：Step 注入真实列名', () => {
-  it('list.display 的操作说明与预期结果都复述真实列名', () => {
+describe('批次E：Step 注入真实列名（批2 族级步数形态）', () => {
+  it('list.display 的预期结果复述真实列名', () => {
     const columns = ['审核名称', '权限子菜单', '审核申请', '列表显示'];
     const candidates = generateActionScenarios(profile('list'), evidenceWithColumns(columns), ctx);
     const display = candidates.find((c) => c.coverageKey === 'list.display');
     expect(display).toBeDefined();
-    expect(display!.operation).toContain('审核名称');
-    expect(display!.operation).toContain('权限子菜单');
     expect(display!.expected).toContain('审核名称');
-    expect(display!.expected).toContain('列显示完整');
+    expect(display!.expected).toContain('权限子菜单');
+    expect(display!.expected).toContain('等字段信息');
   });
 
-  it('list.headers 复述真实列标题', () => {
+  it('list.display 的操作说明是**一句动作**（不再把列名塞进 operation）', () => {
     const columns = ['用户ID', '登录名称'];
     const candidates = generateActionScenarios(profile('list'), evidenceWithColumns(columns), ctx);
-    const headers = candidates.find((c) => c.coverageKey === 'list.headers');
-    expect(headers).toBeDefined();
-    expect(headers!.operation).toContain('用户ID');
-    expect(headers!.expected).toContain('登录名称');
+    const display = candidates.find((c) => c.coverageKey === 'list.display');
+    expect(display!.operation).toContain('查看当前页面的列表数据内容');
+    expect(display!.operation).not.toMatch(/^\s*\d+\s*[.、]/);
+    expect(display!.operation).not.toContain('\n');
   });
 
-  it('无实测列名时，文案与改动前一致（不出现空清单）', () => {
+  it('表头与列名合并进同一 Step（list.headers 不再单独成步）', () => {
+    const columns = ['用户ID', '登录名称'];
+    const candidates = generateActionScenarios(profile('list'), evidenceWithColumns(columns), ctx);
+    expect(candidates.filter((c) => c.coverageKey === 'list.headers')).toHaveLength(0);
+    const display = candidates.find((c) => c.coverageKey === 'list.display');
+    expect(display!.expected).toContain('用户ID');
+    expect(display!.expected).toContain('登录名称');
+  });
+
+  it('无实测列名时，文案不出现空清单', () => {
     const candidates = generateActionScenarios(profile('list'), evidenceWithColumns([]), ctx);
     const display = candidates.find((c) => c.coverageKey === 'list.display');
     expect(display).toBeDefined();
-    expect(display!.operation).toContain('查看列表区域的默认数据、加载状态和提示信息');
-    expect(display!.operation).not.toContain('等列');
-    // ⚠ 预期结果句末不带句号（金标准口径，T1-03）：「列表区域可读取，页面无异常」
-    expect(display!.expected).toBe('列表区域可读取，页面无异常');
+    expect(display!.operation).toContain('查看当前页面的列表数据内容');
+    expect(display!.expected).not.toContain('等字段信息');
+    // ⚠ 预期结果句末不带句号（金标准口径，T1-03）
+    expect(display!.expected).not.toMatch(/[。.]\s*$/);
   });
 
-  it('list.column.X 逐列生成 Step（列名逐条出现）', () => {
+  it('list.column.X 列族折叠为 1 步，列名全量出现在 expected', () => {
     const columns = ['用户ID', '登录名称', '所属部门'];
     const candidates = generateActionScenarios(profile('list'), evidenceWithColumns(columns), ctx);
-    const columnSteps = candidates.filter((c) => c.coverageKey.startsWith('list.column.'));
-    expect(columnSteps.map((c) => c.coverageKey).sort())
-      .toEqual(['list.column.所属部门', 'list.column.用户ID', 'list.column.登录名称']);
-    for (const step of columnSteps) {
-      // 公司风格用中文方括号：【用户ID】
-      expect(step.operation).toMatch(/查看表格列 【.+?】 的列标题和单元格内容/);
+    // 逐列键不再单独成步
+    expect(candidates.filter((c) => c.coverageKey.startsWith('list.column.'))).toHaveLength(0);
+    // 列族只产出 1 步
+    const columnFamily = candidates.filter((c) => c.coverageKey === 'list.display');
+    expect(columnFamily).toHaveLength(1);
+    // 列名全量落在 expected 里（一个不少）
+    for (const column of columns) {
+      expect(columnFamily[0].expected).toContain(column);
     }
+    expect(columnFamily[0].expected).toContain('用户ID、登录名称、所属部门');
   });
 });

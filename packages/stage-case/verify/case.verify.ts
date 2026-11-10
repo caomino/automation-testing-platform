@@ -9,6 +9,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { run, CaseGenerationBlockedError } from '../src/index';
 import { computeFeatureFingerprint } from '../src/featureSnapshot';
 import { createEvidenceDigest } from '../src/evidenceDigest';
+import { foldCoverageKeys } from '../src/coverageKeyFamily';
 import type {
   CaseAIClient,
   CaseInput,
@@ -473,8 +474,10 @@ describe('stage-case 骨架契约（feature-driven）', () => {
       .map((row) => row.coverageKeys?.[0]);
     expect(createCoverageKeys).toEqual(createObservedEvidence.coverageKeys);
     expect(createCoverageKeys).toHaveLength(3);
-    expect(listCoverageKeys).toEqual(listObservedEvidence.coverageKeys);
-    expect(listCoverageKeys).toHaveLength(4);
+    // ⚠ 批2（T2-02）：列表覆盖键按**族**归一 ⇒ 产出的是族键（list.display / list.search），
+    //   而不是逐列键（list.headers / list.column.*）；被折叠的键不再单独成步。
+    expect(listCoverageKeys).toEqual(foldCoverageKeys(listObservedEvidence.coverageKeys));
+    expect(listCoverageKeys).toHaveLength(2);
   });
 
   it('Given no AI and observed page controls, When generating, Then it renders real names in Chinese brackets', async () => {
@@ -1631,7 +1634,7 @@ describe('动作矩阵（端到端）+ AI 仅润色', () => {
       byFeature('HIS_USER_LIST_01').some((row) => row.coverageKeys?.includes('list.pagination')),
     ).toBe(true);
     expect(
-      byFeature('HIS_USER_LIST_01').some((row) => row.coverageKeys?.includes('list.sort.用户名')),
+      byFeature('HIS_USER_LIST_01').some((row) => row.coverageKeys?.includes('list.sort')),
     ).toBe(true);
     expect(
       byFeature('HIS_USER_CREATE_01').some((row) =>
