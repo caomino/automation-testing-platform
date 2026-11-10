@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { FeatureEvidence, FeatureProfile } from '@test-platform/contracts';
 import { refineScenarioText, type CaseAIClient } from './aiCaseRows';
-import type { ScenarioContext } from './templateScenarioEngine';
+import type { ScenarioContext } from './scenarioContext';
 
 /**
  * 批次 F（2026-10-27）：知识库指令控制 AI 写测试用例。

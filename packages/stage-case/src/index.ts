@@ -30,7 +30,7 @@ import { gateFeatureEvidence } from './evidenceGate';
 import { resolveFeatureScope } from './featureScope';
 import { generateActionScenarios, buildCoverageManifest } from './actionScenarioEngine';
 import { QUERY_MERGED_REASON, buildQueryLandingIndex, hasListQueryKeys, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
-import type { ScenarioContext } from './templateScenarioEngine';
+import type { ScenarioContext } from './scenarioContext';
 import { planCoverage } from './coveragePlanner';
 import { polishCandidates, AiPolishFailure, type AiFormatRejection } from './aiGenerator';
 import { mergeCaseProducts, extractCaseRows } from './merge';

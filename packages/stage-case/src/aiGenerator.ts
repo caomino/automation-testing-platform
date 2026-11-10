@@ -13,7 +13,7 @@ import {
   type AiFailureCategory,
   type CaseAIClient,
 } from './aiCaseRows';
-import type { ScenarioContext } from './templateScenarioEngine';
+import type { ScenarioContext } from './scenarioContext';
 
 export type PolishedMap = Map<string, { operation: string; expected: string }>;
 
