@@ -400,12 +400,16 @@ describe('review batch 2 coverage and AI gates', () => {
       deleteEvidence,
       ctx,
     );
+    // ⚠ 批5（T5-03）：弹窗容器是**结构证据** ⇒ 确认 / 取消两个反向分支由结构推导得出，
+    //   以 `derived` 放行（可见、可执行），⛔ 但**绝不能**标成 observed（不得伪装实测）。
     expect(rows.find((item) => item.coverageKey === 'delete.confirm')).toEqual(
-      expect.objectContaining({ needsReview: true }),
+      expect.objectContaining({ needsReview: false, evidenceLevel: 'derived' }),
     );
+    expect(rows.find((item) => item.coverageKey === 'delete.confirm')?.evidenceLevel).not.toBe('observed');
     expect(rows.find((item) => item.coverageKey === 'delete.cancel')).toEqual(
-      expect.objectContaining({ needsReview: true }),
+      expect.objectContaining({ needsReview: false, evidenceLevel: 'derived' }),
     );
+    expect(rows.find((item) => item.coverageKey === 'delete.cancel')?.evidenceLevel).not.toBe('observed');
   });
 
   it('未精确观察到的删除、导入、导出入口保持 needs_review', () => {
@@ -629,7 +633,12 @@ describe('review batch 2 coverage and AI gates', () => {
       dialogEvidence,
       { featureName: '用户管理', subModule: '用户', testPoint: '删除用户' },
     );
-    expect(dialogManifest.needsReviewKeys).toEqual(expect.arrayContaining(['delete.confirm', 'delete.cancel']));
+    // ⚠ 批5（T5-03）：弹窗推导出的确认 / 取消分支**不再进 needsReview**（已由结构推导放行），
+    //   但仍**不是 observed** ⇒ 落在 missingKeys（required 中尚未被 observed 覆盖）。
+    expect(dialogManifest.needsReviewKeys).not.toContain('delete.confirm');
+    expect(dialogManifest.needsReviewKeys).not.toContain('delete.cancel');
+    expect(dialogManifest.observedKeys).not.toContain('delete.confirm');
+    expect(dialogManifest.observedKeys).not.toContain('delete.cancel');
     expect(dialogManifest.missingKeys).toEqual(expect.arrayContaining(['delete.confirm', 'delete.cancel']));
     expect(byKey(remove, 'delete.confirm')).toEqual(
       expect.objectContaining({

@@ -80,12 +80,15 @@ describe('T5-02：覆盖清单四槽位齐全', () => {
     expect(Array.isArray(manifest.needsReviewKeys)).toBe(true);
     expect(Array.isArray(manifest.missingKeys)).toBe(true);
 
-    // required = observed ∪ needsReview（互斥且完备）
-    expect(new Set([...manifest.observedKeys, ...manifest.needsReviewKeys])).toEqual(
+    // required = observed ∪ derived ∪ needsReview（互斥且完备）
+    const derivedKeys = manifest.requiredKeys.filter(
+      (key) => !manifest.observedKeys.includes(key) && !manifest.needsReviewKeys.includes(key),
+    );
+    expect(new Set([...manifest.observedKeys, ...derivedKeys, ...manifest.needsReviewKeys])).toEqual(
       new Set(manifest.requiredKeys),
     );
     expect(manifest.observedKeys.filter((key) => manifest.needsReviewKeys.includes(key))).toEqual([]);
-    // missing = required 中尚未被 observed 覆盖的键
+    // missing = required 中尚未被 observed 覆盖的键（含结构推导的 derived 键）
     expect(new Set(manifest.missingKeys)).toEqual(
       new Set(manifest.requiredKeys.filter((key) => !manifest.observedKeys.includes(key))),
     );

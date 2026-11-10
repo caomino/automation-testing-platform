@@ -1,5 +1,11 @@
 import type { ActionKind, CoverageManifest, FeatureEvidence, FeatureProfile, ScenarioCandidate } from '@test-platform/contracts';
 import { normalizeCoverageKeyFamilies, familyOfKey, type CoverageKeyFamily } from './coverageKeyFamily';
+import {
+  extractStructuralEvidence,
+  natureOfCoverageKey,
+  supportsDerivedOutcome,
+  type StructuralEvidence,
+} from './coverageApplicability';
 
 export interface ActionScenarioContext {
   featureName: string;
@@ -7,8 +13,19 @@ export interface ActionScenarioContext {
   testPoint: string;
 }
 
+/**
+ * 场景的**证据级别**（与 contracts 的 `evidenceLevel` 枚举一致，不新增契约）。
+ *
+ * - `observed`：场景断言的是**已观测事实**（元素存在、列表有列、表单可打开、查询可执行）。
+ * - `derived`：场景断言的是**由结构性质推导的结果**（必填校验提示、取消后无变更、确认弹窗、
+ *   边界超限提示…）—— 只读探索**无法直接观测**这些交互结果 ⇒ 不得伪装成实测。
+ * - `needs_review`：**无任何依据** ⇒ 必须人工补充，不得生成可执行用例。
+ */
+type ScenarioLevel = 'observed' | 'derived' | 'needs_review';
+
 type ScenarioDraft = Pick<ScenarioCandidate, 'coverageKey' | 'scenarioName' | 'priority' | 'operation' | 'expected'> & {
-  observed: boolean;
+  /** 证据级别（三档，见上） */
+  level: ScenarioLevel;
   reason: string;
 };
 
@@ -331,12 +348,27 @@ function actionText(evidence: FeatureEvidence | undefined, kind: ActionKind, fal
   return evidence?.actionEntries.find((entry) => entry.actionKind === kind && entry.observed)?.text || fallback;
 }
 
+/**
+ * 收集「证据侧拿不准」的覆盖键（**复核候选池**）。
+ *
+ * ⚠ 2026-11-11 批5（T5-03）：**反向键不再一律进 review**。
+ *   本函数只负责把「证据侧未确证」的键收进候选池，**最终级别由 `resolveScenarioLevel` 判定**：
+ *   - 有结构证据支撑（字段必填属性 / 弹窗容器 / 可写动作…）⇒ 以 `derived` 放行（可见、可执行）；
+ *   - 无结构证据 ⇒ 诚实降级为 `needs_review`（不可见，待人工补充）。
+ *   ⛔ `derived` **不是** `observed`：结构推导不得伪装成实测。
+ *
+ * @param profile 功能点档案
+ * @param evidence 功能点证据
+ * @param observedKeys 已观测到的覆盖键（避免重复收集）
+ */
 function reviewScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence | undefined, observedKeys: string[]): string[] {
   const reviewOnlyKeys = [
     ...(evidence?.actionEntries.filter((entry) => !entry.observed).map((entry) => `${entry.actionKind}.entry`) ?? []),
     // ⚠ `evidence?.containers.some(...)` 的可选链只覆盖到 `containers`，
     // containers 缺失时 `.some` 仍会抛 TypeError（实测遗留证据包缺该字段即崩）。
     // 必须写成 `(evidence?.containers ?? []).some(...)`。
+    // ⚠ 批5（T5-03）：**弹窗容器是结构证据** ⇒ 确认 / 取消两个反向分支由此**结构推导**得出，
+    //   以 `derived` 放行（不再一律进 review），⛔ 不得标成 observed。
     ...((evidence?.containers ?? []).some((container) => container.kind === 'dialog')
       && (profile.actionKind === 'delete' || profile.actionKind === 'batch_delete')
       ? [`${profile.actionKind}.confirm`, `${profile.actionKind}.cancel`]
@@ -802,13 +834,60 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   );
 }
 
+/**
+ * 判定场景的**证据级别**（observed / derived / needs_review）。
+ *
+ * ## 三档语义（保证不伪装实测）
+ * - `observed`：断言的是**已观测事实**。
+ * - `derived`：断言的是**由结构性质推导的结果**（只读探索无法直接观测的交互结果）。
+ * - `needs_review`：**无任何依据** ⇒ 必须人工补充。
+ *
+ * ## 判定顺序（自上而下，短路）
+ * 1. **上游显式声明待复核**（`manifest.needsReviewKeys` / `missingKeys`）⇒ 保持 `needs_review`
+ *    （尊重上游的明确判断，不擅自放行）。
+ * 2. 断言「事实」⇒ 实测到即 `observed`，否则 `needs_review`。
+ * 3. 断言「结果」⇒
+ *    - 上游**显式声明已观测**（`manifest.observedKeys`）⇒ `observed`；
+ *    - 有**结构证据支撑**（见 coverageApplicability）⇒ `derived`（**放行**反向分支）；
+ *    - 否则 ⇒ `needs_review`（诚实降级，绝不生成假的实测）。
+ *
+ * @param coverageKey 覆盖键
+ * @param observed 该键在证据侧的观测判定结果
+ * @param evidence 功能点证据
+ * @param structure 结构性质
+ */
+function resolveScenarioLevel(
+  coverageKey: string,
+  observed: boolean,
+  evidence: FeatureEvidence | undefined,
+  structure: StructuralEvidence,
+): ScenarioLevel {
+  const manifest = evidence?.coverageManifest;
+  const explicitlyUncertain = [
+    ...(manifest?.needsReviewKeys ?? []),
+    ...(manifest?.missingKeys ?? []),
+  ].includes(coverageKey);
+  if (explicitlyUncertain) return 'needs_review';
+
+  if (natureOfCoverageKey(coverageKey) === 'fact') {
+    return observed ? 'observed' : 'needs_review';
+  }
+
+  // 「结果型」场景：只有**上游显式声明已观测**才算实测。
+  // ⚠ 绝不把「字段存在 / 表单可达」当成「校验行为已观测」—— 那是把推导伪装成实测。
+  if ((manifest?.observedKeys ?? []).includes(coverageKey)) return 'observed';
+  return supportsDerivedOutcome(coverageKey, structure) ? 'derived' : 'needs_review';
+}
+
 function draftFor(coverageKey: string, profile: FeatureProfile, evidence: FeatureEvidence | undefined, ctx: ActionScenarioContext, family?: CoverageKeyFamily): ScenarioDraft {
   const observed = isObserved(coverageKey, profile, evidence);
+  const structure = extractStructuralEvidence(evidence);
+  const level = resolveScenarioLevel(coverageKey, observed, evidence, structure);
   const dialogReview = (coverageKey === 'delete.confirm' || coverageKey === 'delete.cancel')
     && (evidence?.containers ?? []).some((container) => container.kind === 'dialog')
-    && !observed;
+    && level === 'needs_review';
   const updateEchoReview = coverageKey.startsWith('update.echo.')
-    && !isObserved(coverageKey, profile, evidence);
+    && level === 'needs_review';
   const reason = dialogReview
     ? `已观察到删除弹窗，但未观察到${coverageKey.endsWith('.confirm') ? '确认' : '取消'}按钮`
     : updateEchoReview
@@ -817,7 +896,7 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
   return {
     coverageKey,
     ...renderScenarioText(coverageKey, ctx, evidence, family),
-    observed,
+    level,
     reason,
   };
 }
@@ -857,15 +936,21 @@ function buildScenarioDrafts(
     const reason = observed
       ? ''
       : reviewReason(evidence, `未观察到 ${family.familyKey} 所需的安全页面或设计证据`);
+    const structure = extractStructuralEvidence(evidence);
     for (const variant of variants) {
+      const variantKey = `${family.familyKey}.${variant.variantId}`;
+      // ⚠ 变体键的级别**逐条判定**（不随族一刀切）：
+      //   「查不存在的数据」断言的是**未达成的结果**（结果区为空）⇒ 由结构推导 ⇒ derived；
+      //   其余变体断言的是「查询可执行」这一事实 ⇒ 随族保持 observed。
+      const level = resolveScenarioLevel(variantKey, observed, evidence, structure);
       drafts.push({
-        coverageKey: `${family.familyKey}.${variant.variantId}`,
+        coverageKey: variantKey,
         scenarioName: variant.scenarioName,
         priority: variant.priority,
         operation: composeOperation(`${ctx.subModule}的${ctx.testPoint}`, variant.action),
         expected: stripTrailingPeriod(styleText(variant.expected)),
-        observed,
-        reason,
+        level,
+        reason: level === 'needs_review' ? reason : '',
       });
     }
   }
@@ -885,7 +970,7 @@ export function generateActionScenarios(
 ): ScenarioCandidate[] {
   const drafts = buildScenarioDrafts(profile, evidence, ctx);
   return drafts.map((draft, index) => {
-    const needsReview = !draft.observed;
+    const needsReview = draft.level === 'needs_review';
     const stepIndex = index + 1;
     return {
       scenarioId: `${profile.featureId}__${draft.coverageKey}`,
@@ -898,7 +983,7 @@ export function generateActionScenarios(
       step: `Step${stepIndex}`,
       operation: draft.operation,
       expected: draft.expected,
-      evidenceLevel: draft.observed ? 'observed' : 'needs_review',
+      evidenceLevel: draft.level,
       needsReview,
       ...(needsReview ? { reviewReason: draft.reason } : {}),
     };
@@ -926,13 +1011,16 @@ export function buildCoverageManifest(
 ): CoverageManifest {
   const drafts = buildScenarioDrafts(profile, evidence, _ctx);
   const requiredKeys = unique(drafts.map((draft) => draft.coverageKey));
-  const observedKeys = unique(drafts.filter((draft) => draft.observed).map((draft) => draft.coverageKey));
-  const reviewKeys = unique(drafts.filter((draft) => !draft.observed).map((draft) => draft.coverageKey));
+  const observedKeys = unique(drafts.filter((draft) => draft.level === 'observed').map((draft) => draft.coverageKey));
+  const derivedKeys = unique(drafts.filter((draft) => draft.level === 'derived').map((draft) => draft.coverageKey));
+  const reviewKeys = unique(drafts.filter((draft) => draft.level === 'needs_review').map((draft) => draft.coverageKey));
   return {
     actionKind: profile.actionKind,
     requiredKeys,
     observedKeys,
     needsReviewKeys: reviewKeys,
-    missingKeys: reviewKeys,
+    // 契约：missingKeys = requiredKeys 中**尚未被 observed 覆盖**的键
+    // （含结构推导的 derived 键 —— 它们被覆盖了，但**不是实测**）。
+    missingKeys: unique([...derivedKeys, ...reviewKeys]),
   };
 }

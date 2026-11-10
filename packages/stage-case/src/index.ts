@@ -326,9 +326,15 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
         || effectiveEvidence?.evidenceLevel === 'needs_review'
         || (effectiveEvidence?.reviewReason?.includes('写入风险') === true
           || effectiveEvidence?.uncovered?.some((item) => item.kind === 'write_required_state' || item.kind === 'no_safe_sample' || item.kind === 'cross_origin_iframe' || item.kind === 'closed_shadow_dom'));
+    // ⚠ 2026-11-11 批5（T5-03）：**放行 `derived`**（结构推导的反向分支）。
+    //   `derived` = 该场景的行为由**结构性质**推导（字段必填属性 / 弹窗容器 / 可写动作…），
+    //   只读探索无法直接观测 ⇒ 它**不是实测**，但它是**可执行的结构事实**，必须可见。
+    //   ⛔ `needsReview === true` 的候选**一律不得放行**（无依据 ⇒ 必须人工补充）。
     const visibleCandidates = unsafeEvidence
       ? []
-      : candidates.filter((candidate) => candidate.evidenceLevel === 'observed' && !candidate.needsReview);
+      : candidates.filter((candidate) =>
+        (candidate.evidenceLevel === 'observed' || candidate.evidenceLevel === 'derived')
+        && !candidate.needsReview);
     if (visibleCandidates.length === 0) {
       featureResults.push(makeResult(
         item,
