@@ -28,12 +28,37 @@ import { DEFAULT_FEATURE_COLUMNS, FeatureEvidenceSchema } from '@test-platform/c
 
 /**
  * 判断字段标签是否疑似 DOM name/id token 泄漏（如 theSelect、btSelectItem、userName）。
- * 规则：纯英文/数字标识符、无中文字符、长度适中 → 视为不可读 token，应在字段采集中跳过（而非泄漏进用例）。
- * 仅当控件完全没有可读中文标签（aria-label/placeholder/关联 label 均缺失）时才命中，避免误伤带中文 placeholder 的正常字段。
+ *
+ * 两种**形态**都视为泄漏（形态判据，对任意系统成立，无任何具体串硬编码）：
+ *   ① 纯英文/数字标识符：theSelect / btSelectItem / userName（无中文字符、长度适中）；
+ *   ② **合成序号 token**：短字母前缀 +（可选分隔符）+ 纯数字后缀 —— fi3 / user2 / col1 / fi-3。
+ *      这类是采集器按序号生成的临时名（如 iframe 内表单控件的 ref = 'fi' + 序号），
+ *      同样不可读，一旦回退成字段名就会把 token 写进用例（如 query.field.fi3）。
+ *
+ * 仅当控件完全没有可读中文标签（aria-label/placeholder/关联 label 均缺失）时才命中，
+ * 避免误伤带中文 placeholder 的正常字段。
  */
 export function isLeakedToken(label: string | undefined): boolean {
   if (!label) return false;
-  return /^[A-Za-z][A-Za-z0-9_]*$/.test(label) && label.length <= 40 && !/[\u4e00-\u9fff]/.test(label);
+  const text = String(label).trim();
+  if (!text || text.length > 40) return false;
+  if (/[\u4e00-\u9fff]/.test(text)) return false; // 含中文 ⇒ 可读标签，不算泄漏
+  // 形态①：纯英文/数字标识符（theSelect / btSelectItem / userName）
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(text)) return true;
+  // 形态②：合成序号 token —— 短字母前缀 +（可选分隔符）+ 纯数字后缀（fi3 / user2 / col1 / fi-3）
+  return /^[A-Za-z]{1,8}[-_]?\d{1,6}$/.test(text);
+}
+
+/**
+ * 字段的**可读**名字：优先可读标签；标签缺失时回退 DOM ref，
+ * 但 **ref 是合成 token 形态时不用**（否则会把 'fi3' 这类临时名写成字段名）。
+ * 两者都拿不到 ⇒ 返回空串，调用方据此**不派生**字段级覆盖键（诚实降级，不伪装覆盖）。
+ */
+function readableFieldName(field: FieldSemantic): string {
+  const name = String(field.name ?? '').trim();
+  if (name) return name;
+  const ref = String(field.ref ?? '').trim();
+  return isLeakedToken(ref) ? '' : ref;
 }
 
 /** 日志器（结构类型，避免与具体 Logger 实现耦合；缺省静默） */
@@ -267,18 +292,24 @@ function deriveCoverageKeys(
     }
   }
   if (actionKind === 'query' || actionKind === 'reset') {
-    for (const field of fields) keys.add(`query.field.${field.name || field.ref}`);
+    for (const field of fields) {
+      // ⚠ 无可读字段名（标签缺失且 DOM ref 是合成 token）⇒ 不派生覆盖键，
+      //   避免产出 query.field.fi3 这类把 token 写进用例的键。
+      const name = readableFieldName(field);
+      if (!name) continue;
+      keys.add(`query.field.${name}`);
+    }
   }
   if ((actionKind === 'create' || actionKind === 'update') && states.includes(actionKind)) {
     keys.add(`${actionKind}.ready`);
     for (const field of fields) {
-      const name = field.name || field.ref;
-      if (field.required) { keys.add(`${actionKind}.required`); keys.add(`${actionKind}.required.${name}`); }
-      if (field.pattern) { keys.add(`${actionKind}.format`); keys.add(`${actionKind}.pattern.${name}`); }
-      if (field.minLength !== undefined || field.maxLength !== undefined) { keys.add(`${actionKind}.length`); keys.add(`${actionKind}.length.${name}`); }
-      if (field.minimum !== undefined || field.maximum !== undefined) { keys.add(`${actionKind}.range`); keys.add(`${actionKind}.range.${name}`); }
-      if (field.options?.length) { keys.add(`${actionKind}.enum`); keys.add(`${actionKind}.enum.${name}`); }
-      if (actionKind === 'update' && field.readonly) { keys.add('update.readonly'); keys.add(`update.readonly.${name}`); }
+      const name = readableFieldName(field);
+      if (field.required) { keys.add(`${actionKind}.required`); if (name) keys.add(`${actionKind}.required.${name}`); }
+      if (field.pattern) { keys.add(`${actionKind}.format`); if (name) keys.add(`${actionKind}.pattern.${name}`); }
+      if (field.minLength !== undefined || field.maxLength !== undefined) { keys.add(`${actionKind}.length`); if (name) keys.add(`${actionKind}.length.${name}`); }
+      if (field.minimum !== undefined || field.maximum !== undefined) { keys.add(`${actionKind}.range`); if (name) keys.add(`${actionKind}.range.${name}`); }
+      if (field.options?.length) { keys.add(`${actionKind}.enum`); if (name) keys.add(`${actionKind}.enum.${name}`); }
+      if (actionKind === 'update' && field.readonly) { keys.add('update.readonly'); if (name) keys.add(`update.readonly.${name}`); }
     }
   }
   for (const entry of actionEntries) {
@@ -1446,6 +1477,11 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
           // 防止 DOM token（theSelect/btSelectItem/userName）泄漏为查询字段名：控件缺可读中文标签时跳过，
           // 不写入 fields（避免 theSelect 类合成名进入用例）。属诚实降级，不伪装覆盖。
           if (isLeakedToken(fieldLabel)) continue;
+          // ⚠ 2026-11-10（T1-05）：标签**完全缺失**且 DOM ref 本身是合成序号 token 时同样跳过。
+          //   真实事故：iframe 内表单控件的 ref 由采集器按序号生成（'fi' + 序号 ⇒ fi1/fi3…），
+          //   标签为空时该字段以「空名」入库，下游按 ref 回退 ⇒ 产出 query.field.fi3，
+          //   把临时 token 直接写进用例字段名。此处提前丢弃，属诚实降级，不伪装覆盖。
+          if (!fieldLabel.trim() && isLeakedToken(element.ref)) continue;
           fields.push({
             ref: element.ref,
             selector: element.selector,
