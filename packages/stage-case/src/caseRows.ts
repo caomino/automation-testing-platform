@@ -9,6 +9,7 @@
 import { DEFAULT_FEATURE_COLUMNS, type CaseRow, type FeatureEvidence, type FeatureProfile, type FeatureRow, type QualityGateIssue } from '@test-platform/contracts';
 import { buildCoverageManifest } from './actionScenarioEngine';
 import { foldCoverageKeys } from './coverageKeyFamily';
+import { buildQueryLandingIndex, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
 
 const FC = DEFAULT_FEATURE_COLUMNS;
 
@@ -80,6 +81,8 @@ export function sanitizeCaseRowsAgainstFeatureRows(
       });
     }
   }
+  // ⚠ 2026-11-11 批3（T3-04）：落位索引一次构建、整批复用（避免逐功能点重扫功能点表 ⇒ O(n²)）。
+  const queryLandingIndex = buildQueryLandingIndex({ featureTable, featureProfiles });
   for (const [featureId, profile] of profiles) {
     const feature = featureMap.get(featureId);
     if (!feature) continue;
@@ -88,14 +91,24 @@ export function sanitizeCaseRowsAgainstFeatureRows(
       featureName: feature[FC.featureName] ?? '',
       testPoint: feature[FC.testPoint] ?? '',
     };
-    const manifest = buildCoverageManifest(profile, featureEvidence?.[featureId], context);
+    // ⚠ 2026-11-11 批3（T3-04）：与用例生成侧（run）**同一份落位决策** ——
+    //   查询维度归独立查询用例组时，本组不承载查询覆盖键 ⇒ 清单也不要求它，
+    //   否则会误报「缺少 coverageKey」。
+    const queryLanding = resolveQueryLanding({
+      featureId,
+      index: queryLandingIndex,
+    });
+    const featureEvidenceForFeature = queryLanding === 'own_group'
+      ? stripListQueryKeys(featureEvidence?.[featureId])
+      : featureEvidence?.[featureId];
+    const manifest = buildCoverageManifest(profile, featureEvidenceForFeature, context);
     const actualKeys = new Set<string>();
     const observedActualKeys = new Set<string>();
     for (const row of caseRows.flat().filter((item) => item.featureId === featureId)) {
       // ⚠ 2026-11-11 批2（T2-03）：行上的 coverageKeys 与 manifest 必须用**同一个**
       //   族键归一真源（coverageKeyFamily）比较，否则会出现「清单要求族键、行却带
       //   逐列键」的口径错位（例如历史产物里仍带 list.column.* 的行）。
-      for (const key of foldCoverageKeys(row.coverageKeys ?? [], featureEvidence?.[featureId])) {
+      for (const key of foldCoverageKeys(row.coverageKeys ?? [], featureEvidenceForFeature)) {
         actualKeys.add(key);
         if (!row.needsReview && row.evidenceLevel !== 'needs_review') observedActualKeys.add(key);
       }

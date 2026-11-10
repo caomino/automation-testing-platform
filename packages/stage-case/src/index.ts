@@ -28,6 +28,7 @@ import {
 import { gateFeatureEvidence } from './evidenceGate';
 import { resolveFeatureScope } from './featureScope';
 import { generateActionScenarios } from './actionScenarioEngine';
+import { QUERY_MERGED_REASON, buildQueryLandingIndex, hasListQueryKeys, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
 import type { ScenarioContext } from './templateScenarioEngine';
 import { planCoverage } from './coveragePlanner';
 import { polishCandidates } from './aiGenerator';
@@ -187,6 +188,14 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
   const batchRows: CaseRow[] = [];
   const featureResults: CaseFeatureResult[] = [];
 
+  // ⚠ 2026-11-11 批3（T3-04）：查询维度的**落位索引**一次构建、整批复用。
+  //   「同 base（同一页面）下是否存在独立查询测试点」是**页面级**事实 ⇒ 一次遍历即可定论；
+  //   逐功能点现算会让每个功能点重扫整张功能点表 ⇒ O(n²)（实测 OA 138 个功能点 ≈ 1.9 万次行扫描）。
+  const queryLandingIndex = buildQueryLandingIndex({
+    featureTable: input.featureTable,
+    featureProfiles: input.featureProfiles,
+  });
+
   for (let idx = 0; idx < snapshot.toGenerate.length; idx++) {
     const item = snapshot.toGenerate[idx];
     const resultIndex = snapshotIndex.get(item.featureId) ?? idx;
@@ -199,6 +208,15 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       systemName: stableSystemId,
     }) || 'DEFAULT';
     const evidence = input.featureEvidence?.[item.featureId];
+    // ⚠ 2026-11-11 批3（T3-04）：**查询维度的落位**。
+    //   同 base（同一页面）下若有独立查询测试点 ⇒ 查询归那个查询用例组，
+    //   本组（列表组）**不再重复承载**查询维度（否则同一页面的查询会被写两遍）；
+    //   若没有 ⇒ 查询并入本组（族键 list.query），并显式记录原因，绝不静默丢弃。
+    const queryLanding = resolveQueryLanding({
+      featureId: item.featureId,
+      index: queryLandingIndex,
+    });
+    const effectiveEvidence = queryLanding === 'own_group' ? stripListQueryKeys(evidence) : evidence;
     const ctx: ScenarioContext = {
       subModule: item.subModule,
       featureName: item.featureName,
@@ -258,21 +276,22 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     };
 
     // 3/4/5. 五类覆盖 + 确定性候选（无 AI 基础）
-    const candidates = generateActionScenarios(profile, evidence, ctx);
+    //    ⚠ 用**落位后的证据**：查询维度归独立查询组时，本组不再承载查询覆盖键。
+    const candidates = generateActionScenarios(profile, effectiveEvidence, ctx);
     // 阻断条件（严格按设计文档 §13「写操作在只读探索下必然 evidence_missing，属正常诚实标注」）：
     // 已观测到真实内容（字段/表格/动作入口）时，只有**真实写入风险**才阻断 —— uncovered 里的
     // 「写操作入口按红线拒绝」「个别可选按钮未执行/快照定位失败」都是正常诚实标注，
     // 此前一律判 unsafe 会把真实表格列证据的用例候选全部清空（真实事故：0 张用例）。
     // 无任何观测内容时维持原判定：诚实 needs_review。
-    const hasObservedContent = (evidence?.fields?.length ?? 0) > 0
-      || (evidence?.tables?.length ?? 0) > 0
-      || (evidence?.actionEntries?.length ?? 0) > 0;
+    const hasObservedContent = (effectiveEvidence?.fields?.length ?? 0) > 0
+      || (effectiveEvidence?.tables?.length ?? 0) > 0
+      || (effectiveEvidence?.actionEntries?.length ?? 0) > 0;
     const unsafeEvidence = hasObservedContent
-      ? evidence?.reviewReason?.includes('写入风险') === true
-      : evidence?.needsReview === true
-        || evidence?.evidenceLevel === 'needs_review'
-        || (evidence?.reviewReason?.includes('写入风险') === true
-          || evidence?.uncovered?.some((item) => item.kind === 'write_required_state' || item.kind === 'no_safe_sample' || item.kind === 'cross_origin_iframe' || item.kind === 'closed_shadow_dom'));
+      ? effectiveEvidence?.reviewReason?.includes('写入风险') === true
+      : effectiveEvidence?.needsReview === true
+        || effectiveEvidence?.evidenceLevel === 'needs_review'
+        || (effectiveEvidence?.reviewReason?.includes('写入风险') === true
+          || effectiveEvidence?.uncovered?.some((item) => item.kind === 'write_required_state' || item.kind === 'no_safe_sample' || item.kind === 'cross_origin_iframe' || item.kind === 'closed_shadow_dom'));
     const visibleCandidates = unsafeEvidence
       ? []
       : candidates.filter((candidate) => candidate.evidenceLevel === 'observed' && !candidate.needsReview);
@@ -283,7 +302,7 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
         'needs_review',
         [
           ...gate.reasons,
-          ...(evidence?.reviewReason ? [evidence.reviewReason] : []),
+          ...(effectiveEvidence?.reviewReason ? [effectiveEvidence.reviewReason] : []),
           ...candidates.flatMap((candidate) => candidate.needsReview && candidate.reviewReason ? [candidate.reviewReason] : []),
           '无可生成的覆盖场景',
         ],
@@ -292,15 +311,20 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       continue;
     }
 
-    const coverage = planCoverage(profile.actionKind, evidence);
+    const coverage = planCoverage(profile.actionKind, effectiveEvidence);
     const extraReasons = gate.consistent ? [] : [`证据一致性待复核：${gate.reasons.join('；')}`];
-    const coverageReasons = [...coverage.reasons, ...extraReasons];
+    // ⚠ 批3（T3-04）：并入列表组时**显式落账**「页面有筛选表单但功能点表缺少独立查询测试点」。
+    //   绝不静默丢弃查询维度 —— 落账后前端/验收可按字符串核对。
+    const attributionReasons = queryLanding === 'merged_into_list' && hasListQueryKeys(effectiveEvidence)
+      ? [QUERY_MERGED_REASON]
+      : [];
+    const coverageReasons = [...coverage.reasons, ...extraReasons, ...attributionReasons];
 
     // 6. 有 AI 模式：任务级润色（失败则整体 ai_failed，不静默降级）
     let polished: Map<string, { operation: string; expected: string }> | null = null;
     if (mode === 'ai' && opts?.aiClient) {
       try {
-        polished = await polishCandidates(visibleCandidates, ctx, evidence, opts.aiClient);
+        polished = await polishCandidates(visibleCandidates, ctx, effectiveEvidence, opts.aiClient);
       } catch (e) {
         featureResults.push(makeResult(item, resultIndex, 'ai_failed', [`AI 调用失败：${e instanceof Error ? e.message : e}`], emptyDecision()));
         logger?.warn?.(`case: 功能点 ${item.featureId} AI 调用失败`);
