@@ -4,7 +4,6 @@ import { useApp } from "../context";
 import { useModalManager } from "../hooks/useModalManager";
 import { buildCaseInput } from "../services/pipeline";
 import { resolveScreenshotRows } from "../services/caseScreenshot";
-import { buildExportSheets, exportCaseXls } from "../services/caseXlsExport";
 import { DEFAULT_CONCLUSION_RULE } from "../services/caseDelivery";
 import { aggregateBlockingReasons, summarizeBlockingReasons } from "./blockingSummary";
 import type { CaseGroupView, CaseStepView } from "../context";
@@ -338,10 +337,17 @@ export function Case() {
     closeModal();
   };
 
-  const handleExportXls = () => {
+  const handleExportXls = async () => {
     // ⛔ 2026-11-10：对齐公司金标准 —— 导出件改为 .xls，且**每个用例块一个 sheet**
     //   （meta 头 10 标签 → 八列表头 → 数据区 → 末尾 2 行截图位）。
     //   旧实现是 CSV 全局拍平：无 meta 头、多块混一个文件、截图位只追加 1 次到末尾。
+    // ⚠ 导出模块**动态载入**：xlsx（SheetJS）体积大且不可摇树，
+    //   静态引入会把首屏包体从 560KB 抬到 916KB ⇒ 只在用户真的点导出时才加载该 chunk。
+    if (caseGroups.length === 0) {
+      toast("暂无可导出的测试用例");
+      return;
+    }
+    const { buildExportSheets, exportCaseXls } = await import("../services/caseXlsExport");
     const sheets = buildExportSheets(caseGroups, metaHeader, currentCaseWorkbook);
     if (sheets.length === 0) {
       toast("暂无可导出的测试用例");

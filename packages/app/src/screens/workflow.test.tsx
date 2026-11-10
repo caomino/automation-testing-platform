@@ -1104,7 +1104,7 @@ describe('Case 测试用例', () => {
     expect(screen.getByText(/确认选择/)).toBeInTheDocument();
   });
 
-  it('导出XLS应触发下载', () => {
+  it('导出XLS应触发下载', async () => {
     const mock = setupDefaultMock();
     mockUseApp.mockReturnValue({
       ...mock,
@@ -1138,7 +1138,9 @@ describe('Case 测试用例', () => {
 
     render(<Case />);
     fireEvent.click(screen.getByText('导出 XLS'));
-    expect(mockBlob).toHaveBeenCalled();
+    // 导出模块是**动态载入**的（避免 xlsx 撑大首屏包体）⇒ 下载在微任务后发生
+    // ⚠ --no-cache 下首次转译 xlsx 较慢 ⇒ 给足超时
+    await waitFor(() => expect(mockBlob).toHaveBeenCalled(), { timeout: 20000 });
 
     vi.unstubAllGlobals();
   });
