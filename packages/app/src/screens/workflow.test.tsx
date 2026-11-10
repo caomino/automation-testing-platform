@@ -1104,20 +1104,30 @@ describe('Case 测试用例', () => {
     expect(screen.getByText(/确认选择/)).toBeInTheDocument();
   });
 
-  it('导出CSV应触发下载', () => {
+  it('导出XLS应触发下载', () => {
     const mock = setupDefaultMock();
     mockUseApp.mockReturnValue({
       ...mock,
-      caseRows: [
+      // ⛔ 2026-11-10：导出改为金标准 .xls，数据源是**分组视图**（caseGroups），
+      //   旧导出用的是行视图（caseRows）且是 CSV 全局拍平。
+      caseGroups: [
         {
+          groupId: 'group-1',
           caseNo: 'C1',
           content: 'Test',
-          step: '1',
-          operation: 'Op',
-          expected: 'Exp',
-          firstResult: '\\',
-          regressionResult: '\\',
-          conclusion: '\\',
+          moduleName: '模块A',
+          precondition: '',
+          steps: [
+            {
+              stepId: 'step-1',
+              stepNumber: 'Step1',
+              operation: 'Op',
+              expected: 'Exp',
+              firstResult: '\\',
+              regressionResult: '\\',
+              conclusion: '\\',
+            },
+          ],
         },
       ],
       execModules: [],
@@ -1127,7 +1137,7 @@ describe('Case 测试用例', () => {
     vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:mock'), revokeObjectURL: vi.fn() });
 
     render(<Case />);
-    fireEvent.click(screen.getByText('导出 CSV'));
+    fireEvent.click(screen.getByText('导出 XLS'));
     expect(mockBlob).toHaveBeenCalled();
 
     vi.unstubAllGlobals();
