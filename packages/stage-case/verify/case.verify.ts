@@ -472,8 +472,11 @@ describe('stage-case 骨架契约（feature-driven）', () => {
       .flat()
       .filter((row) => row.featureId === 'LIST_EVIDENCE')
       .map((row) => row.coverageKeys?.[0]);
-    expect(createCoverageKeys).toEqual(createObservedEvidence.coverageKeys);
-    expect(createCoverageKeys).toHaveLength(3);
+    // ⚠ 批6（T6-01）：表单类动作会**结构推导**出一条「放弃」分支（`create.cancel`，
+    //   evidenceLevel='derived'，不伪装实测）⇒ 产出键集 = 证据声明的**观测键 ∪ 结构推导键**。
+    //   本断言仍钉死「两组证据互不串味」：新增组的键只多出**本组**结构事实推出的那一条。
+    expect(createCoverageKeys).toEqual([...createObservedEvidence.coverageKeys, 'create.cancel']);
+    expect(createCoverageKeys).toHaveLength(4);
     // ⚠ 批2（T2-02）：列表覆盖键按**族**归一 ⇒ 产出的是族键（list.display / list.search），
     //   而不是逐列键（list.headers / list.column.*）；被折叠的键不再单独成步。
     expect(listCoverageKeys).toEqual(foldCoverageKeys(listObservedEvidence.coverageKeys));

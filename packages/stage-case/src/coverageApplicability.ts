@@ -28,7 +28,7 @@
  *
  * @frozen 覆盖键词汇表常量与结构形态规则；新增维度需同步 contracts 的 CoverageCategory。
  */
-import type { ActionKind, CoverageCategory, FeatureEvidence } from '@test-platform/contracts';
+import type { ActionKind, CoverageCategory, FeatureEvidence, FeatureSource, PageState } from '@test-platform/contracts';
 
 /** 覆盖维度（五类）。与 contracts 的 `CoverageCategory` 同名同义。 */
 export type CoverageDimension = CoverageCategory;
@@ -145,6 +145,65 @@ export function extractStructuralEvidence(evidence: FeatureEvidence | undefined)
   const hasDialogContainer = (evidence?.containers ?? []).some((container) => container.kind === 'dialog');
   const reachedFormState = (evidence?.states ?? []).some((state) => state === 'create' || state === 'update');
   return { fields, hasWritableAction, hasDialogContainer, reachedFormState };
+}
+
+/**
+ * 判定「**表单放弃**（取消 / 关闭）」分支的**结构前提**是否成立（批6 · T6-01）。
+ *
+ * ## 判据（**结构性质**，与具体系统无关）
+ * **该动作类别自己的表单态被到达过**：
+ * - `create` ⇒ 证据的 `states` 含 `'create'`；
+ * - `update` ⇒ 证据的 `states` 含 `'update'`。
+ *
+ * ## 前置排除：**结构化设计来源没有 Web 表单**
+ * 来源为 `openapi` / `workflow` 的功能点，其证据来自**设计文档**而非页面 ——
+ * 不存在「表单」这个界面对象 ⇒ 表单放弃分支**不适用**（⛔ 不得把 Web 表单键混进
+ * API / 流程场景；见 `actionScenarioEngine.test.ts` 的「不混入 Web 表单矩阵」约束）。
+ *
+ * ## 为什么这条结构事实能证明「表单存在退出路径」
+ * 1. `states` 记录的是**实际渲染出来的页面状态**（不是意图、不是计划）——
+ *    探索器能进入表单态 ⇒ 表单是该功能点里一个**真实存在、可进入的子界面**。
+ * 2. 一个被到达过的表单态必然是**可离开**的：任何只读探索都必须离开当前页面态才能继续采集
+ *    并恢复基页（探索器的恢复动作就是回到基页 URL）；
+ *    而提交 / 保存类控件在只读边界内**永不点击** ⇒ 探索器离开表单的那一次路径
+ *    **必然是一次「不提交的离开」**。
+ * 3. 一次不提交的离开 ⇒ 回到父级列表页且数据未变更 ⇒ 正是本分支断言的结果
+ *    （「放弃录入后返回原列表页面，数据未新增 / 未修改」）。
+ *
+ * ## 为什么这条判据在**从未见过的系统**上依然成立
+ * - 它**只问一个结构问题**：「这个功能点的表单被打开过吗？」—— 与控件名、类名、系统名无关。
+ * - 它**不假设退出路径的形态**：那个控件可能叫「取消」、可能叫「关闭」、可能是个 ✕ 图标、
+ *   可能由 ESC 键或浏览器后退实现 —— 但**不提交地离开表单后回到列表且数据未变**这一**结果**不变。
+ *   ⇒ 场景断言的是**结果**（可判定），不是「点了哪个按钮」。
+ * - 探索侧（`featureEvidenceExplorer`）把被打开的动作页快照按动作语义记为
+ *   `create` / `update` 态 ⇒ 该结构事实在真实证据里**可被采集到**，不是理论构造。
+ *
+ * ⛔ 判据**全程不读取任何控件文案**（「取消 / 关闭 / 保存 / 提交」等按钮名一律不读）——
+ *    那是系统指纹（HARD RULE #0），不是结构性质。
+ *
+ * ## 与其它推导的**区分度**（防止两键同源、判据无区分度）
+ * - `.entry`（`create.entry` / `update.entry`）用的是「**未观测到**的同类别动作入口」
+ *   （`actionEntries` 里 `observed === false`）⇒ 本判据用的是「**已到达的表单态**」（`states`）
+ *   ⇒ **两个键不同源**，条件互相独立。
+ * - `delete.cancel` / `delete.confirm` 用的是「**观测到弹窗容器**」（`containers` 里 `kind === 'dialog'`）
+ *   ⇒ 弹窗自带「确认 / 解除」两条分支；本判据针对的是**表单自带的一条放弃路径**。
+ *   二者依据的容器形态不同（dialog vs 表单态）、动作类别不同（delete/batch_delete vs create/update）
+ *   ⇒ **互不触发、互不覆盖，可并存**。
+ *
+ * @param actionKind 功能点的动作类别
+ * @param source 功能点证据来源（页面探索 / 结构化设计 / 人工补录）
+ * @param evidence 功能点证据
+ */
+export function hasFormAbandonPath(
+  actionKind: ActionKind,
+  source: FeatureSource,
+  evidence: FeatureEvidence | undefined,
+): boolean {
+  // ⛔ 结构化设计来源（openapi / workflow）**没有 Web 表单** ⇒ 表单放弃分支不适用。
+  if (source === 'openapi' || source === 'workflow') return false;
+  if (actionKind !== 'create' && actionKind !== 'update') return false;
+  const ownFormState: PageState = actionKind === 'create' ? 'create' : 'update';
+  return (evidence?.states ?? []).includes(ownFormState);
 }
 
 /**
@@ -481,6 +540,9 @@ export function supportsDerivedOutcome(coverageKey: string, structure: Structura
     case 'dialog_container':
       return structure.hasDialogContainer;
     case 'form_state':
+      // ⚠ 批6（T6-01）：生产侧（`reviewScenarioKeys` → `hasFormAbandonPath`）的门槛
+      //   是本判据的**更严格**子集（要求「该动作类别自己的表单态被到达过」），
+      //   故 **推导 ⇒ 支撑** 恒成立 ⇒ 不会出现「键被产出却判为 needs_review」的孤儿键。
       return structure.reachedFormState || structure.hasWritableAction;
     case 'named_field':
       return structure.fields.length > 0;

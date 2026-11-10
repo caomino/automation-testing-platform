@@ -92,10 +92,19 @@ describe('T5-05：derived 行文案不含证据外的控件名', () => {
   it('expected 可判定（含可观察判断，不是空泛表达）', () => {
     const evidence = createEvidence();
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
-    for (const candidate of candidates.filter((c) => c.evidenceLevel === 'derived')) {
+    const derived = candidates.filter((c) => c.evidenceLevel === 'derived');
+    expect(derived.length).toBeGreaterThan(0);
+    for (const candidate of derived) {
       expect(candidate.expected).not.toMatch(/功能正常|结果正确|系统正常|操作成功即可/);
-      // 必填校验的预期必须点明「校验提示」与「提交未生效」两个可观察事实
+    }
+    // 必填校验的预期必须点明「校验提示」与「提交未生效」两个可观察事实
+    // （⚠ 断言**只针对必填校验分支**：批6 起 derived 行还有「放弃」分支，预期形态不同）
+    for (const candidate of derived.filter((c) => c.coverageKey.includes('required'))) {
       expect(candidate.expected).toContain('校验提示');
+    }
+    // 放弃分支的预期同样必须可判定：点明「数据未新增」这一可观察结果
+    for (const candidate of derived.filter((c) => c.coverageKey.endsWith('.cancel'))) {
+      expect(candidate.expected).toContain('数据未新增');
     }
   });
 

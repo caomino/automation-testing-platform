@@ -2,6 +2,7 @@ import type { ActionKind, CoverageManifest, FeatureEvidence, FeatureProfile, Sce
 import { normalizeCoverageKeyFamilies, familyOfKey, type CoverageKeyFamily } from './coverageKeyFamily';
 import {
   extractStructuralEvidence,
+  hasFormAbandonPath,
   natureOfCoverageKey,
   polarityOfCoverageKey,
   polarityRank,
@@ -385,6 +386,19 @@ function reviewScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence |
     ...((evidence?.containers ?? []).some((container) => container.kind === 'dialog')
       && (profile.actionKind === 'delete' || profile.actionKind === 'batch_delete')
       ? [`${profile.actionKind}.confirm`, `${profile.actionKind}.cancel`]
+      : []),
+    // ⚠ 批6（T6-01）：**表单放弃（取消 / 关闭）**分支的结构推导。
+    //   此前 `create.cancel` / `update.cancel` **没有任何派生源** ⇒ 永远不会被产出
+    //   ⇒ 「取消/放弃」这一维度的覆盖率恒为 0（金标准实测 6.09%）。
+    //   判据 = `hasFormAbandonPath`：**该动作类别自己的表单态被到达过**（结构事实，见
+    //   coverageApplicability 的完整论证：表单态被到达 ⇒ 表单是真实可达的子界面 ⇒
+    //   存在「不提交地离开」的路径 ⇒ 回到列表且数据未变）。
+    //   ⛔ 判据**不读取任何控件文案**（不认「取消 / 关闭 / 保存」等按钮名）—— 那是系统指纹。
+    //   ⛔ 与 `.entry` 的推导**不同源**：`.entry` 用「未观测到的动作入口」，本判据用「已到达的表单态」。
+    //   ⛔ 结构化设计来源（openapi / workflow）**没有 Web 表单** ⇒ 不产出（见 hasFormAbandonPath）。
+    //   ⚠ 只产出 `cancel`（放弃）：表单**没有**「确认」分支 —— 确认弹窗是删除类动作的结构前提。
+    ...(hasFormAbandonPath(profile.actionKind, sourceOf(profile, evidence), evidence)
+      ? [`${profile.actionKind}.cancel`]
       : []),
     ...invalidUpdateEchoKeys(evidence),
     ...(evidence?.coverageManifest?.needsReviewKeys ?? []),
@@ -785,11 +799,14 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey === 'create.cancel' || coverageKey === 'update.cancel') {
     // ⚠ 批5（T5-05）：**动作类别**措辞（不指名任何具体控件）——
     //   「取消/关闭」在不同系统上的控件名千差万别，写死即系统指纹。
-    const kind = coverageKey.startsWith('create') ? '新增' : '修改';
+    const isCreate = coverageKey.startsWith('create');
+    const kind = isCreate ? '新增' : '修改';
     return simple(
       `${kind}取消`,
       '在表单中录入部分内容后放弃本次录入，不执行提交',
-      '放弃录入后返回原列表页面，数据未新增。',
+      // ⚠ 批6（T6-01）：预期结果按动作类别区分「未新增 / 未修改」——
+      //   修改表单放弃后断言的是「数据未修改」，写成「未新增」与断言对象不符（预期不可判定）。
+      isCreate ? '放弃录入后返回原列表页面，数据未新增。' : '放弃录入后返回原列表页面，数据未修改。',
     );
   }
   if (coverageKey === 'create.uniqueness') return simple('新增唯一性', '使用页面已采集字段准备可能重复的输入条件，不提交数据', '系统对重复数据的规则或提示可观察。');
