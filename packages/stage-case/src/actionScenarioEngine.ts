@@ -202,13 +202,14 @@ function isObserved(coverageKey: string, profile: FeatureProfile, evidence: Feat
   if (coverageKey === 'delete.confirm' || coverageKey === 'delete.cancel' || coverageKey === 'batch_delete.confirm' || coverageKey === 'batch_delete.cancel') {
     return evidence.coverageManifest?.observedKeys.includes(coverageKey) === true;
   }
-  if (observedCoverageKeys(evidence).has(coverageKey)) return true;
+  const observedKeys = observedCoverageKeys(evidence);
+  if (observedKeys.has(coverageKey)) return true;
   // ⚠ 2026-11-11 批2（T2-02 回归修复）：**族键继承族内成员的观测状态**。
   //   历史证据带的是逐列 / 逐字段键（如 list.search.keyword），折叠成族键后
   //   族键本身不在 observedKeys 里 ⇒ 若不继承，会被误判为「未观测」，
   //   导致明明已观测的列表用例被降级成待复核。
   //   规则：族内**任一成员**已观测 ⇒ 该族已观测。
-  for (const observedKey of observedCoverageKeys(evidence)) {
+  for (const observedKey of observedKeys) {
     const match = familyOfKey(observedKey);
     if (match && match.familyKey === coverageKey) return true;
   }
