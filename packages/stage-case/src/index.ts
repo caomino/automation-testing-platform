@@ -32,10 +32,10 @@ import { generateActionScenarios, buildCoverageManifest } from './actionScenario
 import { QUERY_MERGED_REASON, buildQueryLandingIndex, hasListQueryKeys, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
 import type { ScenarioContext } from './templateScenarioEngine';
 import { planCoverage } from './coveragePlanner';
-import { polishCandidates, type AiFormatRejection } from './aiGenerator';
+import { polishCandidates, AiPolishFailure, type AiFormatRejection } from './aiGenerator';
 import { mergeCaseProducts, extractCaseRows } from './merge';
 import { strongValidate } from './strongValidation';
-import type { CaseAIClient } from './aiCaseRows';
+import { AI_FAILURE_CATEGORY_LABEL, type CaseAIClient } from './aiCaseRows';
 import { createEvidenceDigest } from './evidenceDigest';
 
 export { gateFeatureEvidence } from './evidenceGate';
@@ -469,11 +469,26 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
           );
         }
       } catch (e) {
-        featureResults.push(makeResult(item, resultIndex, 'ai_failed', [`AI 调用失败：${e instanceof Error ? e.message : e}`], emptyDecision()));
-        logger?.warn?.(`case: 功能点 ${item.featureId} AI 调用失败`);
+        // ⚠ 批6（T6-04）：AI 失败原因必须**可观测** —— 写清「哪一类失败 + 哪个候选」。
+        //   ⛔ **行为不变**：仍是 ai_failed、不静默降级为模板（冻结契约，verify/case.verify.ts 保护）。
+        const failure = e instanceof AiPolishFailure ? e : null;
+        const category = failure?.category ?? 'transport';
+        const scenarioId = failure?.scenarioId ?? '-';
+        const detail = e instanceof Error ? e.message : String(e);
+        featureResults.push(makeResult(item, resultIndex, 'ai_failed', [
+          `AI 调用失败（类别=${AI_FAILURE_CATEGORY_LABEL[category]}；候选=${scenarioId}）：${detail}`,
+        ], emptyDecision()));
+        logger?.warn?.(`case: 功能点 ${item.featureId} AI 调用失败（类别=${category}，候选=${scenarioId}）`);
         continue;
       }
     }
+
+    // ⚠ 批6（T6-04）：被**形态闸门**拒绝的候选也要**可观测** ——
+    //   它们没有让功能点失败（只拒该条润色 ⇒ 该候选回退确定性文案），
+    //   但「哪一条被拒、为什么」必须写进 reasons，否则就是**静默降级**。
+    const aiFormatReasons = aiFormatRejections.map((rejection) =>
+      `AI 润色被拒（类别=${AI_FAILURE_CATEGORY_LABEL.format}；候选=${rejection.scenarioId}）：${rejection.detail}；该步已回退确定性文案`,
+    );
 
     const rows = assembleFeatureRows(item, profile, visibleCandidates, mode, polished, batchId);
     for (const row of rows) {
@@ -483,7 +498,7 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     }
     batchRows.push(...rows);
 
-    featureResults.push(makeResult(item, resultIndex, 'generated', coverageReasons, coverage.decisions));
+    featureResults.push(makeResult(item, resultIndex, 'generated', [...coverageReasons, ...aiFormatReasons], coverage.decisions));
   }
 
   // 普通选中生成跳过的已存在功能点 → skipped_existing（不覆盖、不重复）
