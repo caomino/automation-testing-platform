@@ -45,6 +45,7 @@ import {
   toAbbrTokenWithLabel,
   tryParseBaseFromId,
 } from './abbr';
+import { normalizeDeliveryValue, resolveDeliveryValue } from './caseDelivery';
 
 // ===== 类型转换函数（contract → 前端 view） =====
 
@@ -105,9 +106,9 @@ export function toCaseView(sheets: CaseSheet[]): { rows: CaseRowView[]; groups: 
         step: r.step,
         operation: r.operation,
         expected: r.expected,
-        firstResult: r.firstResult ?? '\\',
-        regressionResult: r.regressionResult ?? '\\',
-        conclusion: r.conclusion ?? '\\',
+        firstResult: normalizeDeliveryValue(r.firstResult),
+        regressionResult: normalizeDeliveryValue(r.regressionResult),
+        conclusion: normalizeDeliveryValue(r.conclusion),
         scenarioId: r.scenarioId,
         scenarioName: r.scenarioName,
         priority: r.priority,
@@ -169,9 +170,11 @@ export function toCaseView(sheets: CaseSheet[]): { rows: CaseRowView[]; groups: 
         stepNumber: r.step,
         operation: r.operation,
         expected: r.expected,
-        firstResult: r.firstResult,
-        regressionResult: r.regressionResult,
-        conclusion: r.conclusion,
+        // ⛔ 2026-11-10（D-28）：读取侧同样归一 —— 交付三列不得留空，
+        //   空值一律回落为占位 `\`（与回写侧对称）。
+        firstResult: normalizeDeliveryValue(r.firstResult),
+        regressionResult: normalizeDeliveryValue(r.regressionResult),
+        conclusion: normalizeDeliveryValue(r.conclusion),
         scenarioId: r.scenarioId,
         scenarioName: r.scenarioName,
         priority: r.priority,
@@ -443,6 +446,12 @@ export function fromCaseView(groups: CaseGroupView[], meta: MetaHeader): CaseShe
     const groupFeatureId = group.featureId ?? group.steps.find((step) => step.featureId)?.featureId;
     if (!groupFeatureId || group.caseNo !== groupFeatureId || isLegacyCaseNo(group.caseNo)) continue;
     for (const step of group.steps) {
+      // ⛔ 2026-11-10（D-28）：交付三列在**回写**时不得被改成空串。
+      //   旧实现是 `r.firstResult === '\\' ? '' : ...` —— 把金标准要求的占位抹掉，
+      //   用户在前端保存一次，交付约定就没了。
+      //   现在：用户**显式编辑过**的列原样保留（哪怕是空串，那是显式意图）；
+      //   未编辑的列保持/补回占位 `\`。
+      const edited = step.deliveryEdited;
       flatRows.push({
         id: step.id ?? group.id,
         targetTestPoint: step.targetTestPoint ?? group.targetTestPoint,
@@ -451,9 +460,9 @@ export function fromCaseView(groups: CaseGroupView[], meta: MetaHeader): CaseShe
         step: step.stepNumber,
         operation: step.operation,
         expected: step.expected,
-        firstResult: step.firstResult,
-        regressionResult: step.regressionResult,
-        conclusion: step.conclusion,
+        firstResult: resolveDeliveryValue(step.firstResult, edited?.firstResult),
+        regressionResult: resolveDeliveryValue(step.regressionResult, edited?.regressionResult),
+        conclusion: resolveDeliveryValue(step.conclusion, edited?.conclusion),
         scenarioId: step.scenarioId ?? group.scenarioId,
         scenarioName: step.scenarioName ?? group.scenarioName,
         priority: step.priority ?? group.priority,
@@ -492,9 +501,9 @@ export function fromCaseView(groups: CaseGroupView[], meta: MetaHeader): CaseShe
       step: r.step,
       operation: r.operation,
       expected: r.expected,
-      firstResult: r.firstResult === '\\' ? '' : (r.firstResult || ''),
-      regressionResult: r.regressionResult === '\\' ? '' : (r.regressionResult || ''),
-      conclusion: r.conclusion === '\\' ? '' : (r.conclusion || ''),
+      firstResult: r.firstResult,
+      regressionResult: r.regressionResult,
+      conclusion: r.conclusion,
       scenarioId: r.scenarioId,
       scenarioName: r.scenarioName,
       priority: r.priority,

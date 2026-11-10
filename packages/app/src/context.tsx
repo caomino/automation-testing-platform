@@ -4,6 +4,8 @@ import type { ReactNode, Dispatch } from "react";
 import { createPipelineService, toFeatureView, toCaseView, toDefectView, toModuleView, toExecView, fromFeatureViewToTable, moduleTreeToFeatureTable } from "./services/pipeline";
 import type { PipelineService } from "./services/pipeline";
 import { nextTestPointIdFor, toAbbrToken } from "./services/abbr";
+import { mergeDeliveryEdited } from "./services/caseDelivery";
+import type { DeliveryEditedFlags } from "./services/caseDelivery";
 import * as dataApi from "./services/dataApi";
 import type { CaseRow, CaseSheet, DesignSource, FeatureEvidence, FeatureProfile, FeatureProvenance, FeatureRow, QualityGateIssue, CaseGenerationContext } from '@test-platform/contracts';
 
@@ -121,6 +123,15 @@ export interface CaseStepView {
   firstResult: string;
   regressionResult: string;
   conclusion: string;
+  /**
+   * 用户**显式编辑过**的交付态列标记（初次测试结果/回归测试结果/测试结论）。
+   *
+   * ⛔ 2026-11-10（D-28）：交付三列在金标准里一律填单反斜杠 `\`；
+   *   旧实现回写时把 `\` 变成空串 ⇒ 用户在前端保存一次就丢掉了交付约定。
+   *   本标记用于区分「未编辑的默认占位」与「用户主动清空」：
+   *   只有前者才允许在回写时补回占位，后者原样保留用户的显式意图。
+   */
+  deliveryEdited?: DeliveryEditedFlags;
   scenarioId?: string;
   scenarioName?: string;
   priority?: 'P0' | 'P1' | 'P2';
@@ -827,7 +838,13 @@ export function reducer(state: AppState, action: Action): AppState {
     case "CASE_STEP_UPDATE":
       return { ...state, caseGroups: state.caseGroups.map((g) => {
         if (g.groupId !== action.groupId) return g;
-        return { ...g, steps: g.steps.map((s) => s.stepId === action.stepId ? { ...s, ...action.patch } : s) };
+        return { ...g, steps: g.steps.map((s) => {
+          if (s.stepId !== action.stepId) return s;
+          // ⛔ 2026-11-10（D-28）：补丁里出现的交付三列 ⇒ 用户显式动过 ⇒ 记下标记，
+          //   回写契约时才能区分「用户主动清空」与「未编辑的默认占位 \」。
+          const deliveryEdited = mergeDeliveryEdited(s.deliveryEdited, action.patch as Record<string, unknown>);
+          return { ...s, ...action.patch, deliveryEdited };
+        }) };
       }) };
 
     case "EXEC_TOGGLE_MODULE": {
