@@ -346,8 +346,19 @@ function stripTrailingPeriod(text: string): string {
   return text.replace(/[。.]\s*$/, '');
 }
 
-function actionText(evidence: FeatureEvidence | undefined, kind: ActionKind, fallback: string): string {
-  return evidence?.actionEntries.find((entry) => entry.actionKind === kind && entry.observed)?.text || fallback;
+/**
+ * 取某个动作入口在证据里的**真实文本**（控件名）。
+ *
+ * ⚠ 2026-11-11 批5（T5-05）：**没有兜底文案**。
+ *   证据里没有该动作入口 ⇒ 返回空串 ⇒ 渲染层改用**动作类别**措辞（如「执行提交」）。
+ *   ⛔ 绝不虚构按钮名（旧实现的 `'保存'` / `'清空'` / `'查询'` 兜底 = 把系统指纹写进产物，
+ *      违反 HARD RULE #0：在从未见过的系统上，那个按钮可能根本不叫这个名字，甚至不存在）。
+ *
+ * @param evidence 功能点证据
+ * @param kind 动作类别
+ */
+function observedActionText(evidence: FeatureEvidence | undefined, kind: ActionKind): string {
+  return evidence?.actionEntries.find((entry) => entry.actionKind === kind && entry.observed)?.text ?? '';
 }
 
 /**
@@ -391,6 +402,18 @@ function schemaConstraint(schema: { type?: string; format?: string; minLength?: 
     schema.enum?.length ? `枚举 ${schema.enum.join('、')}` : '',
   ].filter(Boolean);
   return parts.join('；') || '设计文档未声明额外约束';
+}
+
+/**
+ * 删除类场景的**触发动作**表述（批5 · T5-05）。
+ *
+ * 证据里存在该删除入口 ⇒ 用其真实文本（`点击【删除】按钮`）；
+ * 不存在 ⇒ 用**动作类别**（`触发删除操作`），⛔ 不虚构控件名。
+ */
+function deleteTriggerText(evidence: FeatureEvidence | undefined, coverageKey: string): string {
+  const kind: ActionKind = coverageKey.startsWith('batch_delete') ? 'batch_delete' : 'delete';
+  const control = observedActionText(evidence, kind);
+  return control ? `点击[${control}]按钮` : '触发删除操作';
 }
 
 /**
@@ -712,8 +735,15 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   }
   if (coverageKey === 'query.clear') {
     const queryField = evidence?.fields[0]?.name;
-    const clearControl = actionText(evidence, 'query', '清空');
-    return simple('清空查询条件', `清空${queryField ? `[${queryField}]查询条件` : '查询条件'}并点击[${clearControl}]按钮执行查询`, '查询条件被清空，列表恢复默认展示。');
+    const clearControl = observedActionText(evidence, 'query');
+    // ⚠ 批5（T5-05）：证据里没有查询入口文本 ⇒ **不虚构按钮名**，改用动作类别措辞。
+    return simple(
+      '清空查询条件',
+      clearControl
+        ? `清空${queryField ? `[${queryField}]查询条件` : '查询条件'}并点击[${clearControl}]按钮执行查询`
+        : `清空${queryField ? `[${queryField}]查询条件` : '查询条件'}后执行查询`,
+      '查询条件被清空，列表恢复默认展示。',
+    );
   }
   if (coverageKey === 'query.empty') return simple('查询无结果', '输入页面允许但无匹配结果的查询条件并执行查询', '系统展示明确的无结果状态。');
   if (coverageKey === 'query.combination') return simple('组合查询', '填写两个已采集查询字段并执行查询', '查询结果同时满足已填写条件。');
@@ -727,12 +757,17 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   // 与 evidenceLevel='observed' 自相矛盾（实测真实系统必现）。
   if (coverageKey === 'query.entry') {
     const namedField = evidence?.fields.find((field) => field.name && field.name.trim().length > 0)?.name;
-    const queryControl = actionText(evidence, 'query', '查询');
+    const queryControl = observedActionText(evidence, 'query');
+    // ⚠ 批5（T5-05）：无证据支撑的按钮名一律不写（改用动作类别措辞）。
     return simple(
       '查询入口',
       namedField
-        ? `在 [${namedField}] 输入页面允许的有效查询条件，点击[${queryControl}]按钮执行查询`
-        : `查看页面的查询条件区与[${queryControl}]按钮，并执行一次允许的查询`,
+        ? (queryControl
+          ? `在 [${namedField}] 输入页面允许的有效查询条件，点击[${queryControl}]按钮执行查询`
+          : `在 [${namedField}] 输入页面允许的有效查询条件后执行查询`)
+        : (queryControl
+          ? `查看页面的查询条件区与[${queryControl}]按钮，并执行一次允许的查询`
+          : '查看页面的查询条件区，并执行一次允许的查询'),
       '查询条件被应用，列表结果可读取。',
       'P0',
     );
@@ -747,7 +782,16 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple(`修改回显-${echoField}`, `打开修改视图并核对[${echoField}]的回显值[${value}]`, `[${echoField}]回显值为[${value}]，与当前记录展示一致。`, 'P0');
   }
   if (coverageKey === 'update.no_safe_sample') return simple('修改安全样例前置', '确认是否存在只读安全样例及独立修改入口，不点击任意行内操作', '缺少安全样例时保留待复核原因，不执行修改。');
-  if (coverageKey === 'create.cancel' || coverageKey === 'update.cancel') return simple(`${coverageKey.startsWith('create') ? '新增' : '修改'}取消`, '打开表单后使用取消或关闭按钮，不执行保存', '表单关闭后不产生业务数据变更。');
+  if (coverageKey === 'create.cancel' || coverageKey === 'update.cancel') {
+    // ⚠ 批5（T5-05）：**动作类别**措辞（不指名任何具体控件）——
+    //   「取消/关闭」在不同系统上的控件名千差万别，写死即系统指纹。
+    const kind = coverageKey.startsWith('create') ? '新增' : '修改';
+    return simple(
+      `${kind}取消`,
+      '在表单中录入部分内容后放弃本次录入，不执行提交',
+      '放弃录入后返回原列表页面，数据未新增。',
+    );
+  }
   if (coverageKey === 'create.uniqueness') return simple('新增唯一性', '使用页面已采集字段准备可能重复的输入条件，不提交数据', '系统对重复数据的规则或提示可观察。');
   if (coverageKey === 'create.permission' || coverageKey === 'update.permission') return simple('表单操作权限', '以无操作权限角色查看对应表单入口', '系统限制操作或展示明确权限提示。');
   if (coverageKey === 'create.server_rule') return simple('服务端规则', '查看表单提交前可见的规则提示和校验信息，不执行提交', '已采集的服务端或业务规则提示可追溯。');
@@ -756,8 +800,16 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey === 'update.readonly') return simple('修改只读字段', '查看修改表单中不可编辑字段的按钮状态', '只读字段不可编辑或有明确提示。');
   if (coverageKey === 'create.required' || coverageKey === 'update.required') {
     const kind = coverageKey.startsWith('create') ? 'create' : 'update';
-    const submit = actionText(evidence, kind, '保存');
-    return simple('表单必填校验', `保持[${fieldName}]为空并点击[${submit}]按钮提交`, '必填字段展示明确校验提示。');
+    const submit = observedActionText(evidence, kind);
+    // ⚠ 批5（T5-05）：证据里没有该动作入口 ⇒ **不虚构按钮名**（「点击【保存】按钮」），
+    //   改用动作类别措辞（「执行提交」）—— 在从未见过的系统上，那个控件未必叫「保存」。
+    return simple(
+      '表单必填校验',
+      submit
+        ? `保持[${fieldName}]为空并点击[${submit}]按钮提交`
+        : `保持[${fieldName}]为空后执行提交`,
+      '必填字段展示明确校验提示，本次提交未生效。',
+    );
   }
   if (coverageKey === 'create.format') return simple('表单格式校验', '对页面带格式约束的字段输入不符合约束的值', '字段展示格式校验提示。');
   if (coverageKey === 'create.length') return simple('表单长度校验', '对页面带长度约束的字段输入边界长度值', '字段长度限制按页面定义生效。');
@@ -767,8 +819,16 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const [kind, rule] = coverageKey.split('.');
     const action = kind === 'create' ? '新增' : '修改';
     if (rule === 'required') {
-      const submit = actionText(evidence, kind === 'create' ? 'create' : 'update', '保存');
-      return simple(`${action}必填-${fieldName}`, `保持[${fieldName}]为空并点击[${submit}]按钮提交`, `[${fieldName}] 展示必填校验提示。`, 'P0');
+      const submit = observedActionText(evidence, kind === 'create' ? 'create' : 'update');
+      // ⚠ 批5（T5-05）：无证据支撑的控件名不写，改用动作类别措辞。
+      return simple(
+        `${action}必填-${fieldName}`,
+        submit
+          ? `保持[${fieldName}]为空并点击[${submit}]按钮提交`
+          : `保持[${fieldName}]为空后执行提交`,
+        `[${fieldName}] 展示必填校验提示，本次提交未生效。`,
+        'P0',
+      );
     }
     if (rule === 'pattern') return simple(`${action}格式-${fieldName}`, `在 [${fieldName}] 输入不符合 ${fieldConstraint(field)} 的值并查看校验提示`, `[${fieldName}] 按 ${fieldConstraint(field)} 展示校验提示。`);
     if (rule === 'length' || rule === 'range') return simple(`${action}${rule === 'length' ? '长度' : '范围'}-${fieldName}`, `在 [${fieldName}] 输入 ${fieldConstraint(field)} 的边界值并查看校验提示`, `[${fieldName}] 的 ${fieldConstraint(field)} 生效。`);
@@ -782,12 +842,27 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   // 但渲染侧原本没有专属分支 → 掉进末尾「证据缺失」兜底，产出与 evidenceLevel='observed'
   // 自相矛盾的「标记为待人工复核」畸形文案。实测真实系统必现。
   if (coverageKey === 'create.entry') {
-    const submit = actionText(evidence, 'create', '保存');
-    return simple('新增入口', `打开新增视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不提交数据`, '新增表单可打开，字段与操作按钮结构可读取。', 'P0');
+    const submit = observedActionText(evidence, 'create');
+    // ⚠ 批5（T5-05）：无证据支撑的控件名不写（不出现「（保存按钮：【保存】）」这类虚构名）。
+    return simple(
+      '新增入口',
+      submit
+        ? `打开新增视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不提交数据`
+        : '打开新增视图，查看表单字段与操作按钮，不提交数据',
+      '新增表单可打开，字段与操作按钮结构可读取。',
+      'P0',
+    );
   }
   if (coverageKey === 'update.entry') {
-    const submit = actionText(evidence, 'update', '保存');
-    return simple('修改入口', `在安全样例条件下打开修改视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不执行保存`, '修改表单可打开，字段与操作按钮结构可读取。', 'P0');
+    const submit = observedActionText(evidence, 'update');
+    return simple(
+      '修改入口',
+      submit
+        ? `在安全样例条件下打开修改视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不执行保存`
+        : '在安全样例条件下打开修改视图，查看表单字段与操作按钮，不执行保存',
+      '修改表单可打开，字段与操作按钮结构可读取。',
+      'P0',
+    );
   }
   if (coverageKey === 'detail.entry') {
     return simple('详情入口', '打开只读详情视图，查看字段展示与返回入口', '详情字段与页面展示一致，可返回列表页面。', 'P0');
@@ -795,8 +870,24 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey === 'import.file_type') {
     return simple('导入文件类型', '查看导入入口的文件类型要求与模板说明，不上传文件', '导入文件类型限制清晰可见。');
   }
-  if (coverageKey.endsWith('.confirm') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除确认提示', '在不执行删除的前提下，查看删除确认弹窗和确认按钮', '确认弹窗展示影响范围，且本次不执行确认。');
-  if (coverageKey.endsWith('.cancel') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除取消', '在不执行删除的前提下，查看删除确认弹窗的取消按钮', '取消按钮可见，取消后不产生数据变更。');
+  if (coverageKey.endsWith('.confirm') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) {
+    // ⚠ 批5（T5-05）：删除入口名**只在证据里存在时**才写；否则用动作类别措辞
+    //   （「触发删除操作」）—— ⛔ 不虚构控件名。
+    const trigger = deleteTriggerText(evidence, coverageKey);
+    return simple(
+      '删除确认提示',
+      `${trigger}后查看系统弹出的删除确认弹窗与确认按钮，本次不执行确认`,
+      '系统弹出删除确认提示框，展示本次删除的影响范围，本次不执行确认。',
+    );
+  }
+  if (coverageKey.endsWith('.cancel') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) {
+    const trigger = deleteTriggerText(evidence, coverageKey);
+    return simple(
+      '删除取消',
+      `${trigger}后在删除确认弹窗中走取消按钮，不执行删除`,
+      '操作取消，数据保留在列表中。',
+    );
+  }
   if (coverageKey.includes('.relation')) return simple('删除关联限制', '查看删除前的关联数据提示或限制说明，不执行删除', '关联限制和待复核条件清晰可见。');
   if (coverageKey.includes('.soft_delete')) return simple('删除保留策略', '查看页面或结构化证据中的软删除/保留说明，不执行删除', '删除后的保留策略或待复核原因可追溯。');
   if (coverageKey.endsWith('.permission') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除权限', '以无删除权限角色查看删除入口', '系统限制删除操作或展示明确权限提示。');
