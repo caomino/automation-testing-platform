@@ -244,9 +244,17 @@ interface CoverageKeyRule {
 /**
  * 覆盖键规则表（**单一真源**）。
  *
+ * ## 维度划分的语义口径（对齐公司金标准的分支分类）
+ * - `exception`（反向 · 异常）：**操作被拒绝 / 流程被中断** —— 必填校验、取消/关闭、确认弹窗、
+ *   关联限制、保留策略、导入错误行、重复数据。
+ * - `boundary`（边界）：**输入取值边界** —— 格式/非法值、超长、数值范围、唯一性、空结果，
+ *   以及「清空条件 / 组合 / 模糊 / 日期范围」这类**取值面**的常规查询变体。
+ *
  * ⚠ 规则只依赖**键的结构形态**（前缀 + 分隔符 + 任意后缀），
  *   ⛔ 不含任何系统名 / 页面名 / 控件名。
  * ⚠ 规则**按顺序**匹配，第一条命中即生效（例外规则必须排在通用规则之前）。
+ * ⚠ 族键与逐字段键必须落在**同一维度** —— 否则同一语义会分裂在两个维度，
+ *   令该维度的覆盖率统计失真（旧实现即栽在此处：逐字段必填键被算进 boundary）。
  */
 const COVERAGE_KEY_RULES: readonly CoverageKeyRule[] = [
   // ── 权限类（默认不适用；语义上属反向分支）────────────────────────────
@@ -290,14 +298,6 @@ const COVERAGE_KEY_RULES: readonly CoverageKeyRule[] = [
     fieldScoped: true,
   },
   {
-    pattern: /\.pattern(\.|$)/,
-    dimension: 'exception',
-    nature: 'outcome',
-    polarity: 'reverse',
-    support: 'pattern_constraint',
-    fieldScoped: true,
-  },
-  {
     pattern: /^(import|export)\.(file_type|format|range)$/,
     dimension: 'exception',
     nature: 'fact',
@@ -305,8 +305,16 @@ const COVERAGE_KEY_RULES: readonly CoverageKeyRule[] = [
     support: 'none',
   },
   {
+    pattern: /\.pattern(\.|$)/,
+    dimension: 'boundary',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'pattern_constraint',
+    fieldScoped: true,
+  },
+  {
     pattern: /\.format$/,
-    dimension: 'exception',
+    dimension: 'boundary',
     nature: 'outcome',
     polarity: 'reverse',
     support: 'pattern_constraint',

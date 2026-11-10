@@ -526,29 +526,12 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
 }
 
 /**
- * 族 → 覆盖键序列（**清单与用例产出的唯一口径**）。
+ * ⚠ 2026-11-11 批5（T5-02）：本函数（原 `expandFamilyCoverageKeys`）已**删除**。
  *
- * 查询族展开为业务动作变体（`<族键>.<变体标识>`），其余族 1 族 1 键。
- * ⚠ 清单（buildCoverageManifest）与用例产出（generateActionScenarios）必须走同一个函数，
- *   否则会出现「清单要求变体键、用例只产族键」或反之的口径错位。
+ * 原因：清单与用例产出现已共用 `buildScenarioDrafts`（唯一口径）——
+ *   族 → 覆盖键的展开（查询族展开为业务动作变体、其余族 1 族 1 键）在草稿构建里完成，
+ *   再单独保留一份展开实现 ⇒ 又一次「两套派生实现」的口径漂移风险（批2 T2-03 已清理过一次）。
  */
-function expandFamilyCoverageKeys(
-  families: readonly CoverageKeyFamily[],
-  evidence: FeatureEvidence | undefined,
-): string[] {
-  const keys: string[] = [];
-  for (const family of families) {
-    if (isQueryFamily(family)) {
-      const variants = queryFamilyVariants(family, evidence);
-      if (variants.length > 0) {
-        for (const variant of variants) keys.push(`${family.familyKey}.${variant.variantId}`);
-        continue;
-      }
-    }
-    keys.push(family.familyKey);
-  }
-  return keys;
-}
 
 /** Pure coverage-key renderer: produces visible, executable text without changing candidate metadata. */
 function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined, family?: CoverageKeyFamily): RenderedScenario {
@@ -839,21 +822,23 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
   };
 }
 
-/** 根据独立 required matrix 和同 featureId 证据生成确定性候选。
- * 契约修正（feature-driven §5.2 / §5.3）：一个功能点只有一个用例编号 = featureId，
- * 所有场景作为同一 caseNo 下的连续 Step1..N；scenarioId/coverageKey 仅作隐藏身份，不进入 caseNo。
+/**
+ * 场景草稿（**覆盖清单与用例产出的唯一口径**）。
  *
- * ⚠ 2026-11-10 金标准对齐（T1-01）：Step 文本为 **`Step` + 数字、无空格**（`Step1`…`Step10`）。
- *   旧实现产出 `Step 1`（带空格），与金标准 887/887 条实测形态不一致。 */
-export function generateActionScenarios(
+ * ⚠ 2026-11-11 批5（T5-02）：本函数是「清单要求什么」与「用例产出什么」的**同一份实现**。
+ *   此前清单（buildCoverageManifest）与候选生成（generateActionScenarios）各算一遍，
+ *   口径一旦漂移就会出现「清单要但没产出」的静默失败（S-01 / S-03 的根因）。
+ *   现两者都消费本函数 ⇒ **required ⇔ 产出**由构造保证。
+ */
+function buildScenarioDrafts(
   profile: FeatureProfile,
   evidence: FeatureEvidence | undefined,
   ctx: ActionScenarioContext,
-): ScenarioCandidate[] {
+): ScenarioDraft[] {
   const observedRaw = observedScenarioKeys(profile, evidence);
   const reviewRaw = reviewScenarioKeys(profile, evidence, observedRaw);
   // ⚠ 2026-11-11 批2（T2-02）：**同族覆盖键必须在候选生成层折叠**。
-  //   步数由「1 覆盖键 = 1 Step」决定（见下方 map）⇒ 只在渲染层合并文案无效，
+  //   步数由「1 覆盖键 = 1 Step」决定 ⇒ 只在渲染层合并文案无效，
   //   产出仍是逐列的 N 步。折叠后每个族 = 1 Step，族内成员集合（列名等）
   //   作为元数据随族键传给渲染层 ⇒ 步数收敛且信息零丢失。
   const families = normalizeCoverageKeyFamilies([...observedRaw, ...reviewRaw], evidence);
@@ -884,6 +869,21 @@ export function generateActionScenarios(
       });
     }
   }
+  return drafts;
+}
+
+/** 根据独立 required matrix 和同 featureId 证据生成确定性候选。
+ * 契约修正（feature-driven §5.2 / §5.3）：一个功能点只有一个用例编号 = featureId，
+ * 所有场景作为同一 caseNo 下的连续 Step1..N；scenarioId/coverageKey 仅作隐藏身份，不进入 caseNo。
+ *
+ * ⚠ 2026-11-10 金标准对齐（T1-01）：Step 文本为 **`Step` + 数字、无空格**（`Step1`…`Step10`）。
+ *   旧实现产出 `Step 1`（带空格），与金标准 887/887 条实测形态不一致。 */
+export function generateActionScenarios(
+  profile: FeatureProfile,
+  evidence: FeatureEvidence | undefined,
+  ctx: ActionScenarioContext,
+): ScenarioCandidate[] {
+  const drafts = buildScenarioDrafts(profile, evidence, ctx);
   return drafts.map((draft, index) => {
     const needsReview = !draft.observed;
     const stepIndex = index + 1;
@@ -905,22 +905,34 @@ export function generateActionScenarios(
   });
 }
 
-/** Build a manifest from the same observed evidence keys used for visible candidates. */
+/**
+ * 构造覆盖清单（**四个槽位齐全**）。
+ *
+ * ⚠ 2026-11-11 批5（T5-02）：此前本函数与 `generateActionScenarios` 各算一遍口径，
+ *   而**下游（coveragePlanner / caseRows）消费的是 `evidence.coverageManifest`**，
+ *   而该槽位在探索侧**从未被写入**（零生产点）⇒ 覆盖维度判定永远拿不到
+ *   required / observed 集合 ⇒ `exception` / `permission` / `process` 三维恒为 `not_applicable`。
+ *   现改为：**清单与用例产出共用同一份草稿**（buildScenarioDrafts），
+ *   四个槽位由草稿的证据级别直接派生 ⇒
+ *   - `requiredKeys` = 全部应当覆盖的键（= 全部产出键，**清单 ⇔ 产出由构造保证**）；
+ *   - `observedKeys` = 由实测证据支撑的键；
+ *   - `needsReviewKeys` = 无依据、必须人工补充的键；
+ *   - `missingKeys` = required 中尚未被 observed 覆盖的键（契约定义）。
+ */
 export function buildCoverageManifest(
   profile: FeatureProfile,
   evidence: FeatureEvidence | undefined,
   _ctx: ActionScenarioContext,
 ): CoverageManifest {
-  const observedRaw = observedScenarioKeys(profile, evidence);
-  const reviewRaw = reviewScenarioKeys(profile, evidence, observedRaw);
-  // ⚠ 清单口径必须与候选生成层**完全一致**（同一族键归一真源 + 同一展开函数）：
-  //   否则会出现「清单要求逐列键、用例却只产出族键」的缺口，
-  //   或覆盖率分母口径漂移（本批起分母从「列数级」变为「族级」）。
-  // ⚠ 批3（T3-03）：查询族在清单侧同样展开为业务动作变体键
-  //   （`query.fields.<变体>` / `list.query.<变体>`），否则分母与实际步数会错位。
-  const observedKeys = expandFamilyCoverageKeys(normalizeCoverageKeyFamilies(observedRaw, evidence), evidence);
-  const reviewKeys = expandFamilyCoverageKeys(normalizeCoverageKeyFamilies(reviewRaw, evidence), evidence)
-    .filter((key) => !observedKeys.includes(key));
-  const requiredKeys = unique([...observedKeys, ...reviewKeys]);
-  return { actionKind: profile.actionKind, requiredKeys, observedKeys, needsReviewKeys: reviewKeys, missingKeys: reviewKeys };
+  const drafts = buildScenarioDrafts(profile, evidence, _ctx);
+  const requiredKeys = unique(drafts.map((draft) => draft.coverageKey));
+  const observedKeys = unique(drafts.filter((draft) => draft.observed).map((draft) => draft.coverageKey));
+  const reviewKeys = unique(drafts.filter((draft) => !draft.observed).map((draft) => draft.coverageKey));
+  return {
+    actionKind: profile.actionKind,
+    requiredKeys,
+    observedKeys,
+    needsReviewKeys: reviewKeys,
+    missingKeys: reviewKeys,
+  };
 }

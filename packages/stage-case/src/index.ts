@@ -27,7 +27,7 @@ import {
 } from './featureSnapshot';
 import { gateFeatureEvidence } from './evidenceGate';
 import { resolveFeatureScope } from './featureScope';
-import { generateActionScenarios } from './actionScenarioEngine';
+import { generateActionScenarios, buildCoverageManifest } from './actionScenarioEngine';
 import { QUERY_MERGED_REASON, buildQueryLandingIndex, hasListQueryKeys, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
 import type { ScenarioContext } from './templateScenarioEngine';
 import { planCoverage } from './coveragePlanner';
@@ -345,7 +345,13 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       continue;
     }
 
-    const coverage = planCoverage(profile.actionKind, effectiveEvidence);
+    // ⚠ 2026-11-11 批5（T5-02）：**覆盖清单在 stage-case 侧生产**。
+    //   此前 `planCoverage` 只读 `evidence.coverageManifest`，而该槽位在探索侧**零生产点**
+    //   ⇒ 覆盖维度判定永远拿不到 required / observed 集合
+    //   ⇒ `case_generation_results` 的 exception / permission / process 三维恒为 not_applicable。
+    //   现由本包的生产端（buildCoverageManifest，与用例产出**同一份草稿**）构造完整清单并喂给规划器。
+    const coverageManifest = buildCoverageManifest(profile, effectiveEvidence, ctx);
+    const coverage = planCoverage(profile.actionKind, effectiveEvidence, coverageManifest);
     const extraReasons = gate.consistent ? [] : [`证据一致性待复核：${gate.reasons.join('；')}`];
     // ⚠ 批3（T3-04）：并入列表组时**显式落账**「页面有筛选表单但功能点表缺少独立查询测试点」。
     //   绝不静默丢弃查询维度 —— 落账后前端/验收可按字符串核对。

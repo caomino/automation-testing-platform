@@ -142,16 +142,26 @@ describe('T5-01：五类覆盖维度的适用性矩阵', () => {
 });
 
 describe('T5-01：覆盖键的维度 / 极性 / 性质分类', () => {
-  it('维度归类覆盖五类（必填与格式归异常，长度归边界）', () => {
+  it('维度归类覆盖五类（必填归异常，格式/长度归边界）', () => {
     expect(classifyCoverageDimension('list.display')).toBe('normal');
     expect(classifyCoverageDimension('create.required.名称')).toBe('exception');
-    expect(classifyCoverageDimension('create.pattern.手机号')).toBe('exception');
     expect(classifyCoverageDimension('create.cancel')).toBe('exception');
     expect(classifyCoverageDimension('delete.confirm')).toBe('exception');
+    expect(classifyCoverageDimension('create.pattern.手机号')).toBe('boundary');
+    expect(classifyCoverageDimension('create.format')).toBe('boundary');
     expect(classifyCoverageDimension('create.length.名称')).toBe('boundary');
     expect(classifyCoverageDimension('query.empty')).toBe('boundary');
     expect(classifyCoverageDimension('workflow.transition.admit')).toBe('process');
     expect(classifyCoverageDimension('delete.permission')).toBe('permission');
+  });
+
+  it('族键与逐字段键落在**同一维度**（旧实现把二者分裂在两个维度）', () => {
+    expect(classifyCoverageDimension('create.required')).toBe(
+      classifyCoverageDimension('create.required.名称'),
+    );
+    expect(classifyCoverageDimension('create.pattern')).toBe(
+      classifyCoverageDimension('create.pattern.手机号'),
+    );
   });
 
   it('极性：反向分支标 reverse，其余 forward（反向永不打头）', () => {
