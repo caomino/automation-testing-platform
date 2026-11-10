@@ -39,6 +39,37 @@ import { createEvidenceDigest } from './evidenceDigest';
 
 export { gateFeatureEvidence } from './evidenceGate';
 
+// ⚠ 批3（T3-05）：公共 API 导出面 —— **覆盖键族归一** + **查询维度落位**。
+//   这两组能力被 stage-case 内部多处消费（覆盖规划器 / 用例产出 / 覆盖清单核对），
+//   对外导出为**单一真源**，避免下游各算各的、也避免回退成私有副本。
+export {
+  familyOfKey,
+  findCoverageKeyFamily,
+  foldCoverageKeys,
+  normalizeCoverageKeyFamilies,
+} from './coverageKeyFamily';
+export type {
+  CoverageKeyFamily,
+  FamilyMember,
+  FamilyMemberRole,
+  KeyFamilyMatch,
+} from './coverageKeyFamily';
+
+export {
+  QUERY_MERGED_REASON,
+  buildQueryLandingIndex,
+  hasListQueryKeys,
+  isListQueryKey,
+  resolveQueryLanding,
+  stripListQueryKeys,
+} from './queryAttribution';
+export type {
+  QueryLanding,
+  QueryLandingIndex,
+  QueryLandingInput,
+  QueryLandingSource,
+} from './queryAttribution';
+
 /** AI 模式已启用但缺少有效客户端时的阻断错误（spec §10） */
 export class CaseGenerationBlockedError extends Error {
   constructor(message: string) {
@@ -217,6 +248,9 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       index: queryLandingIndex,
     });
     const effectiveEvidence = queryLanding === 'own_group' ? stripListQueryKeys(evidence) : evidence;
+    // ⚠ 证据门（gateFeatureEvidence）刻意用**原始 evidence**：它判的是「证据身份是否
+    //   与本功能点相符」（featureId / 系统 / 版本 / 动作入口），与查询维度归属无关；
+    //   而落位只剥离**覆盖键**，不触碰任何身份字段 ⇒ 两者对 gate 而言可证等价。
     const ctx: ScenarioContext = {
       subModule: item.subModule,
       featureName: item.featureName,
