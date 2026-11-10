@@ -591,7 +591,10 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
 
 /** 根据独立 required matrix 和同 featureId 证据生成确定性候选。
  * 契约修正（feature-driven §5.2 / §5.3）：一个功能点只有一个用例编号 = featureId，
- * 所有场景作为同一 caseNo 下的连续 Step 1..N；scenarioId/coverageKey 仅作隐藏身份，不进入 caseNo。 */
+ * 所有场景作为同一 caseNo 下的连续 Step1..N；scenarioId/coverageKey 仅作隐藏身份，不进入 caseNo。
+ *
+ * ⚠ 2026-11-10 金标准对齐（T1-01）：Step 文本为 **`Step` + 数字、无空格**（`Step1`…`Step10`）。
+ *   旧实现产出 `Step 1`（带空格），与金标准 887/887 条实测形态不一致。 */
 export function generateActionScenarios(
   profile: FeatureProfile,
   evidence: FeatureEvidence | undefined,
@@ -611,7 +614,7 @@ export function generateActionScenarios(
       coverageKey,
       priority: draft.priority,
       caseNo: profile.featureId,
-      step: `Step ${stepIndex}`,
+      step: `Step${stepIndex}`,
       operation: draft.operation,
       expected: draft.expected,
       evidenceLevel: draft.observed ? 'observed' : 'needs_review',

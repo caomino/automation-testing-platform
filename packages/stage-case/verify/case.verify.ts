@@ -367,7 +367,8 @@ describe('stage-case 骨架契约（feature-driven）', () => {
     for (const featureId of ['F01', 'F02', 'F03']) {
       const group = rows.filter((row) => row.featureId === featureId);
       expect(group.length).toBeGreaterThan(0);
-      expect(group.map((row) => row.step)).toEqual(group.map((_, index) => `Step ${index + 1}`));
+      // ⚠ Step 文本为无空格形态（`Step1`/`Step2`/…），与公司金标准一致（T1-01）。
+      expect(group.map((row) => row.step)).toEqual(group.map((_, index) => `Step${index + 1}`));
     }
     const featureGroupOrder = out.caseWorkbook[0].rows
       .map((row) => row.featureId)

@@ -187,7 +187,7 @@ describe('orchestrator runStage("case") — 生成测试用例模块 (feature-dr
         expect(r.caseNo).toBe(fid); // 无 _N1.._N5 后缀
         expect(r.featureId).toBe(fid);
         expect(r.content).toBe(sheet.sheetName === '检查室管理' ? '查询' : '新增');
-        expect(r.step).toMatch(/^Step \d+$/); // 连续 Step
+        expect(r.step).toMatch(/^Step\d+$/); // 连续 Step（无空格，与公司金标准一致）
       }
     }
     // 功能点级生成结果清单
