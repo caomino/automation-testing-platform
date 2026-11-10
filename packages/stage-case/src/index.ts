@@ -19,6 +19,7 @@ import {
   type FeatureProfile,
   type MetaHeader,
   type QualityGateIssue,
+  type ScenarioCandidate,
 } from '@test-platform/contracts';
 import {
   buildFeatureSnapshot,
@@ -116,6 +117,87 @@ function makeResult(
   return { ...base, status, generatedCaseGroup: false };
 }
 
+/**
+ * AI **允许**改写的字段（仅文案两列）。
+ *
+ * ⚠ 白名单而非黑名单：AI 载荷里的其它键一律**不读**（合并点只取这两个字段）。
+ */
+export const AI_MUTABLE_TEXT_FIELDS = ['operation', 'expected'] as const;
+
+/**
+ * AI **不得**改写的结构字段（覆盖粒度 / 步骤编号 / 场景身份 / 证据状态）。
+ *
+ * ⚠ 这组字段决定「一条用例覆盖什么、排在第几步、证据是实测还是推导」——
+ *   一旦被 AI 改写，产物就会**伪装**成另一种覆盖粒度（不可接受）。
+ */
+export const AI_IMMUTABLE_STRUCTURE_FIELDS = [
+  'coverageKey',
+  'step',
+  'scenarioId',
+  'caseNo',
+  'evidenceLevel',
+  'needsReview',
+] as const;
+
+/**
+ * 合并 AI 文案：**只**取 operation / expected 两个字段。
+ *
+ * ⚠ 这是 AI 文案进入产物的**唯一入口**（批6 T6-02）：
+ *   合并点只读两个文案字段 ⇒ AI 载荷里的任何其它字段（step / coverageKey /
+ *   evidenceLevel / needsReview …）**结构上无法生效**。
+ */
+export function mergeAiText(
+  candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
+  refined: { operation: string; expected: string } | null | undefined,
+): { operation: string; expected: string } {
+  return {
+    operation: refined?.operation ?? candidate.operation,
+    expected: refined?.expected ?? candidate.expected,
+  };
+}
+
+/**
+ * **结构性断言**：AI 合并后，结构字段必须与确定性候选**完全一致**（deep-equal）。
+ *
+ * ⚠ 这条断言比「AI 改不了粒度」的注释更可靠 —— 注释不会失败，断言会：
+ *   将来若有人把 AI 载荷里的字段接进产物，这里会**立刻报错**，
+ *   而不是悄悄改掉覆盖粒度 / 步骤编号 / 证据状态（那会让产物伪装成另一种覆盖）。
+ *
+ * @throws 任何结构字段不一致时抛错（宁可不产出，也不产出被篡改的用例）
+ */
+export function assertAiStructureUnchanged(
+  candidate: ScenarioCandidate,
+  row: Pick<CaseRow, 'step' | 'scenarioId' | 'caseNo' | 'coverageKeys' | 'evidenceLevel' | 'needsReview'>,
+): void {
+  const mismatches: string[] = [];
+  if (row.step !== candidate.step) {
+    mismatches.push(`step(${row.step} ≠ ${candidate.step})`);
+  }
+  if (row.scenarioId !== candidate.scenarioId) {
+    mismatches.push(`scenarioId(${row.scenarioId} ≠ ${candidate.scenarioId})`);
+  }
+  if (row.caseNo !== candidate.caseNo) {
+    mismatches.push(`caseNo(${row.caseNo} ≠ ${candidate.caseNo})`);
+  }
+  const expectedCoverageKeys = [candidate.coverageKey];
+  if (
+    !Array.isArray(row.coverageKeys)
+    || row.coverageKeys.length !== expectedCoverageKeys.length
+    || row.coverageKeys.some((key, index) => key !== expectedCoverageKeys[index])
+  ) {
+    mismatches.push(`coverageKeys(${JSON.stringify(row.coverageKeys)} ≠ ${JSON.stringify(expectedCoverageKeys)})`);
+  }
+  if (row.evidenceLevel !== candidate.evidenceLevel) {
+    mismatches.push(`evidenceLevel(${row.evidenceLevel} ≠ ${candidate.evidenceLevel})`);
+  }
+  if (row.needsReview !== candidate.needsReview) {
+    mismatches.push(`needsReview(${String(row.needsReview)} ≠ ${String(candidate.needsReview)})`);
+  }
+  if (mismatches.length) {
+    throw new Error(`AI 越权修改了结构字段：${mismatches.join('；')}（候选 ${candidate.scenarioId}）`);
+  }
+}
+
 /** 将确定性候选组装为同一 caseNo 下连续 Step 的 CaseRow 组（spec §5.2 / §5.3） */
 function assembleFeatureRows(
   item: FeatureSnapshotItem,
@@ -127,9 +209,10 @@ function assembleFeatureRows(
 ): CaseRow[] {
   return candidates.map((c) => {
     const refined = polished?.get(c.scenarioId);
-    const operation = refined?.operation ?? c.operation;
-    const expected = refined?.expected ?? c.expected;
-    return {
+    // ⚠ 批6（T6-02）：AI **只**能改文案（operation / expected）——
+    //   合并点单一化，其余结构字段一律来自确定性候选。
+    const { operation, expected } = mergeAiText(c, refined);
+    const row = {
       caseNo: item.featureId,
       // 文档 §字段映射（核心）：功能点表「测试点」→ 用例「测试内容」。
       // 质量闸门会校验 content == targetTestPoint，不一致将判为阻断级"缺证据"。
@@ -154,6 +237,9 @@ function assembleFeatureRows(
       confidence: c.evidenceLevel === 'observed' ? 1 : (mode === 'ai' ? 0.6 : 0.5),
       batchId,
     } satisfies CaseRow;
+    // ⚠ 批6（T6-02）：**结构性断言** —— 合并后的结构字段必须与确定性候选完全一致。
+    assertAiStructureUnchanged(c, row);
+    return row;
   });
 }
 
