@@ -18,6 +18,16 @@ function hasLegacySuffix(caseNo: string): boolean {
   return /_(N[1-5]|A\d{2})$/.test(caseNo);
 }
 
+/**
+ * Step 文本格式（金标准口径）：`Step` + 纯数字、**无空格**（如 `Step1` / `Step10`）。
+ *
+ * 判据只依赖**文本形态**（正则），对任意系统成立，不含任何系统名/步数上限（HARD RULE #0）。
+ * ⚠ 这条与「Step 连续性」互补：连续性校验用 `replace(/[^0-9]/g,'')` 剥掉非数字后比对，
+ *   因此 `Step 1`（带空格）与 `Step1` 都会被剥成 `1` ⇒ 连续性校验**发现不了格式错**，
+ *   必须在文本层面单独设一道关。
+ */
+const STEP_TEXT_PATTERN = /^Step\d+$/;
+
 export function strongValidate(output: CaseOutput): StrongValidationIssue[] {
   const issues: StrongValidationIssue[] = [];
   const rows = output.caseRows.flat();
@@ -55,6 +65,19 @@ export function strongValidate(output: CaseOutput): StrongValidationIssue[] {
     const expected = steps.map((_, i) => i + 1);
     if (steps.length === 0 || steps.some((n, i) => n !== expected[i])) {
       issues.push({ code: 'STEP_NOT_CONTINUOUS', message: `用例组 ${caseNo} 的 Step 不连续`, blocking: true, featureId: caseNo });
+    }
+    // 2.1 Step 文本**形态**校验：必须是 `Step` + 数字、无空格（连续性校验发现不了格式错）。
+    for (const r of group) {
+      const stepText = String(r.step ?? '').trim();
+      // 空文本交给上面的「Step 不连续」规则兜底（那里已覆盖空组），此处只校验非空文本的格式。
+      if (stepText && !STEP_TEXT_PATTERN.test(stepText)) {
+        issues.push({
+          code: 'STEP_FORMAT_INVALID',
+          message: `用例组 ${caseNo} 的 Step 文本格式非法：${r.step}（应为 Step1/Step2 这类无空格形态）`,
+          blocking: true,
+          featureId: caseNo,
+        });
+      }
     }
     // 3. 每个可见操作和预期非空且通过空泛检查
     for (const r of group) {
