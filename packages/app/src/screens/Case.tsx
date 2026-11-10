@@ -4,13 +4,12 @@ import { useApp } from "../context";
 import { useModalManager } from "../hooks/useModalManager";
 import { buildCaseInput } from "../services/pipeline";
 import { resolveScreenshotRows } from "../services/caseScreenshot";
+import { buildExportSheets, exportCaseXls } from "../services/caseXlsExport";
+import { DEFAULT_CONCLUSION_RULE } from "../services/caseDelivery";
 import { aggregateBlockingReasons, summarizeBlockingReasons } from "./blockingSummary";
 import type { CaseGroupView, CaseStepView } from "../context";
 
 const COL_WIDTHS = [9, 22, 5, 22, 22, 6, 6, 4, 4];
-
-const DEFAULT_CONCLUSION_RULE =
-  "初次测试结果与预期结果一致，结论为通过，否则不通过\n回归测试结果与预期结果一致，结论为复测通过，否则不通过";
 
 function coverageId(featureId: string | undefined, coverageKey: string): string {
   return `${featureId ?? ''}:${coverageKey}`;
@@ -339,29 +338,17 @@ export function Case() {
     closeModal();
   };
 
-  const handleExportCsv = () => {
-    const headers = ["用例编号", "测试内容", "步骤", "输入及操作说明", "预期结果", "初次测试结果", "回归测试结果", "测试结论"];
-    const flatRows: string[][] = [headers];
-    for (const g of caseGroups) {
-      for (const s of g.steps) {
-        flatRows.push([g.caseNo, g.content, s.stepNumber, s.operation, s.expected, s.firstResult, s.regressionResult, s.conclusion]);
-      }
+  const handleExportXls = () => {
+    // ⛔ 2026-11-10：对齐公司金标准 —— 导出件改为 .xls，且**每个用例块一个 sheet**
+    //   （meta 头 10 标签 → 八列表头 → 数据区 → 末尾 2 行截图位）。
+    //   旧实现是 CSV 全局拍平：无 meta 头、多块混一个文件、截图位只追加 1 次到末尾。
+    const sheets = buildExportSheets(caseGroups, metaHeader, currentCaseWorkbook);
+    if (sheets.length === 0) {
+      toast("暂无可导出的测试用例");
+      return;
     }
-    // ⛔ 2026-11-06：对齐公司金标准 —— 导出件末尾同样带「软件截图 / [请在此处粘贴截图]」占位行，
-    //   测试人员拿到导出文件即可直接贴图（金标准 xls 每个块末尾都有这两行）。
-    if (caseGroups.length > 0) {
-      flatRows.push(["软件截图"]);
-      flatRows.push(["[请在此处粘贴截图]"]);
-    }
-    const csv = flatRows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `test_cases_${Date.now()}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast("已导出 CSV");
+    const fileName = exportCaseXls(sheets);
+    toast(`已导出 ${fileName}`);
   };
 
   const handleAddStep = (groupId: string, afterStepId?: string) => {
@@ -704,7 +691,7 @@ export function Case() {
           </Button>
           <Toggle on={caseAiOn} onChange={(v) => caseToggleAi(v)} label="AI 辅助" />
           <Toggle on={readOnlyClickPolicy === 'allow_all'} onChange={(v) => setReadOnlyClickPolicy(v ? 'allow_all' : 'strict')} label="只读点击：放行" />
-          <Button onClick={handleExportCsv}>导出 CSV</Button>
+          <Button onClick={handleExportXls}>导出 XLS</Button>
         </div>
       </div>
 
