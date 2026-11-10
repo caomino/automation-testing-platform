@@ -3,6 +3,7 @@ import { Button, Card, Modal, Tag, Toggle, ConfirmDialog, SearchableSelect } fro
 import { useApp } from "../context";
 import { useModalManager } from "../hooks/useModalManager";
 import { buildCaseInput } from "../services/pipeline";
+import { resolveScreenshotRows } from "../services/caseScreenshot";
 import { aggregateBlockingReasons, summarizeBlockingReasons } from "./blockingSummary";
 import type { CaseGroupView, CaseStepView } from "../context";
 
@@ -620,7 +621,7 @@ export function Case() {
               );
             })
           )}
-          {caseGroups.length === 0 && (
+          {groups.length === 0 && (
             <tr>
               <td colSpan={9} style={{ border: "1px solid #000", padding: "32px 20px", textAlign: "center", color: "var(--mut, #888)" }}>
                 {pipelineLoading ? (
@@ -634,13 +635,22 @@ export function Case() {
               </td>
             </tr>
           )}
-          {/* ⛔ 2026-11-06：对齐公司金标准 —— 每个用例块末尾有「软件截图 / [请在此处粘贴截图]」占位行
-              （金标准 `区域影像测试用例.xls` Sheet1 实解析：row33-34）。测试人员在此贴图。 */}
-          {caseGroups.length > 0 && (
+          {/* ⛔ 2026-11-10：对齐公司金标准 —— **每个用例块（sheet）末尾各有一行**截图占位
+              （金标准实测：每块末尾 2 行「软件截图 / [请在此处粘贴截图]」，测试人员在此贴图）。
+              旧实现是**全局硬编码同一句**（判据是 caseGroups 非空）⇒ 各块显示的截图位内容完全一样，
+              且从不反映后端已按块写好的 screenshotRef ⇒ 与金标准、与导出件都不一致。
+              现在占位内容取自**该块**的 screenshotRef（批4-02 已透传），缺省时用金标准默认文案。 */}
+          {groups.length > 0 && (
             <tr>
               <td colSpan={9} style={{ border: "1px solid #000", padding: "16px 8px", textAlign: "left", color: "var(--mut, #888)", fontSize: 13 }}>
-                <div style={{ fontWeight: 500, color: "var(--mut, #64748b)" }}>软件截图</div>
-                <div style={{ marginTop: 6 }}>[请在此处粘贴截图]</div>
+                {resolveScreenshotRows(groups.find((group) => group.screenshotRef)?.screenshotRef).map((line, index) => (
+                  <div
+                    key={`screenshot-${index}-${line}`}
+                    style={index === 0 ? { fontWeight: 500, color: "var(--mut, #64748b)" } : { marginTop: 6 }}
+                  >
+                    {line}
+                  </div>
+                ))}
               </td>
             </tr>
           )}
