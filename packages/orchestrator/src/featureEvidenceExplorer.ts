@@ -61,6 +61,110 @@ function readableFieldName(field: FieldSemantic): string {
   return isLeakedToken(ref) ? '' : ref;
 }
 
+/**
+ * 页面**能力集**（结构判据，零文案指纹）。
+ *
+ * ## 为什么是「能力集」而不是互斥分类
+ * 旧实现按「有表格 ⇒ list，否则有表单 ⇒ query」**二选一**判页面身份 ⇒
+ * 一个**既带数据表格、又带筛选表单**的页面会被判成纯 list，**查询维度整段丢失**
+ * （用户诉求③：列表里应该包含查询）。
+ * 事实是：这类页面**同时**具备「列表展示」与「筛选查询」两种能力 ⇒ 用集合表达。
+ *
+ * ## 判据（只用 DOM 结构事实，**不看任何按钮文案**）
+ * - 「列表展示」能力 = 页面快照里存在**带列的数据表格**；
+ * - 「筛选查询」能力 = 同一页面快照里存在**表格容器之外的具名表单控件**（筛选表单）。
+ *
+ * ⛔ 判据里**不出现**「查询/重置/搜索/筛选」等中文文案：那是**文案指纹**，
+ *   换个系统或换种措辞就失效，违反 HARD RULE #0。
+ *   控件的**可读名**只用于**文案生成**（告诉人"哪个字段"），不参与能力判定。
+ *
+ * ## 为什么不做「行为探针」（执行控件后看表格是否变化）
+ * 行为判据理论上最强，但二次探索是**只读红线**下的采集：为了判定"这是不是筛选控件"
+ * 而去点未知控件，会把写操作（提交/删除类按钮）误触，且要为每个功能点付一次点击 +
+ * 表格重采的代价与超时风险。结构性共存判据在只读采集里**零副作用**，
+ * 代价是可能漏掉"筛选控件无可读名"的页面（此时诚实降级为「无筛选能力」，不臆造）。
+ */
+export interface PageCapabilities {
+  /** 存在数据表格 ⇒ 具备「列表展示」能力 */
+  hasList: boolean;
+  /** 存在表格容器之外的具名筛选控件 ⇒ 具备「筛选查询」能力 */
+  hasQuery: boolean;
+  /** 页面级筛选字段名（保序去重），供下游派生查询族键与生成文案 */
+  filterFields: string[];
+}
+
+/** 表格容器的结构标签（判定控件是否位于表格内，纯 DOM 事实） */
+const TABLE_SCOPE_TAGS = new Set(['td', 'th', 'tr', 'tbody', 'thead', 'tfoot']);
+
+/**
+ * 元素的可读名（与字段采集同口径：label 优先、其次可见文本；token 一律丢弃）。
+ *
+ * ⚠ 可读名只用于**文案生成**（"哪个字段"），**不参与能力判定**（判据只看结构）。
+ */
+function readableElementName(element: ExploredElement): string {
+  const label = String(element.label ?? element.text ?? '').trim();
+  if (!label) return '';
+  return isLeakedToken(label) ? '' : label;
+}
+
+/**
+ * 控件是否位于表格容器内（按采集器给出的祖先标签链判定）。
+ *
+ * 采集器的稳定选择器在元素无 id / data-* / name 属性时形如
+ * `tbody > tr > td > input`（祖先标签链）；若带 id 则只剩 `#id`（无祖先信息），
+ * 此时返回 false（**无法证明**在表内 ⇒ 保守按"可能在表外"处理，
+ * 再由 `tableInfo.filterFields` 名单兜底排除）。
+ */
+function isInsideTableScope(element: ExploredElement): boolean {
+  const selector = String(element.selector ?? '').trim();
+  if (!selector.includes('>')) return false;
+  return selector
+    .split('>')
+    .some((part) => TABLE_SCOPE_TAGS.has(part.trim().toLowerCase()));
+}
+
+/**
+ * 表格**自带**筛选区的字段名（表格头部/列内的筛选控件）。
+ *
+ * ⚠ 这类控件属于 `list.search` 族（表格自带筛选），**不是**页面级查询能力 ⇒
+ *   页面级筛选字段集合必须排除它们，否则同一个控件会被重复计入两个维度。
+ *   数据来源是采集器给出的结构化字段（`tableInfo.filterFields`），非文案匹配。
+ */
+function tableOwnFilterFieldNames(elements: readonly ExploredElement[]): Set<string> {
+  const names = new Set<string>();
+  for (const element of elements) {
+    for (const name of element.tableInfo?.filterFields ?? []) {
+      const trimmed = String(name ?? '').trim();
+      if (trimmed) names.add(trimmed);
+    }
+  }
+  return names;
+}
+
+/**
+ * 判定页面的**能力集**（结构判据，见 {@link PageCapabilities}）。
+ *
+ * @param elements 同一页面快照的元素列表（探索侧一次采集的 base 快照）
+ */
+export function detectPageCapabilities(elements: readonly ExploredElement[]): PageCapabilities {
+  const hasList = elements.some((e) => e.tableInfo && (e.tableInfo.columns?.length ?? 0) > 0);
+  const tableFilterNames = tableOwnFilterFieldNames(elements);
+  const filterFields: string[] = [];
+  for (const element of elements) {
+    if (!element.isFormControl) continue;
+    // form 容器本身不是筛选字段（它的可读名会是整段表单文本）。
+    if (String(element.tag ?? '').toLowerCase() === 'form') continue;
+    const name = readableElementName(element);
+    if (!name) continue;
+    // 表格自带筛选字段归 `list.search`，不重复计入页面级查询能力。
+    if (tableFilterNames.has(name)) continue;
+    // 表格行内控件不是页面级筛选控件。
+    if (isInsideTableScope(element)) continue;
+    if (!filterFields.includes(name)) filterFields.push(name);
+  }
+  return { hasList, hasQuery: filterFields.length > 0, filterFields };
+}
+
 /** 日志器（结构类型，避免与具体 Logger 实现耦合；缺省静默） */
 export interface EvidenceLogger {
   info: (channel: string, message: string) => void;
@@ -279,6 +383,7 @@ function deriveCoverageKeys(
   actionKind: ActionKind,
   states: FeatureEvidence['states'],
   actionEntries: FeatureEvidence['actionEntries'],
+  capabilities: PageCapabilities,
 ): string[] {
   const keys = new Set<string>();
   if (actionKind === 'list') {
@@ -289,6 +394,14 @@ function deriveCoverageKeys(
       if (table.hasSorting || table.sortableColumns?.length) keys.add('list.sort');
       for (const column of table.columns) keys.add(`list.column.${column}`);
       for (const column of table.sortableColumns ?? []) keys.add(`list.sort.${column}`);
+    }
+    // ⚠ 2026-11-11 批3（T3-01）：列表页**同时**具备筛选能力时，筛选维度不得丢失。
+    //   旧实现把页面按「有表格 ⇒ list」互斥分类 ⇒ 筛选表单被整个吞掉
+    //   （用户诉求③：列表中应该包含查询）。
+    //   现按**能力集**表达：表格 ⇒ list.* 键；页面级筛选表单 ⇒ list.query.field.* 键
+    //   （族键 list.query，由 stage-case 归一为「列表组并入的查询能力」族）。
+    if (capabilities.hasList && capabilities.hasQuery) {
+      for (const name of capabilities.filterFields) keys.add(`list.query.field.${name}`);
     }
   }
   if (actionKind === 'query' || actionKind === 'reset') {
@@ -1522,17 +1635,24 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
     // 最近一次快照的元素：关闭浮层时据此定位关闭控件（零额外采集）
     let lastSnapshotElements: readonly ExploredElement[] = baseElements;
     appendSnapshot(opts.initialState ?? 'base', baseElements);
+    // ⚠ 2026-11-11 批3（T3-01）：页面能力集（列表展示 / 筛选查询 / 筛选字段集合）。
+    //   纯结构判据，不看任何按钮文案；一次快照算一次，后续快照不重算（base 快照即页面结构本体）。
+    const capabilities = detectPageCapabilities(baseElements);
     const baseUrl = opts.url ?? await currentUrl(engine);
     // 目标页绝对 URL：漂移判定基准（点击后导航离开此页 = 菜单行为而非页面功能）
 
     // 页面反推 actionKind：profile 未分类（other/undefined）时，依据打开页内容保守推断，
     // 纠正"功能点全 other"塌缩（问题④根因之一）。仅升级 other→list/query，二者覆盖键所需的
     // 表格/字段在只读 base 快照中即可观测，不会引入伪造或额外 needs_review（见 deriveCoverageKeys）。
+    //
+    // ⚠ 2026-11-11 批3（T3-01）：判据由「有表格 ⇒ list，否则有表单 ⇒ query」的**互斥分类**
+    //   改为**能力集**（detectPageCapabilities）。互斥分类会把"表格 + 筛选表单"的页面判成纯 list，
+    //   筛选维度整段丢失（用户诉求③：列表中应该包含查询）。
+    //   现按能力集反推：表格 ⇒ list（筛选维度另由 list.query.field.* 键承载）；
+    //   无表格但有筛选表单 ⇒ query。**两条分支不互斥**：hasList/hasQuery 可同时为真。
     if (!actionKind || actionKind === 'other') {
-      const hasTable = baseElements.some((e) => e.tableInfo && (e.tableInfo.columns?.length ?? 0) > 0);
-      const hasForm = baseElements.some((e) => e.isFormControl);
-      if (hasTable) actionKind = 'list';
-      else if (hasForm) actionKind = 'query';
+      if (capabilities.hasList) actionKind = 'list';
+      else if (capabilities.hasQuery) actionKind = 'query';
     }
     const clickAndCheck = async (selector: string, purpose: 'action' | 'sample' | 'container', currentElements: ExploredElement[], allowSafePathChange = false, fallbackText?: string): Promise<boolean> => {
       const node = purpose === 'action'
@@ -1842,7 +1962,7 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       if (!stable) addUncovered(uncovered, { kind: 'budget_exceeded', reason: `虚拟列表滚动达到上限 ${budget.maxVirtualScrollSteps}` });
     }
 
-    const coverageKeys = deriveCoverageKeys(fields, tables, actionKind, states, actionEntries);
+    const coverageKeys = deriveCoverageKeys(fields, tables, actionKind, states, actionEntries, capabilities);
     const uniqueContainers = containers.filter((container, index, all) => all.findIndex((item) => item.kind === container.kind && item.selector === container.selector) === index);
     const uniqueUncovered = uncovered.filter((item, index, all) => all.findIndex((other) => other.kind === item.kind && other.reason === item.reason) === index);
     const observed = fields.length > 0 || tables.length > 0 || uniqueContainers.length > 0;
