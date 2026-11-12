@@ -13,9 +13,11 @@
  *
  * ⚠ 合规边界（AGENTS.md HARD RULE #0）：
  *   这里只使用**跨系统普适的动词语义**（新增/修改/删除/查询…），
- *   不使用任何系统名、域名、框架类名、组件 ID 作为判据；
- *   与 engine-mcp `nav-tree.ts` 的 OPERATION_KEYWORDS 同源语义（同一套通用动词），
- *   因此对任意管理系统成立。
+ *   不使用任何系统名、域名、框架类名、组件 ID 作为判据。
+ *
+ * ⚠ 2026-11-12 统一口径：与 engine-mcp `page-probe.classifyActionType`（单一真源）
+ *   逐条对齐（重置=reset、审核=permission、流程=workflow）；本表只推断 kind，
+ *   **绝不改写节点名称**，节点名一律是页面真实按钮文字。
  */
 import type { ActionKind } from '@test-platform/contracts';
 
@@ -30,15 +32,17 @@ const ACTION_RULES: ReadonlyArray<{ re: RegExp; kind: ActionKind }> = [
   // 打开「只读录入界面」类入口（点击安全：不提交即无写入）
   { re: /新增|新建|添加|创建|录入|登记/, kind: 'create' },
   { re: /修改|编辑|更新|变更/, kind: 'update' },
+  { re: /重置|清空|reset|clear/, kind: 'reset' },
   { re: /删除|移除|作废/, kind: 'delete' },
-  // 只读查看类入口
-  { re: /详情|查看|明细|预览|查阅/, kind: 'detail' },
+  // 只读查看类入口（与 classifyActionType 同口径：「查看/预览」属 query，不是 detail）
+  { re: /详情|明细|查阅/, kind: 'detail' },
   // 查询/检索：先于泛化的「列表」
-  { re: /查询|搜索|筛选|查找|检索/, kind: 'query' },
+  { re: /查询|搜索|筛选|查找|检索|查看|预览|刷新/, kind: 'query' },
   { re: /导出|下载/, kind: 'export' },
   { re: /导入|上传/, kind: 'import' },
+  // workflow 必须先于 permission，否则「流程审批」会被审核规则抢走（与单一真源同序）。
+  { re: /流程|流转|工单|workflow/, kind: 'workflow' },
   { re: /审核|审批|复核|授权|权限|分配|指派/, kind: 'permission' },
-  { re: /流程|流转|工单|审批流/, kind: 'workflow' },
   { re: /登录|注销|退出|登出/, kind: 'auth' },
   // 泛化列表：放在最后，避免抢走「查询X列表」等更具体的判定
   { re: /列表|清单|台账|报表|汇总/, kind: 'list' },
@@ -46,9 +50,14 @@ const ACTION_RULES: ReadonlyArray<{ re: RegExp; kind: ActionKind }> = [
 
 /**
  * 依据动作标签文本推断 ActionKind。
- * 未命中任何通用动词时返回 undefined（调用方决定是否回退 'other'），
- * 绝不猜测——「重置密码 / 清空日志 / 解锁账号」这类无通用动词的写操作会保持 other，
- * 从而不会被误判为可点开的只读入口。
+ * 未命中任何通用动词时返回 undefined（调用方决定是否回退 'other'），绝不猜测。
+ *
+ * ⚠ 2026-11-12 统一口径后的已知代价（用户裁定「保留统一」）：
+ *   词表是**字面级**的，无法区分「清空查询条件」（reset 的本义）与
+ *   「重置密码 / 清空日志」（业务写操作）⇒ 后者同样命中 /重置|清空/ ⇒ reset。
+ *   下游若把 reset 当作「可点开的只读入口」，这类节点可能被低估风险。
+ *   本表只推断 kind、不改写节点名；在拿到探索侧结构化动作档案之前，
+ *   不为个别文案写死例外分支（HARD RULE #0：宁可留噪声，不写死）。
  */
 export function classifyActionLabel(label?: string): ActionKind | undefined {
   const text = (label ?? '').replace(/\s+/g, '');

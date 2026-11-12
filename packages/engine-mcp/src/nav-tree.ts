@@ -279,16 +279,14 @@ export function mergeRollupModules(tree: ModuleNode[]): ModuleNode[] {
  */
 export function extractPageActions(
   controls: PageControl[],
-  opts: { hasDataGrid?: boolean } = {},
+  _opts: { hasDataGrid?: boolean } = {},
 ): ActionSpec[] {
   const out: ActionSpec[] = [];
   const seenLabels = new Set<string>();
 
-  // 列表功能点：页面存在数据表格/列表区域时，补充「列表」作为核心功能点
-  if (opts.hasDataGrid) {
-    out.push({ label: '列表', kind: 'list', selector: 'main, .content, table, [class*="table"], [class*="list"]', text: '列表' });
-    seenLabels.add('列表');
-  }
+  // ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
+  //   旧实现在 hasDataGrid 时凭空 push 一个「列表」功能点（selector 是一串类名猜测），
+  //   页面上并没有这个按钮。现整段删除；`_opts` 仅为兼容旧调用方保留，不参与判定。
 
   for (const c of controls) {
     const text = (c.text || c.placeholder || '').trim();
@@ -307,9 +305,11 @@ export function extractPageActions(
 
     const matched = classifyActionType(text);
     if (matched.kind !== 'other') {
-      if (seenLabels.has(matched.label)) continue;
-      seenLabels.add(matched.label);
-      out.push({ label: matched.label, kind: matched.kind, selector: c.selector, text, url: c.href });
+      // ⚠ 词表只推断 kind；节点名恒为按钮原文（2026-11-12 用户裁定「要真实按钮」）。
+      //   旧实现用 matched.label ⇒ 「重置」被显示成「修改」，与页面实际控件不符。
+      if (seenLabels.has(text)) continue;
+      seenLabels.add(text);
+      out.push({ label: text, kind: matched.kind, selector: c.selector, text, url: c.href });
       continue;
     }
     // 其余有意义的可交互控件也列为功能点，避免遗漏。

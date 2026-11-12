@@ -222,6 +222,20 @@ export interface ModuleNodeView {
   pageTitle?: string;
   /** ≡ 契约 ModuleNode.actionKind（动作语义：create/query/export…） */
   actionKind?: string;
+  /**
+   * ≡ 契约 ModuleNode.actionSelector（动作元素稳定选择器）。
+   * ⚠ 2026-11-12 真机取证：此前 toModuleView/fromModuleView **漏拷** 该字段
+   *   ⇒ 功能点档案的 `clickSelector` 恒为空 ⇒ 用例阶段二次探索**点不进表单**
+   *   （新增/修改等写操作）⇒ 采不到表单态 ⇒ 「取消/放弃」分支永远无法派生。
+   */
+  actionSelector?: string;
+  /**
+   * ≡ 契约 ModuleNode.actionText：页面里**真实可见的按钮文字**。
+   * ⚠ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：旧树的 label 是词表归一化后的
+   *   类别名（如「重置」被写成「修改」），而 actionText 一直保存着原文。
+   *   UI 显示名与功能点表「测试点」列一律优先取 actionText ⇒ 历史落库数据无需重新探索即可纠正。
+   */
+  actionText?: string;
   manuallyAdded?: boolean;
 }
 

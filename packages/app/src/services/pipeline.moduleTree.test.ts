@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fromModuleView, toModuleView } from './pipeline';
+import { fromModuleView, toModuleView, moduleTreeToFeatureTable } from './pipeline';
 import type { ModuleNode } from '@test-platform/contracts';
 
 /**
@@ -101,5 +101,100 @@ describe('moduleTree url 往返保留（根因修复回归）', () => {
     // action 自身 url 不可用（javascript:），但父页面 url 可用 → 后端能 resolve 出真实页面
     expect(actionNode?.url).not.toMatch(/^https?:\/\//i);
     expect(parent?.url).toMatch(/^https?:\/\//i);
+  });
+
+  /**
+   * 回归测试（2026-11-12 真机取证）：actionSelector 必须在往返中完整保留。
+   *
+   * 根因：toModuleView/fromModuleView 漏拷 actionSelector ⇒ 功能点档案 clickSelector 恒空
+   *   ⇒ 用例阶段二次探索**点不进表单**（新增/修改等写操作）⇒ 采不到表单态
+   *   ⇒ 「取消/放弃」分支（create.cancel / update.cancel）永远派生不出来
+   *   （真实 OA：14 个 create 功能点的 evidence.states 全为空 ⇒ 取消/放弃 0 条）。
+   */
+  it('actionSelector 必须在 toModuleView → fromModuleView 往返中完整保留', () => {
+    const tree: ModuleNode[] = [
+      {
+        id: 'm1',
+        label: '项目管理',
+        type: 'module',
+        status: 'covered',
+        depth: 0,
+        manuallyAdded: false,
+        parentId: null,
+        subsystemId: '',
+        children: [
+          {
+            id: 'a1',
+            label: '新增',
+            type: 'action',
+            status: 'covered',
+            depth: 1,
+            manuallyAdded: false,
+            parentId: 'm1',
+            subsystemId: '',
+            children: [],
+            actionKind: 'create',
+            actionSelector: 'button.nav-btn:nth-of-type(2)',
+          },
+        ],
+      },
+    ];
+
+    const view = toModuleView(tree);
+    expect(view[0].children?.[0].actionSelector).toBe('button.nav-btn:nth-of-type(2)');
+
+    const back = fromModuleView(view);
+    expect(back[0].children?.[0].actionSelector).toBe('button.nav-btn:nth-of-type(2)');
+  });
+});
+
+/**
+ * 回归锁（2026-11-12 用户裁定「我要真实的按钮，不要写死的」）：
+ * 旧落库树的 label 是词表归一化后的类别名（「重置」→「修改」），但 actionText 一直存着原文。
+ * 前端显示名与功能点表「测试点」列必须优先取 actionText，且往返不丢字段。
+ */
+describe('actionText 按钮原文：显示名与功能点表', () => {
+  const legacyAction: ModuleNode = {
+    id: 'a1',
+    label: '修改',
+    type: 'action',
+    status: 'covered',
+    depth: 2,
+    manuallyAdded: false,
+    parentId: 'p1',
+    subsystemId: 's1',
+    children: [],
+    actionKind: 'update',
+    actionText: '重置',
+    actionSelector: '#reset',
+  };
+
+  it('toModuleView 用 actionText 覆盖旧类别名，往返后 label / actionText 均为原文', () => {
+    const view = toModuleView([legacyAction]);
+    expect(view[0].name).toBe('重置');
+    expect(view[0].actionText).toBe('重置');
+    const back = fromModuleView(view);
+    expect(back[0].label).toBe('重置');
+    expect(back[0].actionText).toBe('重置');
+    expect(back[0].actionKind).toBe('update');
+    expect(back[0].actionSelector).toBe('#reset');
+  });
+
+  it('功能点表「测试点」列取真实按钮名，testPointId 仍是 base_NN（节点顺序未变）', () => {
+    const tree: ModuleNode[] = [
+      {
+        id: 'm1', label: '我的办公', type: 'module', status: 'covered', depth: 0,
+        manuallyAdded: false, parentId: null, subsystemId: '', children: [
+          {
+            id: 'p1', label: '待办任务', type: 'page', status: 'covered', depth: 1,
+            manuallyAdded: false, parentId: 'm1', subsystemId: '', children: [legacyAction],
+          },
+        ],
+      },
+    ];
+    const rows = moduleTreeToFeatureTable(toModuleView(tree), 'OA');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].testPoint).toBe('重置');
+    expect(rows[0].testPointId).toMatch(/^OA_[A-Z0-9]+_[A-Z0-9]+_01$/);
   });
 });

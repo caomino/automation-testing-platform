@@ -311,13 +311,21 @@ export function toDefectView(defectOutput: DefectOutput): DefectRowView[] {
 export function toModuleView(nodes: ModuleNode[]): ModuleNodeView[] {
   return nodes.map((n) => ({
     id: n.id,
-    name: n.label ?? n.id,
+    // ⚠ action 节点的显示名取「按钮原文」而非归一化类别名（2026-11-12 用户裁定）。
+    //   兼容历史落库树：旧数据 label=「修改」、actionText=「重置」⇒ 这里显示「重置」。
+    //   moduleTreeToFeatureTable 的「测试点」列取 n.name，因此功能点表同步显示真实按钮。
+    name: n.type === 'action' ? (n.actionText || n.label || n.id) : (n.label || n.id),
+    actionText: n.actionText,
     type: n.type,
     // 根因修复：必须把 url / pageTitle / actionKind / manuallyAdded 一并透传到视图。
     // 否则 UI 拿到的树无 url → 后续 feature / case 阶段无法按真实页面 URL 精准取证（全部退化按名点击）。
     url: n.url,
     pageTitle: n.pageTitle,
     actionKind: n.actionKind,
+    // ⚠ 2026-11-12 真机取证：actionSelector 同样必须透传。
+    //   漏拷 ⇒ 功能点档案 clickSelector 恒空 ⇒ 用例阶段点不进「新增」表单 ⇒ 采不到表单态
+    //   ⇒ 「取消/放弃」（create.cancel / update.cancel）分支永远派生不出来。
+    actionSelector: n.actionSelector,
     manuallyAdded: n.manuallyAdded,
     status: n.status === 'covered' ? '已覆盖' : n.status === 'needs_review' ? 'needs_review' : '未探索',
     children: n.children ? toModuleView(n.children) : undefined,
@@ -401,6 +409,10 @@ export function fromModuleView(nodes: ModuleNodeView[], parentId: string | null 
     url: n.url,
     pageTitle: n.pageTitle,
     actionKind: n.actionKind as ModuleNode['actionKind'],
+    // ⚠ 2026-11-12：与 toModuleView 对称，必须回传 actionSelector（否则往返丢字段）。
+    actionSelector: n.actionSelector,
+    // 按钮原文往返保真；历史 view 无该字段时用 name 兜底（name 此时已是原文）。
+    actionText: n.actionText || n.name,
     manuallyAdded: n.manuallyAdded ?? false,
     status: n.status === '已覆盖' ? 'covered' : n.status === 'needs_review' ? 'needs_review' : 'unexplored',
     children: n.children ? fromModuleView(n.children, n.id, subsystemId, depth + 1) : [],

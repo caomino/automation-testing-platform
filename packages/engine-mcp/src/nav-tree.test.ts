@@ -95,7 +95,7 @@ describe('dedupModuleTree', () => {
 });
 
 describe('extractPageActions', () => {
-  it('枚举全部功能点（增删改查导出 + 列表）', () => {
+  it('枚举全部功能点（按钮原文；不再凭空补「列表」）', () => {
     const controls: PageControl[] = [
       { selector: '#b1', tag: 'button', text: '新增用户' },
       { selector: '#b2', tag: 'button', text: '修改' },
@@ -106,8 +106,10 @@ describe('extractPageActions', () => {
     ];
     const actions = extractPageActions(controls, { hasDataGrid: true });
     const labels = actions.map((a) => a.label);
-    expect(labels).toContain('列表');
-    expect(labels).toContain('新增');
+    // ⛔ 表格是页面结构、不是可点按钮 ⇒ 即使 hasDataGrid=true 也不再生成「列表」。
+    expect(labels).not.toContain('列表');
+    // 节点名恒为按钮原文：控件文字是「新增用户」，不再被词表归一成「新增」。
+    expect(labels).toContain('新增用户');
     expect(labels).toContain('修改');
     expect(labels).toContain('删除');
     expect(labels).toContain('查询');

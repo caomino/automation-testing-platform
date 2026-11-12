@@ -95,7 +95,11 @@ export function inferActionKind(testPoint: string, featureName: string): ActionK
   if (/查询|搜索|筛选|检索/.test(text)) return 'query';
   if (/重置|清空条件/.test(text)) return 'reset';
   if (/列表|展示|显示|记录/.test(testPoint)) return 'list';
-  if (/审核|审批|复核|签核/.test(text)) return 'workflow';
+  // ⚠ 2026-11-12 统一 4 套词表口径：审核/审批/复核 = permission（不是 workflow）。
+  //   workflow 专指「流程/流转/工单」类语义；旧版把审核归 workflow ⇒ 与首次探索、
+  //   stage-feature 的分类结果冲突，用例场景分支因此选错。
+  if (/流程|流转|工单|审批流/.test(text)) return 'workflow';
+  if (/审核|审批|复核|签核/.test(text)) return 'permission';
   if (/权限|授权|角色/.test(text)) return 'permission';
   return 'other';
 }

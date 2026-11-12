@@ -368,6 +368,40 @@ describe('page-probe：动作语义分类（唯一词表）', () => {
     expect(specs).toHaveLength(2);
     expect(specs.map((s) => s.label).sort()).toEqual(['删除', '新增']);
   });
+
+  it('rawActionsToSpecs：label 恒为按钮原文，词表只推断 kind（真实按钮回归锁）', () => {
+    // 真实 OA「待办任务」页：工具栏「查询/重置」+ 行内「流程跟踪/我要办理」。
+    // 旧实现把「重置」按 /修改|…|重置|…/ 归一成「修改」⇒ 树上出现页面上不存在的按钮。
+    const specs = rawActionsToSpecs(
+      [
+        { text: '重置', selector: '#reset', tag: 'button', href: '' },
+        { text: '查询', selector: '#query', tag: 'button', href: '' },
+        { text: '流程跟踪', selector: '#track', tag: 'a', href: '' },
+        { text: '我要办理', selector: '#handle', tag: 'a', href: '' },
+      ],
+      'https://demo.test/todo',
+    );
+    expect(specs.map((s) => s.label)).toEqual(['重置', '查询', '流程跟踪', '我要办理']);
+    expect(specs.every((s) => s.text === s.label)).toBe(true);
+    const byLabel = Object.fromEntries(specs.map((s) => [s.label, s.kind]));
+    // 语义仍供下游用例场景引擎使用，但绝不拿来改名。
+    expect(byLabel['重置']).toBe('reset'); // 统一口径：reset 不是 update
+    expect(byLabel['查询']).toBe('query');
+    expect(byLabel['流程跟踪']).toBe('workflow');
+    expect(byLabel['我要办理']).toBe('other');
+  });
+
+  it('统一动作词表口径：重置/审核/流程/列表各自归一，消除四处漂移', () => {
+    // 2026-11-12：Node 侧、浏览器侧、stage-feature、stage-case 曾对同一按钮给出
+    // 四种不同 kind（重置 update|reset、审核 permission|workflow、流程 other|workflow）。
+    expect(classifyActionType('重置').kind).toBe('reset');
+    expect(classifyActionType('审核').kind).toBe('permission');
+    expect(classifyActionType('审批').kind).toBe('permission');
+    expect(classifyActionType('流程跟踪').kind).toBe('workflow');
+    expect(classifyActionType('用户列表').kind).toBe('list');
+    expect(classifyActionType('查询列表').kind).toBe('query'); // 更具体的 query 先于泛化 list
+    expect(classifyActionType('批量删除').kind).toBe('batch_delete');
+  });
 });
 
 /**
@@ -772,23 +806,14 @@ describe('page-probe：默认激活的顶级父菜单不得缺失（2026-10-28 �
 });
 
 /**
- * 2026-10-29 用户实测反馈（四）：
- *   「现在人工探索缺少列表，如果有列表的话需要探索出列表」
+ * 2026-11-12 用户裁定：「我要真实的按钮，不要写死的」。
  *
- * 截图（真实 OA 形态）：模块树里「项目总览」「固资明细」这类**列表页**
- * 只有「查询/重置」，**没有「列表」这个功能点**。
- *
- * ## 根因
- *   「列表」是**页面级功能点**（contracts.ActionKind 的 'list'）：
- *   自动探索侧早就有产出路径 ——
- *     · nav-tree.extractPageActions（hasDataGrid ⇒ push 列表）
- *     · featureEvidenceExplorer（hasTable ⇒ actionKind = 'list'）
- *   只有**人工探索**（录制器）只采**按钮** ⇒ 列表页永远缺「列表」。
- *
- * ## 修法（与自动探索同口径，纯结构，零类名 / 零文案清单 / 零系统名）
- *   页面存在**数据表格**（可见 table + ≥2 可见表头 + ≥1 数据行）⇒ 产出「列表」。
+ * 反转 2026-10-29 的旧口径：那时为了让列表页「有个列表功能点」，
+ * 在采集脚本里凭空 unshift 一条 {text:'列表', tag:'table'} —— 但表格是
+ * 页面结构，不是可点击按钮 ⇒ 模块树上出现页面里根本不存在的按钮名。
+ * 现改为：只采真实控件；任何表格形态（含空表）都不得产出虚拟「列表」。
  */
-describe('page-probe：列表页必须产出「列表」功能点（2026-10-29 实测反馈四）', () => {
+describe('page-probe：列表页不再凭空产出「列表」功能点（真实按钮回归锁）', () => {
   /** 列表页：有表头 + 数据行（截图里「项目总览」「固资明细」的形态） */
   const LIST_PAGE = `
   <!doctype html><html><body>
@@ -840,23 +865,21 @@ describe('page-probe：列表页必须产出「列表」功能点（2026-10-29 �
 
   const texts = (out: Array<{ text: string }>) => out.map((x) => x.text);
 
-  it('列表页（有数据表格）产出「列表」功能点', () => {
+  it('列表页（有数据表格）只产出真实按钮，不再凭空插入「列表」', () => {
     const out = runScript<Array<{ text: string; selector: string; tag: string }>>(
       getActionExtractScript(),
       LIST_PAGE,
     );
-    expect(texts(out)).toContain('列表');
-    const list = out.find((x) => x.text === '列表');
-    // selector 必须指向**表格本身**（用例阶段要靠它定位列表）
-    expect(list?.tag).toBe('table');
-    expect(list?.selector).toBe('#grid');
+    expect(texts(out)).not.toContain('列表');
+    expect(out.every((x) => x.tag !== 'table')).toBe(true);
+    // 真实工具栏按钮仍按原文采到，不被词表改名。
+    expect(texts(out)).toContain('查询');
+    expect(texts(out)).toContain('重置');
   });
 
-  it('「列表」排在「列」按钮**之前**（同页两个「列表」时下游去重保留表格那条）', () => {
+  it('表格工具栏的「列」按钮保留原文，不再被改名为「列表」', () => {
     const out = runScript<Array<{ text: string; tag: string }>>(getActionExtractScript(), LIST_PAGE);
-    const listIdx = out.findIndex((x) => x.text === '列表');
-    expect(listIdx).toBeGreaterThanOrEqual(0);
-    expect(out[listIdx].tag).toBe('table');
+    expect(out.every((x) => x.text !== '列表')).toBe(true);
   });
 
   it('表单页（无表格）不产出「列表」', () => {
@@ -873,13 +896,13 @@ describe('page-probe：列表页必须产出「列表」功能点（2026-10-29 �
     expect(texts(out)).not.toContain('名称');
   });
 
-  it('空表（查询无结果）**仍然**是列表页 ⇒ 也产出「列表」（与自动探索同口径）', () => {
+  it('空表（查询无结果）也不产出虚拟「列表」', () => {
     const out = runScript<Array<{ text: string; tag: string }>>(getActionExtractScript(), EMPTY_TABLE);
-    expect(texts(out)).toContain('列表');
-    expect(out.find((x) => x.text === '列表')?.tag).toBe('table');
+    expect(texts(out)).not.toContain('列表');
+    expect(out.every((x) => x.tag !== 'table')).toBe(true);
   });
 
-  it('「列表」的 kind 为 list（下游按 list 覆盖 list.display/list.headers 等键）', () => {
+  it('词表仍可把「列表」识别为 list 语义（仅分类，不用于生成节点）', () => {
     expect(classifyActionType('列表')).toEqual({ kind: 'list', label: '列表' });
   });
 });

@@ -6,8 +6,8 @@
  *   - 不依赖引擎菜单遍历是否降级，直接用 engine.evaluate 在浏览器内抽取「页面内真实按钮」；
  *   - 用完整动作词表把按钮文字归类为 create/update/delete/query/export/import/detail/batch_delete/auth；
  *   - 转为 ModuleNode(type:'action') 挂在对应 page 节点下，实现「精确到具体功能」；
- *   - DOM 实采为空时诚实留空（2026-09-17 用户裁定：不再按标题推断 CRUD 假功能点），
- *     由颗粒度闸门标 needs_review；inferActionsFromTitle 保留仅供显式调用方/单测使用。
+ *   - DOM 实采为空时诚实留空，由颗粒度闸门标 needs_review；
+ *     ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」⇒ 标题推断 CRUD 的函数已整体删除。
  *
  * ## ⚠ 单一真源（2026-10-26）
  * 按钮抽取脚本与动作词表**唯一实现**在 `@test-platform/engine-mcp`（`page-probe.ts`），
@@ -65,12 +65,6 @@ export function classifyActionType(text: string): { kind: ActionKind; label: str
 }
 
 
-/** CRUD 模块名词——标题命中其一且无 DOM 实采时，按标题推断一组功能点（标 needs_review） */
-const CRUD_NOUNS = [
-  '用户', '角色', '部门', '菜单', '字典', '岗位', '订单', '商品', '文章',
-  '分类', '权限', '组织', '客户', '供应商', '库存', '日志', '配置', '数据',
-];
-
 /**
  * 抽取单个页面的「具体功能点」：
  *   1) 导航到页面 → engine.evaluate 抽 in-page 按钮 → 按动作词表分类成 action 节点；
@@ -82,8 +76,7 @@ export async function extractPageActions(
   page: { id: string; url?: string; label: string; depth: number; children: ModuleNode[] },
   subsystemId: string,
 ): Promise<ModuleNode[]> {
-  // 2026-09-17 用户裁定：默认不再按标题推断 CRUD 功能点（污染树）。
-  // 实采不到就诚实留空，由颗粒度闸门标 needs_review；inferActionsFromTitle 仅保留给显式调用方。
+  // 实采不到就诚实留空，由颗粒度闸门标 needs_review（标题推断已删除，不凭空造功能点）。
   if (!page.url) return [];
   try {
     await engine.navigate(page.url);
@@ -106,15 +99,18 @@ export async function extractPageActions(
   const actions: ModuleNode[] = [];
   const seen = new Set<string>();
   for (const r of raw) {
-    const { kind, label } = classifyActionType(r.text);
-    // 去重键用「selector + 原文」：同页同名按钮（如两张表的「删除」）因 selector 不同应各自保留，
-    // 不再按「动作类型:归一化标签」塌缩（旧逻辑会把同名按钮合并成一条）。
-    const key = `${r.selector}|${r.text}`;
+    const text = (r.text || '').trim();
+    if (!text) continue;
+    // ⚠ 词表只推断 actionKind；label 恒为页面里真实可见的按钮文字
+    //   （2026-11-12 用户裁定「我要真实的按钮，不要写死的」）。
+    const { kind } = classifyActionType(text);
+    // 去重键用「selector + 原文」：同页同名按钮（如两张表的「删除」）因 selector 不同应各自保留。
+    const key = `${r.selector}|${text}`;
     if (seen.has(key)) continue;
     seen.add(key);
     actions.push({
       id: `pa_${page.id}_${actions.length}`,
-      label,
+      label: text,
       parentId: page.id,
       subsystemId,
       type: 'action',
@@ -125,8 +121,8 @@ export async function extractPageActions(
       // @T2 透传动作语义，避免下游重新猜测（根因#1）
       actionKind: kind,
       actionSelector: r.selector,
-      actionText: r.text,
-      reviewReason: `页面内实采按钮「${r.text}」→ ${label}`,
+      actionText: text,
+      reviewReason: `页面内实采按钮「${text}」`,
     });
   }
 
@@ -135,38 +131,8 @@ export async function extractPageActions(
   return [];
 }
 
-/**
- * 标题推断兜底：仅当标题含 CRUD 名词、且无任何实采功能点时调用。
- * 生成「查询/新增/修改/删除/导出/导入」并标 needs_review，诚实标注未从 DOM 实采。
- */
-export function inferActionsFromTitle(
-  page: { id: string; label: string; depth: number; children: ModuleNode[] },
-  subsystemId: string,
-): ModuleNode[] {
-  const hasReal = page.children.some((c) => c.type === 'action');
-  if (hasReal) return [];
-  const title = page.label || '';
-  if (!CRUD_NOUNS.some((n) => title.includes(n))) return [];
-
-  const defs: Array<{ kind: ActionKind; label: string }> = [
-    { kind: 'query', label: '查询' },
-    { kind: 'create', label: '新增' },
-    { kind: 'update', label: '修改' },
-    { kind: 'delete', label: '删除' },
-    { kind: 'export', label: '导出' },
-    { kind: 'import', label: '导入' },
-  ];
-  return defs.map((d, i) => ({
-    id: `infer_${page.id}_${i}`,
-    label: d.label,
-    parentId: page.id,
-    subsystemId,
-    type: 'action' as const,
-    status: 'needs_review' as const,
-    children: [],
-    depth: page.depth + 1,
-    // @T2 透传动作语义（推断型，仍标 needs_review）
-    actionKind: d.kind,
-    reviewReason: `标题「${title}」推断的 CRUD 功能点，未从页面 DOM 实采，需确认`,
-  }));
-}
+// ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
+//   原先的 inferActionsFromTitle 会在标题含「用户/角色/订单…」等 CRUD 名词时，
+//   凭空生成「查询/新增/修改/删除/导出/导入」六个功能点。这些名字来自模板，
+//   不是页面上真实存在的控件 ⇒ 已整体删除。实采为空时 extractPageActions 返回空数组，
+//   由颗粒度闸门标 needs_review，绝不猜测。

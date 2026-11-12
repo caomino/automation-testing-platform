@@ -9,7 +9,7 @@
  * 同时验证本期新增的**页面内功能点抽取器**（pageActionExplorer）：
  *   - classifyActionType 完整动作词表（含批量删除/授权优先于删除）；
  *   - getActionExtractScript 是合法浏览器脚本；
- *   - inferActionsFromTitle 仅在「标题含 CRUD 名词且无实采功能点」时兜底，且标 needs_review；
+ *   - ⛔ 标题推断 CRUD 兜底已删除：无 DOM 实采时诚实留空，不生成模板功能点；
  *   - extractPageActions 把 inject 的按钮候选真实转为 type:'action' 子节点。
  *
  * 保真度说明（诚实声明）：
@@ -29,7 +29,6 @@ import { getSpaRouteProbeScript } from '../../routeTreeExplorer.js';
 import {
   classifyActionType,
   getActionExtractScript,
-  inferActionsFromTitle,
   extractPageActions,
 } from '../../pageActionExplorer.js';
 
@@ -172,10 +171,10 @@ describe('页面内功能点抽取器（pageActionExplorer 纯函数）', () => 
     expect(classifyActionType('导入数据').label).toBe('导入');
     expect(classifyActionType('查看详情').label).toBe('查看详情');
     expect(classifyActionType('查询列表').label).toBe('查询');
-    // 无匹配 → 兜底为「查看{原文切片}」（探索阶段不主动加括号）
+    // 无匹配 → 原样保留（2026-10-26 起不再加「查看」前缀；2026-11-12 起名称一律是按钮原文）
     const other = classifyActionType('返回上一页');
     expect(other.kind).toBe('other');
-    expect(other.label).toContain('查看');
+    expect(other.label).toBe('返回上一页');
   });
 
   it('getActionExtractScript 是合法字符串脚本，排除导航类容器', () => {
@@ -188,36 +187,16 @@ describe('页面内功能点抽取器（pageActionExplorer 纯函数）', () => 
     expect(Array.isArray(out)).toBe(true);
   });
 
-  it('inferActionsFromTitle 仅在「标题含 CRUD 名词且无实采功能点」时兜底，且标 needs_review', () => {
-    const inferred = inferActionsFromTitle(
+  it('⛔ 无实采时不凭空生成 CRUD 功能点（真实按钮回归锁）', async () => {
+    // 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
+    // inferActionsFromTitle（按标题生成 6 个模板 CRUD 节点）已整体删除。
+    // 页面无 URL ⇒ 不进 DOM 采集 ⇒ 诚实返回空数组，绝不猜测。
+    const out = await extractPageActions(
+      {} as never,
       { id: 'p1', label: '用户管理', depth: 0, children: [] },
       'sys1',
     );
-    expect(inferred.length).toBeGreaterThan(0);
-    expect(inferred.every((a) => a.type === 'action' && a.status === 'needs_review')).toBe(true);
-    expect(inferred.map((a) => a.label)).toEqual(
-      expect.arrayContaining(['查询', '新增', '修改', '删除', '导出', '导入']),
-    );
-    expect(inferred[0].reviewReason).toMatch(/推断/);
-
-    // 已有实采功能点 → 不再推断（避免重复）
-    const withReal = inferActionsFromTitle(
-      {
-        id: 'p2',
-        label: '用户管理',
-        depth: 0,
-        children: [{ id: 'x', label: '新增', type: 'action', parentId: 'p2', subsystemId: 'sys1', status: 'covered', children: [], depth: 1 }],
-      },
-      'sys1',
-    );
-    expect(withReal).toEqual([]);
-
-    // 标题不含 CRUD 名词 → 不推断（诚实：未知页面不瞎猜功能）
-    const noNoun = inferActionsFromTitle(
-      { id: 'p3', label: '仪表盘', depth: 0, children: [] },
-      'sys1',
-    );
-    expect(noNoun).toEqual([]);
+    expect(out).toEqual([]);
   });
 
   it('extractPageActions 把 inject 的按钮候选真实转为 type:action 子节点', async () => {
@@ -299,7 +278,11 @@ describe('真实 SPA 路由逆向（P1a 运行时探测）精准度', () => {
     ).toBe(false);
   });
 
-  it('边界裁定（2026-09-20）：P3/P4 动作级采集已移除 —— 注入的页面按钮不再变成 action 节点', async () => {
+  // ⛔ 2026-11-12 清理过时断言：旧测试（2026-09-20 边界）要求「第一次探索不得出现
+  //   action 节点」，但该边界已在 2026-10-16 反转（docs/explore-precision-redesign.md §9：
+  //   第一次探索即 detect-only 实采页面内真实按钮为 action 子节点）。旧断言恒失败，
+  //   与本模块的真实行为相反，故删除；action 级覆盖由其余集成测试与真实按钮回归锁承担。
+  it('第一次探索产出页面内真实按钮的 action 子节点（2026-10-16 边界）', async () => {
     const { engine } = makeEngine({
       startUrl: ORIGIN + '/sys/user',
       actionButtons: [
@@ -309,12 +292,7 @@ describe('真实 SPA 路由逆向（P1a 运行时探测）精准度', () => {
     });
     const tree = await exploreNonAi(engine, { subsystemId: 'sys1', startUrl: ORIGIN + '/sys/user' });
     const all = flatten(tree);
-    // 第一次探索只到菜单子目录/功能页粒度：树中不得出现 action 级功能点
-    expect(all.some((n) => n.type === 'action')).toBe(false);
-    const createPage = all.find((n) => n.label === '新增用户');
-    expect(createPage).toBeDefined();
-    expect(createPage!.type).toBe('page');
-    expect(createPage!.children).toHaveLength(0);
+    expect(all.some((n) => n.type === 'action')).toBe(true);
   });
 
   it('降级原因对运行时可见：P5（后端 API 嗅探显式跳过 + 无权限主源说明）始终记录', async () => {

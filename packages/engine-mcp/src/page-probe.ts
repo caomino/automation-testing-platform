@@ -738,63 +738,11 @@ function __tpExtractActions(excludeGlobalNav, doc, viewControlSource) {
       if (!htx || htx.length > 24) continue;
       if (headerTexts.indexOf(htx) < 0) headerTexts.push(htx);
     }
-    /**
-     * **「数据表格」检测**（2026-10-29 用户实测反馈：「人工探索缺少列表，
-     *   如果有列表的话需要探索出列表」）。
-     *
-     * ## 为什么需要
-     *   「列表」是**页面级功能点**（contracts.ActionKind 的第一个成员 'list'）：
-     *   契约里 nav-tree.extractPageActions（自动探索）与
-     *   featureEvidenceExplorer（if (hasTable) actionKind = 'list'）
-     *   **都有**这条产出路径；只有**人工探索**（录制器）只采按钮 ⇒ 列表页只出
-     *   「查询/重置」而**没有「列表」** ⇒ 功能点缺失。
-     *
-     * ## 判据（与自动探索同口径，纯结构，零类名 / 零文案清单 / 零系统名）
-     *   页面存在**表格**：可见 table / [role=grid] / [role=table]
-     *   + **≥2 个可见表头单元格**（th / role=columnheader）。
-     *   ⚠ **不要求数据行** —— 查询无结果的**空表**也是列表页
-     *   （与自动探索侧 featureEvidenceExplorer 的 hasTable 同口径：只看表头）。
-     *   ⚠ 「列选择器面板」是 ul[role=menu] > li[role=menuitem]（**不是 table**）
-     *   ⇒ 本判据不会把它误当列表页。
-     *
-     * ## 产出
-     *   一个「列表」功能点（kind='list'），selector 指向表格本身。
-     */
-    const hasDataTable = (() => {
-      try {
-        const tables = D.querySelectorAll('table, [role="grid"], [role="table"]');
-        for (let ti = 0; ti < tables.length; ti++) {
-          const tb = tables[ti];
-          const tbst = DV.getComputedStyle ? DV.getComputedStyle(tb) : window.getComputedStyle(tb);
-          if (tbst.display === 'none' || tbst.visibility === 'hidden' || tbst.opacity === '0') continue;
-          const trect = tb.getBoundingClientRect();
-          if (!trect.width || !trect.height) continue;
-          // 表头：≥2 个可见单元格
-          let headCount = 0;
-          const heads = tb.querySelectorAll('th, [role="columnheader"]');
-          for (let hi2 = 0; hi2 < heads.length; hi2++) {
-            const he2 = heads[hi2];
-            const hst2 = DV.getComputedStyle ? DV.getComputedStyle(he2) : window.getComputedStyle(he2);
-            if (hst2.display === 'none' || hst2.visibility === 'hidden' || hst2.opacity === '0') continue;
-            const hr2 = he2.getBoundingClientRect();
-            if (!hr2.width || !hr2.height) continue;
-            const htx2 = (he2.textContent || '').replace(/\\s+/g, ' ').trim();
-            if (!htx2) continue;
-            headCount++;
-          }
-          if (headCount < 2) continue;
-          // ⚠ **不要求数据行**（2026-10-29 修正）：
-          //   真实列表页查询无结果时就是**空表**（有表头、无数据行）——
-          //   它**仍然是列表页**。自动探索侧同一判据
-          //   （featureEvidenceExplorer：hasTable = tableInfo.columns.length > 0）
-          //   也**只看表头**，两边必须同口径。
-          //   而「列选择器面板」是 ul[role=menu] > li[role=menuitem]（**不是 table**）
-          //   ⇒ 本判据只查 table/[role=grid]/[role=table]，天然不会把它当列表。
-          return true;
-        }
-        return false;
-      } catch (e) { return false; }
-    })();
+    // ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
+    //   原先这里检测「页面有数据表格」并凭空插入一个名为「列表」的功能点，
+    //   但表格是**页面结构**，不是可点击按钮 ⇒ 树上出现页面里不存在的按钮名，
+    //   且 selector 指向 table ⇒ 用例阶段点不到。现只采真实控件；
+    //   「列表」信息由页面属性 / 证据侧承载，不再冒充 action 节点。
     /**
      * **纯图标按钮**判定：元素自身没有直接文字节点，名称只能来自 title/aria-label。
      * （页面上只显示一个图标，文字藏在属性里 ⇒ 那是「工具构件」而非「文字命令」。）
@@ -1150,66 +1098,9 @@ function __tpExtractActions(excludeGlobalNav, doc, viewControlSource) {
       out.push({ text: text, selector: uniqueSel, tag: tag, href: tag === 'a' ? (h.getAttribute('href') || '') : '' });
     }
 
-    // ⚠⚠ **「列表」功能点**（2026-10-29 用户实测反馈：「人工探索缺少列表，
-    //   如果有列表的话需要探索出列表」）。
-    //
-    //   「列表」是**页面级功能点**（contracts.ActionKind 的 'list'）：
-    //   自动探索侧早有这条产出路径（nav-tree.extractPageActions 的 hasDataGrid、
-    //   featureEvidenceExplorer 的 hasTable ⇒ list），只有**人工探索**只采按钮
-    //   ⇒ 列表页只出「查询/重置」而没有「列表」⇒ 功能点缺失。
-    //
-    //   判据：hasDataTable（可见表格 + ≥2 表头 + ≥1 数据行，纯结构零类名）。
-    //
-    //   ⚠ **与「列选择器面板」的区别**（上一轮已屏蔽的那个）：
-    //     「列选择器」是**表格工具栏上的下拉**（里面平铺的是列名清单），
-    //     它不是列表本身；本条指向**表格元素**，二者不冲突。
-    if (hasDataTable) {
-      let listSel = '';
-      try {
-        const tables = D.querySelectorAll('table, [role="grid"], [role="table"]');
-        for (let ti2 = 0; ti2 < tables.length && !listSel; ti2++) {
-          const tb2 = tables[ti2];
-          const tbst2 = DV.getComputedStyle ? DV.getComputedStyle(tb2) : window.getComputedStyle(tb2);
-          if (tbst2.display === 'none' || tbst2.visibility === 'hidden' || tbst2.opacity === '0') continue;
-          const trect2 = tb2.getBoundingClientRect();
-          if (!trect2.width || !trect2.height) continue;
-          // 稳定选择器：优先 id，其次「唯一路径」（与按钮 selector 同口径）
-          if (tb2.id) {
-            listSel = '#' + tb2.id;
-          } else {
-            const segs = [];
-            let cur2 = tb2;
-            let guard2 = 0;
-            while (cur2 && cur2 !== document.body && guard2++ < 10) {
-              const tag2 = cur2.tagName.toLowerCase();
-              if (cur2.id) { segs.unshift(tag2 + '#' + cur2.id); break; }
-              let sameTag = 0;
-              let idx = 1;
-              let sib = cur2.previousElementSibling;
-              while (sib) { if (sib.tagName === cur2.tagName) sameTag++; sib = sib.previousElementSibling; }
-              segs.unshift(tag2 + (sameTag ? ':nth-of-type(' + idx + ')' : ''));
-              cur2 = cur2.parentElement;
-            }
-            listSel = segs.join('>');
-          }
-          // 校验唯一性：命中多个则退到更简的标签选择器
-          if (listSel && D.querySelectorAll(listSel).length > 1) {
-            const tagOnly = tb2.tagName.toLowerCase();
-            listSel = D.querySelectorAll(tagOnly).length === 1 ? tagOnly : '';
-          }
-          if (listSel) break;
-        }
-      } catch (e2) { /* 构造失败则用空 selector（仍保留功能点） */ }
-      const listKey = (listSel || 'table') + '|列表';
-      if (!seen.has(listKey)) {
-        seen.add(listKey);
-        // ⚠ **插到最前**（2026-10-29）：表格工具栏上还有一个「列」按钮
-        //   （列选择器开关，上一轮按用户要求改名「列表」）⇒ 同页会有两个「列表」。
-        //   下游去重口径是「同父+同名保留先出现的」⇒ 必须让**表格**那条先出现，
-        //   否则「列表」会指向那个按钮而不是表格（语义错，且用例阶段要靠它定位列表）。
-        out.unshift({ text: '列表', selector: listSel, tag: 'table', href: '' });
-      }
-    }
+    // ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
+    //   原先有表格就 unshift 一条 {text:'列表', tag:'table'} 冒充功能点，
+    //   页面上并没有这个按钮。现已整段删除；return 之前只保留真实采集结果。
     return out;
   } catch (e) {
     return [];
@@ -1277,8 +1168,12 @@ const ACTION_DICTIONARY: Array<{ re: RegExp; kind: ActionKind; label: string }> 
   { re: /新增|添加|创建|新建|发布|上传|录入|保存|提交|create|add|insert|new|save|submit/i, kind: 'create', label: '新增' },
   { re: /批量删除|批量清理|batch\s*delete|batchdelete/i, kind: 'batch_delete', label: '批量删除' },
   { re: /删除|移除|清理|注销|强退|delete|remove|drop/i, kind: 'delete', label: '删除' },
-  { re: /修改|编辑|更新|重置|配置|设置|调整|edit|update|setting/i, kind: 'update', label: '修改' },
+  { re: /修改|编辑|更新|配置|设置|调整|edit|update|setting/i, kind: 'update', label: '修改' },
+  // ⚠ 2026-11-12 统一 4 套词表口径：「重置」是 contracts 的 reset，不是 update。
+  //   旧版把它塞进 update 规则 ⇒ 模块树显示「修改」；浏览器侧却归 reset ⇒ 两侧漂移。
+  { re: /重置|清空|reset|clear/i, kind: 'reset', label: '重置' },
   { re: /授权|权限|分配角色|auth|permission|role/i, kind: 'auth', label: '授权' },
+  { re: /流程|流转|工单|workflow/i, kind: 'workflow', label: '流程' },
   { re: /审核|审批|复核|approv|review/i, kind: 'permission', label: '审核' },
   { re: /导出|下载|export|download/i, kind: 'export', label: '导出' },
   { re: /导入|同步|import|sync/i, kind: 'import', label: '导入' },
@@ -1288,6 +1183,9 @@ const ACTION_DICTIONARY: Array<{ re: RegExp; kind: ActionKind; label: string }> 
     kind: 'query',
     label: '查询',
   },
+  // 泛化「列表」放最后，避免抢走「查询X列表」这类更具体的 query 语义；
+  // 与浏览器侧 classifyAction 的末条 /列表|list/ 同口径。
+  { re: /列表|清单|台账|报表|汇总|list/i, kind: 'list', label: '列表' },
 ];
 
 /** 把按钮/链接文字归类为 contracts.ActionKind；无匹配按「查看」兜底 */
@@ -1306,25 +1204,33 @@ export function classifyActionType(text: string): { kind: ActionKind; label: str
 }
 
 /**
- * 原始动作 → ActionSpec（归一化标签 + 动作语义）。
+ * 原始动作 → ActionSpec（**按钮原文** + 动作语义）。
+ *
+ * ⚠ **节点名称 = 页面里真实可见的按钮文字**（2026-11-12 用户裁定：「我要真实的按钮，不要写死的」）。
+ *   `ACTION_DICTIONARY` / `classifyActionType` 只用来推断 `actionKind`（下游用例场景引擎需要
+ *   `query.entry` / `create.cancel` 这类语义键），**绝不用来改写 label**。
+ *   历史上这里把「重置」按 `/修改|…|重置|…/` 归一成「修改」、把含审批语义的按钮归一成
+ *   「审核」⇒ 模块树上出现页面里根本不存在的按钮名，用例阶段据此生成错误步骤。
  *
  * ⚠ **同页同名合并**：同一页面出现两个「删除」按钮（不同 selector）时只保留一个
- * —— 与下游 mergeActions 的既有口径一致（功能点表按「类型:标签」去重），
- * 避免同一功能点重复占行。
+ * —— 与下游 mergeActions 的既有口径一致，避免同一功能点重复占行。
+ *   去重键仍按「动作语义 : 按钮原文」，因此节点集合与顺序不变 ⇒ testPointId 的 NN 不变。
  */
 export function rawActionsToSpecs(raw: RawAction[], pageUrl?: string): ActionSpec[] {
   const out: ActionSpec[] = [];
   const seen = new Set<string>();
   for (const r of raw) {
-    const { kind, label } = classifyActionType(r.text);
-    const key = `${kind}:${label}`;
+    const text = (r.text || '').trim();
+    if (!text) continue;
+    const { kind } = classifyActionType(text);
+    const key = `${kind}:${text}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({
-      label,
+      label: text,
       kind,
       selector: r.selector,
-      text: r.text,
+      text,
       url: r.href || pageUrl,
     });
   }
@@ -1521,24 +1427,28 @@ export function getManualRecorderScript(settleMs = 700): string {
 
     /**
      * 动作语义分类（**通用业务动词**，与 contracts 的 ModuleNode.actionKind 同枚举；
-     * 不含任何系统/框架指纹）。与 Node 侧 classifyActionType 同一套词表。
+     * 不含任何系统/框架指纹）。
+     * ⚠ 2026-11-12 统一口径：以下规则**逐条对应** Node 侧 ACTION_DICTIONARY，
+     *   任何一侧改动必须同步另一侧（历史上「重置」一侧 update / 一侧 reset 曾漂移）。
+     *   浏览器脚本无法 import Node 模块，故以「同源注释 + 回归锁测试」保证一致。
      */
     var classifyAction = function (t) {
       t = (t || '').trim();
       // ⚠ **list 必须排最前**（与 Node 侧 ACTION_DICTIONARY 同口径）：
       //   「列」= 表格字段/列表视图选择器 ⇒ 业务语义是「列表」。
       if (/^列$|列设置|字段设置|^列表$|列视图|^columns?$|^list$/i.test(t)) return 'list';
-      if (/新增|新建|添加|创建|add|create|new/i.test(t)) return 'create';
+      if (/新增|添加|创建|新建|发布|上传|录入|保存|提交|create|add|insert|new|save|submit/i.test(t)) return 'create';
       if (/批量删除|批量清理|batch\\s*delete/i.test(t)) return 'batch_delete';
       if (/删除|移除|清理|注销|强退|delete|remove/i.test(t)) return 'delete';
-      if (/编辑|修改|更新|edit|update/i.test(t)) return 'update';
+      if (/修改|编辑|更新|配置|设置|调整|edit|update|setting/i.test(t)) return 'update';
+      if (/重置|清空|reset|clear/i.test(t)) return 'reset';
       if (/授权|权限|分配角色|auth|permission|role/i.test(t)) return 'auth';
+      if (/流程|流转|工单|workflow/i.test(t)) return 'workflow';
       if (/审核|审批|复核|approv|review/i.test(t)) return 'permission';
-      if (/重置|清空|reset/i.test(t)) return 'reset';
-      if (/详情|查看|detail|view/i.test(t)) return 'detail';
-      if (/导入|上传|import|upload/i.test(t)) return 'import';
       if (/导出|下载|export|download/i.test(t)) return 'export';
-      if (/查询|搜索|检索|search|query|filter/i.test(t)) return 'query';
+      if (/导入|同步|import|sync/i.test(t)) return 'import';
+      if (/详情|明细|detail/i.test(t)) return 'detail';
+      if (/查询|搜索|筛选|刷新|查看|预览|search|query|filter|refresh|view|preview/i.test(t)) return 'query';
       if (/列表|list/i.test(t)) return 'list';
       return 'other';
     };
@@ -1863,7 +1773,8 @@ export function getManualRecorderScript(settleMs = 700): string {
 
         /**
          * **目标文档里是否存在可见表格**（用于「表格还没渲染完 ⇒ 继续等」判据）。
-         * 与 __tpExtractActions 里的 hasDataTable 同口径（纯结构，零类名）。
+         * 纯结构判据（可见表格），零类名 / 零文案清单；仅用于「表格是否渲染完」等待，
+         * **不再**据此产出功能点（2026-11-12 起只采真实按钮）。
          */
         var targetHasVisibleTable = function (doc) {
           if (!doc) return false;
@@ -1951,18 +1862,16 @@ export function getManualRecorderScript(settleMs = 700): string {
             }
           } catch (err) { raw = []; }
           var out = raw.map(function (r) {
-            // ⚠ **actionLabel 用分类后的标签**（2026-10-27 用户反馈：「列」应显示为「列表」）。
-            //   浏览器侧的 classifyAction 与 Node 侧 classifyActionType 是**同一套词表**
-            //   （kind/label 一一对应）⇒ 两者结果一致。
-            var k = classifyAction(r.text);
-            var lb = r.text;
-            if (k === 'list') lb = '列表';
+            // ⚠ **actionLabel 恒为页面里真实可见的按钮文字**（2026-11-12 用户裁定
+            //   「我要真实的按钮，不要写死的」）。旧实现把 kind=list 的「列」按钮
+            //   改名成「列表」⇒ 树上出现页面里不存在的按钮名。
+            //   classifyAction 仍只用于推断 actionKind（下游用例场景引擎需要语义键）。
             return {
               text: r.text,
               selector: r.selector,
               url: targetUrl,
-              actionKind: k,
-              actionLabel: lb,
+              actionKind: classifyAction(r.text),
+              actionLabel: r.text,
             };
           });
           out.__targetDoc = targetDoc;   // 供「表格是否渲染完」判据使用

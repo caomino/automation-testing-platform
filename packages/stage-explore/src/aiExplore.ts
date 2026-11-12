@@ -13,6 +13,7 @@
  *  ③ mergeExternalPages 把 AI 发现的页面合并回基线（同名 path 吸收 action，新页面按 path 挂入）。
  */
 import type { McpEngine } from '@test-platform/engine-mcp';
+import { classifyActionType } from '@test-platform/engine-mcp';
 import type { AIClient, AIRequest } from '@test-platform/infra-ai';
 import type { ExploredElement, ModuleNode } from '@test-platform/contracts';
 import {
@@ -46,32 +47,21 @@ const DEFAULT_LIMITS: AiExploreLimits = { maxSteps: 80, settleMs: 1500 };
 const AI_DANGEROUS_TEXT =
   /退出|注销|登出|logout|sign\s?out|切换账号|清空|重置|删除|解绑|修改密码|密码修改|禁用|停用|导出全部|批量删除/i;
 
-/** 动作关键词 → 标签（轻量副本，隔离优先，不依赖 engine-mcp 内部 extractPageActions） */
-const ACTION_KEYWORDS: Array<{ re: RegExp; label: string }> = [
-  { re: /新增|添加|新建|create|add|insert/i, label: '新增' },
-  { re: /修改|编辑|更新|update|edit|modify/i, label: '修改' },
-  { re: /删除|移除|delete|remove/i, label: '删除' },
-  { re: /查询|搜索|检索|search|query|find/i, label: '查询' },
-  { re: /导出|export/i, label: '导出' },
-  { re: /导入|import/i, label: '导入' },
-  { re: /详情|查看|detail|view/i, label: '查看详情' },
-  { re: /提交|保存|save|submit/i, label: '保存' },
-  { re: /列表|list|table/i, label: '列表' },
-  { re: /刷新|reload|refresh/i, label: '刷新' },
-];
+// ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
+//   原先这里维护了第二套「动作关键词 → 固定标签」词表（与 engine-mcp 的
+//   ACTION_DICTIONARY 漂移），把「新增用户」改名成「新增」等模板词。
+//   现已删除；动作语义统一走 engine-mcp.classifyActionType（单一真源），且只作为元数据。
 
-/** 把候选元素识别为一个 action 节点（无匹配则按「查看」兜底） */
+/** 把候选元素识别为一个 action 节点（名称恒为页面真实可见文字） */
 function actionNode(
   el: ExploredElement,
   pageId: string,
   subsystemId: string,
   depth: number,
 ): ModuleNode {
-  const text = el.text || el.label || el.tag;
-  const hit = ACTION_KEYWORDS.find((a) => a.re.test(text));
-  // ⚠ other 兜底同样**不加「查看」前缀**（与 page-probe 的 classifyActionType 同口径，
-  //   2026-10-26）：「查看」是 detail 语义，加在无关按钮上会让标签失真、观感变「一坨」。
-  const label = hit ? hit.label : text ? text.slice(0, 20) : '未命名操作';
+  const text = (el.text || el.label || el.tag || '').trim();
+  // 名称恒为页面里真实可见的文字；classifyActionType 只推断 actionKind，绝不参与命名。
+  const label = text ? text.slice(0, 20) : '未命名操作';
   return {
     id: `ai_act_${pageId}_${el.ref}`,
     label,
@@ -82,6 +72,9 @@ function actionNode(
     children: [],
     url: el.href,
     depth,
+    actionKind: classifyActionType(text).kind,
+    actionText: text,
+    actionSelector: el.selector,
   };
 }
 
@@ -176,14 +169,15 @@ async function getPageTitle(engine: McpEngine): Promise<string> {
   }
 }
 
-const SYSTEM_PROMPT = `你是一个 Web 系统功能探索助手。当前已登录目标系统，任务是把系统中**所有菜单页面**都走一遍，并在每个页面识别它的功能按钮（列表/新增/修改/删除/查询/导出等）。
+const SYSTEM_PROMPT = `你是一个 Web 系统功能探索助手。当前已登录目标系统，任务是把系统中**所有菜单页面**都走一遍，并逐页记录页面上**真实可见的可交互控件**。
 规则：
 1. 我会给你两组候选：A=菜单/导航项（点击可进入新页面），B=当前页面内的其他可点元素（按钮/链接/Tab）。
 2. **优先选择 A 组中未访问过的菜单项**，点击进入其页面；父级菜单（带子菜单）先点开它，再点子菜单进入页面。
 3. 只有当 A 组全部访问过（或没有 A 组候选）时，才考虑 B 组。
 4. 严禁点包含「退出/注销/登出/切换账号/删除/清空/重置/解绑/修改密码」等破坏性文字的元素。
 5. 若已无任何可探索的新菜单/新页面，回答 "done"。
-6. 回答格式：ref="<候选的 ref>"，或 "done"。不要解释。`;
+6. 回答格式：ref="<候选的 ref>"，或 "done"。不要解释。
+7. ⛔ 记录页面控件时，名称必须**逐字取页面上真实可见的文字**；严禁套用「列表/新增/修改/删除/查询/导出」等 CRUD 模板词，严禁翻译、归类或改写；页面上不存在的控件一律不生成。`;
 
 /**
  * AI 深入循环：在融合基线之上，让模型优先遍历菜单进入每个子页面，识别功能点。

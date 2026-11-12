@@ -9,7 +9,7 @@
  * 同时验证本期新增的**页面内功能点抽取器**（pageActionExplorer）：
  *   - classifyActionType 完整动作词表（含批量删除/授权优先于删除）；
  *   - getActionExtractScript 是合法浏览器脚本；
- *   - inferActionsFromTitle 仅在「标题含 CRUD 名词且无实采功能点」时兜底，且标 needs_review；
+ *   - ⛔ 标题推断 CRUD 兜底已删除：无 DOM 实采时诚实留空，不生成模板功能点；
  *   - extractPageActions 把 inject 的按钮候选真实转为 type:'action' 子节点。
  *
  * 保真度说明（诚实声明）：
@@ -29,7 +29,6 @@ import { getSpaRouteProbeScript } from '../routeTreeExplorer.js';
 import {
   classifyActionType,
   getActionExtractScript,
-  inferActionsFromTitle,
   extractPageActions,
 } from '../pageActionExplorer.js';
 
@@ -190,36 +189,16 @@ describe('页面内功能点抽取器（pageActionExplorer 纯函数）', () => 
     expect(Array.isArray(out)).toBe(true);
   });
 
-  it('inferActionsFromTitle 仅在「标题含 CRUD 名词且无实采功能点」时兜底，且标 needs_review', () => {
-    const inferred = inferActionsFromTitle(
+  it('⛔ 无实采时不凭空生成 CRUD 功能点（真实按钮回归锁）', async () => {
+    // 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
+    // inferActionsFromTitle（按标题生成 6 个模板 CRUD 节点）已整体删除。
+    // 页面无 URL ⇒ 不进 DOM 采集 ⇒ 诚实返回空数组，绝不猜测。
+    const out = await extractPageActions(
+      {} as never,
       { id: 'p1', label: '用户管理', depth: 0, children: [] },
       'sys1',
     );
-    expect(inferred.length).toBeGreaterThan(0);
-    expect(inferred.every((a) => a.type === 'action' && a.status === 'needs_review')).toBe(true);
-    expect(inferred.map((a) => a.label)).toEqual(
-      expect.arrayContaining(['查询', '新增', '修改', '删除', '导出', '导入']),
-    );
-    expect(inferred[0].reviewReason).toMatch(/推断/);
-
-    // 已有实采功能点 → 不再推断（避免重复）
-    const withReal = inferActionsFromTitle(
-      {
-        id: 'p2',
-        label: '用户管理',
-        depth: 0,
-        children: [{ id: 'x', label: '新增', type: 'action', parentId: 'p2', subsystemId: 'sys1', status: 'covered', children: [], depth: 1 }],
-      },
-      'sys1',
-    );
-    expect(withReal).toEqual([]);
-
-    // 标题不含 CRUD 名词 → 不推断（诚实：未知页面不瞎猜功能）
-    const noNoun = inferActionsFromTitle(
-      { id: 'p3', label: '仪表盘', depth: 0, children: [] },
-      'sys1',
-    );
-    expect(noNoun).toEqual([]);
+    expect(out).toEqual([]);
   });
 
   it('extractPageActions 把 inject 的按钮候选真实转为 type:action 子节点', async () => {

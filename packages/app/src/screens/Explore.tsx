@@ -34,16 +34,23 @@ function removeNodesByIds(nodes: ModuleNodeView[], ids: Set<string>): ModuleNode
     .map((n) => ({ ...n, children: n.children ? removeNodesByIds(n.children, ids) : undefined }));
 }
 
-/** 契约 ModuleNode 树 → 前端 ModuleNodeView 树（字段映射；url/actionKind 一并带过来，避免 UI 丢数据） */
+/** 契约 ModuleNode 树 → 前端 ModuleNodeView 树（字段映射；url/actionKind/actionSelector 一并带过来，避免 UI 丢数据） */
 function toModuleViewTree(nodes: any[]): ModuleNodeView[] {
   return (nodes || []).map((n) => ({
     id: String(n.id),
-    name: String(n.label ?? n.name ?? ""),
+    // ⚠ action 节点显示「按钮原文」（actionText），不是词表归一化后的类别名。
+    //   历史落库树 label 仍是类别名、actionText 保存原文 ⇒ 无需重新探索即可纠正显示。
+    name: String(n.type === "action" ? (n.actionText || n.label || n.name || "") : (n.label || n.name || "")),
+    actionText: n.actionText ? String(n.actionText) : undefined,
     type: n.type,
     status: n.status === "covered" ? "已覆盖" : n.status === "needs_review" ? "needs_review" : "未探索",
     url: n.url,
     pageTitle: n.pageTitle,
     actionKind: n.actionKind,
+    // ⚠ 2026-11-12 真机取证：actionSelector 同样必须带过来。
+    //   漏拷 ⇒ 功能点档案 clickSelector 恒空 ⇒ 用例阶段点不进「新增」表单 ⇒
+    //   采不到表单态 ⇒ 「取消/放弃」分支（create.cancel / update.cancel）永远派生不出来。
+    actionSelector: n.actionSelector,
     children: toModuleViewTree(n.children || []),
   }));
 }
@@ -233,7 +240,9 @@ export function Explore() {
   const treeToViews = (nodes: any[]): ModuleNodeView[] =>
     nodes.map((n) => ({
       id: n.id,
-      name: n.label ?? n.id,
+      // 与 toModuleViewTree 同口径：action 节点优先显示页面里真实可见的按钮文字。
+      name: n.type === 'action' ? (n.actionText || n.label || n.name || n.id) : (n.label || n.name || n.id),
+      actionText: n.actionText,
       type: n.type,
       status: n.status === 'covered' ? '已覆盖' : n.status === 'needs_review' ? 'needs_review' : '未探索',
       children: n.children ? treeToViews(n.children) : undefined,
@@ -791,10 +800,12 @@ export function Explore() {
       label: n.name,
       parentId,
       subsystemId: system.id,
-      // 根因修复：保留 url / pageTitle / actionKind，manuallyAdded 反映真实来源（见 pipeline.ts 同款修复）。
+      // 根因修复：保留 url / pageTitle / actionKind / actionSelector，manuallyAdded 反映真实来源（见 pipeline.ts 同款修复）。
       url: n.url,
       pageTitle: n.pageTitle,
       actionKind: n.actionKind,
+      // ⚠ 2026-11-12：actionSelector 必须回传（探索 ⇒ 前端 ⇒ 后端往返丢字段 ⇒ clickSelector 恒空）。
+      actionSelector: n.actionSelector,
       manuallyAdded: n.manuallyAdded ?? false,
       type: (n.type ?? 'module') as 'system' | 'module' | 'page' | 'action',
       status: n.status === '已覆盖' ? 'covered' : n.status === 'needs_review' ? 'needs_review' : 'unexplored',
