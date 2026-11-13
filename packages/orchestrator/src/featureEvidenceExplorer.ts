@@ -62,6 +62,54 @@ function readableFieldName(field: FieldSemantic): string {
 }
 
 /**
+ * 构建「页面可见文本集合」—— 快照里所有元素的**可见文本**（归一化后的小写）。
+ *
+ * ⭐ 用途：区分「**人写的可读标签**」与「**DOM 机器标识符**」。
+ *   采集器的 label 优先级链是 `aria-label ‖ label[for] ‖ aria-labelledby ‖ placeholder ‖ DOM name`
+ *   （见 engine-mcp/src/semantic-elements.ts `toExploredElement`），
+ *   **最后兜底是 DOM `name` 属性** —— 那是机器标识符（如 `cost-form` / `worked-form`），
+ *   页面上**并不可见**，却被当成了字段名 ⇒ 直接写进用例（真机 43/79 行含此类英文 token）。
+ *
+ * ⚠ 为什么不能只加「kebab-case 黑名单」：
+ *   真实英文 UI 的可读标签**也可能是** kebab-case（`start-date`）⇒ 无条件黑名单会误杀
+ *   合法标签（`docs/二次探索与用例生成-全系统适配规范.md` §1 明确把「用纯英文判脏」列为禁止项）。
+ *
+ * ✅ 本判据 = 规范要求的「**有无可读标签**」：
+ *   标签在**页面可见文本集合**里 ⇒ 它是人写给人看的 ⇒ **保留**；
+ *   不在 ⇒ 它是不可见的 DOM 标识符 ⇒ **丢弃**（诚实降级，不伪装覆盖）。
+ *   ⇒ 只依赖「页面上看不看得见」这一**行为/结构事实**，对任意系统成立，零系统指纹。
+ */
+function buildVisibleTextSet(elements: readonly ExploredElement[]): Set<string> {
+  const set = new Set<string>();
+  for (const el of elements) {
+    const t = String(el.text ?? '').replace(/\s+/g, ' ').trim();
+    if (t) set.add(t.toLowerCase());
+  }
+  return set;
+}
+
+/**
+ * 判断一个候选字段名是不是「**不可见的 DOM 标识符**」。
+ *
+ * 判定顺序（任一命中即**保留**，都不命中才判为标识符）：
+ *   ① 含中文 ⇒ 人写的标签；
+ *   ② 形态上本就不是标识符（`isLeakedToken` 判 false）⇒ 不归本函数管；
+ *   ③ 在**页面可见文本集合**里 ⇒ 页面上看得见 ⇒ 人写的标签。
+ *
+ * ⚠ 只拦**带分隔符的 ASCII 标识符**（kebab-case / snake_case 形态）：
+ *   这类是 DOM `name`/`id` 的典型形态；而**纯英文单词**（`userName`/`theSelect`）
+ *   由 `isLeakedToken` 形态①处理，不在本函数范围。
+ */
+function isInvisibleDomIdentifier(label: string, visibleTexts: ReadonlySet<string>): boolean {
+  const text = String(label ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return false;
+  if (/[\u4e00-\u9fff]/.test(text)) return false;      // 含中文 ⇒ 可读
+  if (!/^[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+$/.test(text)) return false; // 非分隔符形态 ⇒ 不归本函数
+  if (visibleTexts.has(text.toLowerCase())) return false; // 页面上看得见 ⇒ 可读标签
+  return true;
+}
+
+/**
  * 页面**能力集**（结构判据，零文案指纹）。
  *
  * ## 为什么是「能力集」而不是互斥分类
@@ -1564,6 +1612,8 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
     const actionEntries: FeatureEvidence['actionEntries'] = [];
     const fingerprints = new Set<string>();
     const raw: ExploredElement[] = [];
+    /** ⭐ 页面可见文本集合（跨快照累积）—— 用于判别「DOM 机器标识符」与「人写的可读标签」。 */
+    const visibleTexts = new Set<string>();
     const appendSnapshot = (state: FeatureEvidence['states'][number], elements: ExploredElement[]): boolean => {
       const fingerprint = snapshotFingerprint(elements);
       if (fingerprints.has(fingerprint)) return false;
@@ -1581,6 +1631,9 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       const snapshot = elements.slice(0, remainingNodes);
       raw.push(...snapshot);
       states.push(state);
+      // ⭐ 2026-11-13：本次快照的**页面可见文本集合**（用于判别「DOM 标识符 vs 人写的可读标签」）。
+      //   用整页 elements（而非 snapshot 切片）构建 ⇒ 可见文本不会因预算截断而漏。
+      for (const t of buildVisibleTextSet(elements)) visibleTexts.add(t);
       if (snapshot.length < elements.length) addUncovered(uncovered, { kind: 'budget_exceeded', reason: `语义节点采集达到上限 ${budget.maxSemanticNodes}` });
       for (const element of snapshot) {
         containers.push(...(element.containers ?? []));
@@ -1590,6 +1643,11 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
           // 防止 DOM token（theSelect/btSelectItem/userName）泄漏为查询字段名：控件缺可读中文标签时跳过，
           // 不写入 fields（避免 theSelect 类合成名进入用例）。属诚实降级，不伪装覆盖。
           if (isLeakedToken(fieldLabel)) continue;
+          // ⚠ 2026-11-13：拦截**不可见的 DOM 标识符**（真机 43/79 行含 cost-form/worked-form 等）。
+          //   采集器 label 链最后兜底是 DOM `name` 属性 ⇒ 页面上并不可见，却成了字段名。
+          //   判据 = 规范要求的「有无可读标签」：**页面上看不见 ⇒ 不是给人看的标签 ⇒ 丢弃**。
+          //   ⚠ 不写死任何具体 token（换系统即失效）；判据只看「可见性」，对任意系统成立。
+          if (isInvisibleDomIdentifier(fieldLabel, visibleTexts)) continue;
           // ⚠ 2026-11-10（T1-05）：标签**完全缺失**且 DOM ref 本身是合成序号 token 时同样跳过。
           //   真实事故：iframe 内表单控件的 ref 由采集器按序号生成（'fi' + 序号 ⇒ fi1/fi3…），
           //   标签为空时该字段以「空名」入库，下游按 ref 回退 ⇒ 产出 query.field.fi3，

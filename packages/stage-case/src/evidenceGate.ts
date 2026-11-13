@@ -37,10 +37,30 @@ function sameDocumentUrl(a: string, b: string): boolean {
  * 判定字段名是否疑似 DOM name/id token 泄漏（如 theSelect、btSelectAll、userName）。
  * 纯英文/数字标识符、无中文字符、长度适中 → 视为不可读 token，是采集阶段未过滤干净的脏数据标志。
  * 与 featureEvidenceExplorer.isLeakedToken 同源（stage-case 不依赖 orchestrator，故就近内联一份）。
+ *
+ * ⚠ 2026-11-13：补 **带分隔符的 ASCII 标识符** 形态（kebab-case / snake_case）。
+ *   真机事故：OA 采集器的 label 优先级链最后兜底是 DOM `name` 属性
+ *   ⇒ 产出 cost-form / worked-form / empInfo-form 等字段名，
+ *   实测 **43/79 行**用例含此类英文 token（用户原话「测试用例中出现不明英文」）。
+ *   采集侧（orchestrator）已按「页面上可见才算可读标签」把这类字段丢弃；
+ *   本侧同源补判 ⇒ 旧证据（重新采集前落库的）会被判为不可信 ⇒ 触发重新采集，闭环。
+ *
+ * ⚠ 为什么此处可以无条件拦 kebab-case：
+ *   本判据的**后果**是「该证据不可信 ⇒ 需重新采集」，**不是**直接改写用例文案；
+ *   重新采集后（采集侧已修）这类字段根本不会入库 ⇒ 不存在误杀风险。
+ *   （采集侧才是「丢弃字段」的地方，那里必须用可见性判据以免误杀英文可读标签。）
  */
 function isLeakedTokenName(name: string | undefined): boolean {
   if (!name) return false;
-  return /^[A-Za-z][A-Za-z0-9_]*$/.test(name) && name.length <= 40 && !/[\u4e00-\u9fff]/.test(name);
+  const text = String(name).trim();
+  if (!text || text.length > 40) return false;
+  if (/[\u4e00-\u9fff]/.test(text)) return false; // 含中文 ⇒ 可读标签
+  // 形态①：纯英文/数字标识符（theSelect / btSelectItem / userName）
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(text)) return true;
+  // 形态②：合成序号 token（fi3 / user2 / col1 / fi-3）
+  if (/^[A-Za-z]{1,8}[-_]?\d{1,6}$/.test(text)) return true;
+  // 形态③（2026-11-13）：带分隔符的机器标识符（cost-form / worked-form / emp-info）
+  return /^[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+$/.test(text);
 }
 
 export function gateFeatureEvidence(
