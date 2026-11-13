@@ -12,7 +12,7 @@ import {
 } from './coverageApplicability';
 // ⚠ 批7（T7-03）：占位符残留判定（形态谓词单一真源在 companyStyle）。
 // ⚠ 批8（D-06b）：尾随装饰标点的**类**判据同样住在 companyStyle（文案形态单一真源）。
-import { hasPlaceholderResidue, stripTrailingPunctuation } from './companyStyle';
+import { hasPlaceholderResidue, normalizeDisplayWhitespace, stripTrailingPunctuation } from './companyStyle';
 
 export interface ActionScenarioContext {
   featureName: string;
@@ -373,13 +373,17 @@ function styleText(text: string): string {
  *   · 只去**尾随**一段 ⇒ `院区/科室` 的中间斜杠原样保留（语义分隔符）；
  *   · 纯标点的名字**不被清空**（清空 = 名字消失 = 假内容）。
  *
+ * ⚠ 2026-11-13：补**内部空白归一**。真机事故 —— `<select>` 的可见文本把**所有选项**
+ *   用换行拼在一起，被采集侧当成字段名 ⇒ 用例正文出现断行乱码（实测 8/79 行）。
+ *   ⇒ 换行/多空格压成单空格（换行不可能是标签的有意表达 ⇒ 压平是保真的）。
+ *
  * ⚠ **只用于展示**：覆盖键（`query.field.<名>`）的拼装、键与证据的匹配一律仍用**原始名** ——
  *   键本身就是拿原始名拼的，改了就对不上（会误判「字段没采到」）。
  *
  * @param raw 原始名（可为空）
  */
 function displayName(raw: string | undefined): string {
-  return stripTrailingPunctuation(String(raw ?? ''));
+  return normalizeDisplayWhitespace(stripTrailingPunctuation(String(raw ?? '')));
 }
 
 /** 展示名列表：逐个归一，并丢掉归一后为空的空名。 */
