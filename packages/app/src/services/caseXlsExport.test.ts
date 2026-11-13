@@ -147,9 +147,18 @@ describe('导出件结构 —— 金标准 .xls（2026-11-10）', () => {
 
     for (let index = 0; index < META_HEADER_FIELDS.length; index += 1) {
       const value = rows[index][1];
-      if (META_HEADER_FIELDS[index].key === 'conclusionRule') {
+      const key = META_HEADER_FIELDS[index].key;
+      if (key === 'conclusionRule') {
         // 判定规则缺省时用默认规则（屏幕展示的也是同一份文案）
         expect(value).toContain('结论');
+      } else if (key === 'testPoint' || key === 'testPointId') {
+        // ⚠ 2026-11-13：「测试点标识/测试点」**不是配置值**，而是**块级结构事实**：
+        //   「测试点标识」= 该块 featureId 去行级 _NN 后的 3 段 base；
+        //   「测试点」= 该块所属页面名（= sheetName）。
+        //   真机事故：此前取全局一份 ⇒ 19 个 sheet 全显示第一个功能点的「付款申请」。
+        //   ⇒ 这里断言它们取**块级**值，而不是空。
+        //   ⚠ 其余 8 项（人员/时间/规则/预置条件/系统名）仍是「不写死」⇒ 必须留空。
+        expect(value).not.toBe('');
       } else {
         expect(value).toBe('');
       }

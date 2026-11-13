@@ -74,6 +74,39 @@ export function toFeatureView(table: string[][] | string[][][]): FeatureRowView[
   return rows;
 }
 
+/**
+ * 从一个用例块（sheet）推导它自己的 meta 头「测试点标识」与「测试点」。
+ *
+ * ⭐ 依据 `docs/自动化测试平台-主规格.md` §5.3（:128-131）与 §6（:192-195「口径裁决」）：
+ *   - **meta 头「测试点标识」= base 3 段**（`系统缩写_父目录缩写_子系统缩写`，如 `QYYX_PZ_JCX`），
+ *     **不是**功能点表的 4 段 `base_NN`（后者是行级唯一主键，存功能点表第 9 列）；
+ *   - **meta 头「测试点」= 页面/功能点名**（如"检查室"），不是按钮名（按钮名映射到用例表「测试内容」列）。
+ *
+ * ⚠ 2026-11-13 真机事故：此前 meta 是**全局一份**并被灌进每个 sheet
+ *   ⇒ 19 个 sheet 的「测试点标识/测试点」逐字相同（实测全是 `OA_WDBG_FKSQ` / "付款申请"），
+ *   而各 sheet 的 featureId 完全不同 ⇒ 用户看到「测试点全部显示付款申请，与功能点审核表不对应」。
+ *
+ * 推导依据（**只用结构事实，不依赖任何系统名/文案清单**）：
+ *   - 「测试点标识」← 该块任一行的 `featureId` 去掉 `_\d+$` 后缀（用 `tryParseBaseFromId`）；
+ *   - 「测试点」← 该块的 `sheetName`（用例块以**页面**为单位划分，与功能点表第 7 列「功能点」同源）。
+ *
+ * ⚠ 取不到时**诚实留空**，不拿别的块的值顶替（宁可空，不可错）。
+ */
+export function deriveSheetMeta(
+  sheet: Pick<CaseSheet, 'sheetName' | 'rows'>,
+  fallback: MetaHeader,
+): MetaHeader {
+  const base = sheet.rows
+    .map((r) => tryParseBaseFromId(r.featureId ?? ''))
+    .find((b): b is string => Boolean(b));
+  const pageName = (sheet.sheetName ?? '').trim();
+  return {
+    ...fallback,
+    testPointId: base ?? fallback.testPointId,
+    testPoint: pageName || fallback.testPoint,
+  };
+}
+
 export function toCaseView(sheets: CaseSheet[]): { rows: CaseRowView[]; groups: CaseGroupView[]; meta: MetaHeader } {
   const rows: CaseRowView[] = [];
   let meta: MetaHeader = { system: '', testPointId: '', testPoint: '', testers: '', clientStaff: '', developerStaff: '', firstTestDate: '', regressionDate: '', conclusionRule: '', precondition: '' };
@@ -96,6 +129,14 @@ export function toCaseView(sheets: CaseSheet[]): { rows: CaseRowView[]; groups: 
         conclusionRule: sheet.meta.conclusionRule ?? meta.conclusionRule,
         precondition: sheet.meta.precondition ?? meta.precondition,
       };
+      // ⭐ 2026-11-13：「测试点标识/测试点」**无条件**按块级结构推导：
+      //   3 段 base（去行级 _NN）+ 页面名。
+      //   ⚠ 库里的旧值是**历史错位值**（全局一份被灌进每个 sheet，实测全是 OA_WDBG_FKSQ/"付款申请"）
+      //     ⇒ 不可作为兜底优先项，否则旧数据会继续显示错位值。
+      //   ⚠ 取**第一个**能推出来的块（此前是最后一个覆盖 ⇒ 界面显示的也是别的块的值）。
+      const derived = deriveSheetMeta(sheet, { ...meta, testPointId: '', testPoint: '' });
+      if (derived.testPointId) meta.testPointId = derived.testPointId;
+      if (derived.testPoint) meta.testPoint = derived.testPoint;
     }
     for (const r of sheet.rows) {
       rows.push({

@@ -18,6 +18,7 @@
 import * as XLSX from 'xlsx';
 import { CASE_COLUMN_WIDTHS, type CaseSheet } from '@test-platform/contracts';
 import type { CaseGroupView, MetaHeader } from '../context';
+import { tryParseBaseFromId } from './abbr';
 import { resolveScreenshotRows } from './caseScreenshot';
 import { DEFAULT_CONCLUSION_RULE } from './caseDelivery';
 
@@ -143,7 +144,7 @@ export function buildExportSheets(
     }
     return {
       sheetName: moduleName,
-      meta: mergeExportMeta(meta, source?.meta),
+      meta: mergeExportMeta(meta, source?.meta, moduleGroups),
       rows,
       screenshotRef: source?.screenshotRef ?? moduleGroups.find((group) => group.screenshotRef)?.screenshotRef,
     };
@@ -151,15 +152,35 @@ export function buildExportSheets(
 }
 
 /**
- * 合并 meta 头：**屏幕上的实时配置优先**，缺项才用该块落库的 meta 补齐；
- * 判定规则仍缺时用默认规则（屏幕展示的也是同一份默认文案）。
+ * 合并 meta 头：**该块自己的** meta 优先，全局 meta 兜底。
+ *
+ * ⚠ 2026-11-13 真机事故：此前是**全局 meta 优先**（`pick(live, stored)` 里 live=全局那份），
+ *   而全局那份来自 `toCaseView` 的**最后一次覆盖**（遍历 sheet 时被最后一块的 meta 顶掉）
+ *   ⇒ 19 个 sheet 的「测试点标识/测试点」逐字相同（实测全是 `OA_WDBG_FKSQ` / "付款申请"），
+ *   与各块自己的功能点完全不对应。
+ *
+ * ⭐ 现在改为**块级优先**（主规格 §5.3：meta 头是 Excel 内顶部可编辑行，**每个用例块自带**）：
+ *   1. 「测试点标识」← 该块任一行的 `featureId` 去掉 `_\d+$`（3 段 base，如 `QYYX_PZ_JCX`）；
+ *   2. 「测试点」← 该块的 `moduleName`（页面名，如"回款明细"）；
+ *   3. 其余字段（人员/时间/规则/预置条件）仍取全局（那些本来就是全局配置）；
+ *   4. 取不到 ⇒ 回落全局值（诚实兜底，不留空）。
  */
-function mergeExportMeta(meta: MetaHeader, sheetMeta?: CaseSheet['meta']): MetaHeader {
+function mergeExportMeta(
+  meta: MetaHeader,
+  sheetMeta?: CaseSheet['meta'],
+  groups?: CaseGroupView[],
+): MetaHeader {
   const pick = (live: string, stored?: string): string => live || stored || '';
+  // 块级「测试点标识」：3 段 base（去行级 _NN 后缀）
+  const blockBase = groups
+    ?.map((g) => tryParseBaseFromId(g.featureId ?? ''))
+    .find((b): b is string => Boolean(b));
+  // 块级「测试点」：页面名（用例块以页面划分）
+  const blockPage = groups?.map((g) => (g.moduleName ?? '').trim()).find((n) => Boolean(n));
   return {
     system: pick(meta.system, sheetMeta?.systemName),
-    testPointId: pick(meta.testPointId, sheetMeta?.testPointId),
-    testPoint: pick(meta.testPoint, sheetMeta?.testPoint),
+    testPointId: blockBase ?? pick(sheetMeta?.testPointId ?? '', meta.testPointId),
+    testPoint: blockPage ?? pick(sheetMeta?.testPoint ?? '', meta.testPoint),
     testers: pick(meta.testers, sheetMeta?.testers),
     clientStaff: pick(meta.clientStaff, sheetMeta?.clientStaff),
     developerStaff: pick(meta.developerStaff, sheetMeta?.developerStaff),
