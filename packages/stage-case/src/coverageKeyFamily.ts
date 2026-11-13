@@ -39,7 +39,21 @@
 import type { FeatureEvidence } from '@test-platform/contracts';
 
 /** 族成员在族内的语义角色（结构性质，与具体系统无关）。 */
-export type FamilyMemberRole = 'primary' | 'header' | 'column' | 'sortable' | 'searchable' | 'queryable';
+export type FamilyMemberRole =
+  | 'primary'
+  | 'header'
+  | 'column'
+  | 'sortable'
+  | 'searchable'
+  | 'queryable'
+  // ── 反向 · 边界族角色（2026-11-13）────────────────────────────────
+  | 'required'      // 必填校验分支
+  | 'abandon'       // 表单放弃（取消 / 关闭）分支
+  | 'confirm'       // 二次确认分支
+  | 'decline'       // 确认弹窗上的取消分支
+  | 'constrained'   // 字段取值越界分支（格式 / 长度 / 范围）
+  | 'empty'         // 无匹配结果分支
+  | 'reset';        // 清空条件分支
 
 /** 族内单个成员。 */
 export interface FamilyMember {
@@ -71,8 +85,13 @@ interface FamilySpec {
   familyKey: string;
   /** 族内**精确**成员键（无后缀形态） */
   exactMembers: readonly { key: string; role: FamilyMemberRole }[];
-  /** 族内**后缀型**成员：`<prefix><任意非空后缀>` */
-  suffixMembers?: { prefix: string; role: FamilyMemberRole };
+  /**
+   * 族内**后缀型**成员：`<prefix><任意非空后缀>`。
+   *
+   * ⚠ 一个族可登记**多个**前缀（例：`create.required.` 与 `update.required.` 同属
+   *   「必填校验」族）⇒ 折叠后 create/update 两类必填键合并为**同一条**反向场景。
+   */
+  suffixMembers?: readonly { prefix: string; role: FamilyMemberRole }[];
 }
 
 /**
@@ -101,7 +120,7 @@ const FAMILY_SPECS: readonly FamilySpec[] = [
       { key: 'list.display', role: 'primary' },
       { key: 'list.headers', role: 'header' },
     ],
-    suffixMembers: { prefix: 'list.column.', role: 'column' },
+    suffixMembers: [{ prefix: 'list.column.', role: 'column' }],
   },
   {
     /**
@@ -113,14 +132,14 @@ const FAMILY_SPECS: readonly FamilySpec[] = [
     familyId: 'list.sort',
     familyKey: 'list.sort',
     exactMembers: [{ key: 'list.sort', role: 'primary' }],
-    suffixMembers: { prefix: 'list.sort.', role: 'sortable' },
+    suffixMembers: [{ prefix: 'list.sort.', role: 'sortable' }],
   },
   {
     /** 「筛选族」：逐个筛选字段各写一步同样冗余，合并为一步并保留字段名清单。 */
     familyId: 'list.search',
     familyKey: 'list.search',
     exactMembers: [],
-    suffixMembers: { prefix: 'list.search.', role: 'searchable' },
+    suffixMembers: [{ prefix: 'list.search.', role: 'searchable' }],
   },
   {
     /**
@@ -136,7 +155,7 @@ const FAMILY_SPECS: readonly FamilySpec[] = [
     familyId: 'query.fields',
     familyKey: 'query.fields',
     exactMembers: [{ key: 'query.fields', role: 'primary' }],
-    suffixMembers: { prefix: 'query.field.', role: 'queryable' },
+    suffixMembers: [{ prefix: 'query.field.', role: 'queryable' }],
   },
   {
     /**
@@ -150,7 +169,174 @@ const FAMILY_SPECS: readonly FamilySpec[] = [
     familyId: 'list.query',
     familyKey: 'list.query',
     exactMembers: [{ key: 'list.query', role: 'primary' }],
-    suffixMembers: { prefix: 'list.query.field.', role: 'queryable' },
+    suffixMembers: [{ prefix: 'list.query.field.', role: 'queryable' }],
+  },
+
+  // ── 反向 · 异常 / 边界族（2026-11-13）────────────────────────────────
+  //   ⭐ **反向场景独立成条**的关键：反向 / 异常 / 边界覆盖点不再寄生在正向族
+  //   （`create.*` / `update.*` / `delete.*`）里，而是各自成族 ⇒
+  //   ① 覆盖键族分布能**直接看出**反向占比（金标准实测：反向·异常 Step 占 22%）；
+  //   ② 反向场景在**独立**的覆盖键上被规划、被统计、被断言，不再与正向步骤混在一起。
+  //
+  //   ⚠ 判据只有**键的结构形态**（前缀 + 任意非空后缀），零系统名 / 页面名 / 控件名
+  //   ⇒ 对任意系统成立（HARD RULE #0）。
+  {
+    /**
+     * 「必填校验」反向族：`create.required.<字段>` / `update.required.<字段>`。
+     *
+     * 金标准实测（Sheet1 `QYYX_PZ_JCX_03 新增`）：Step3 = 「清空所有内容直接点击【保存】
+     * → 界面弹出必填项校验提示，保存失败」——**一条**步骤覆盖**全部**必填字段，
+     * 而**不是**每个字段一步 ⇒ 折叠成族既是金标准形态，也消除了「必填字段数 = 步骤数」的膨胀。
+     */
+    familyId: 'exception.required',
+    familyKey: 'exception.required',
+    exactMembers: [
+      { key: 'exception.required', role: 'primary' },
+      { key: 'create.required', role: 'required' },
+      { key: 'update.required', role: 'required' },
+    ],
+    suffixMembers: [
+      { prefix: 'create.required.', role: 'required' },
+      { prefix: 'update.required.', role: 'required' },
+    ],
+  },
+  {
+    /**
+     * 「表单放弃（取消 / 关闭）」反向族：`create.cancel` / `update.cancel`。
+     *
+     * 金标准实测（Sheet1 `QYYX_PZ_JCX_03 新增`）：Step4 = 「录入部分有效数据后点击【取消】
+     * → 进入【检查室】列表页面，数据未新增」⇒ 形态是「**放弃**一次已开始的录入」，
+     * 与「确认弹窗上的取消」（`exception.decline`）是**两个不同的反向分支** ⇒ 分族。
+     */
+    familyId: 'exception.abandon',
+    familyKey: 'exception.abandon',
+    exactMembers: [
+      { key: 'exception.abandon', role: 'primary' },
+      { key: 'create.cancel', role: 'abandon' },
+      { key: 'update.cancel', role: 'abandon' },
+    ],
+  },
+  {
+    /**
+     * 「二次确认弹窗」反向族：`delete.confirm` / `batch_delete.confirm`。
+     *
+     * 金标准实测（Sheet1 `QYYX_PZ_JCX_05 删除`）：Step1 = 「点击目标数据行的【删除】按钮
+     * → 系统弹出删除确认提示框」⇒ 弹窗**出现**这一事实本身是一条独立的反向场景。
+     */
+    familyId: 'exception.confirm',
+    familyKey: 'exception.confirm',
+    exactMembers: [
+      { key: 'exception.confirm', role: 'primary' },
+      { key: 'delete.confirm', role: 'confirm' },
+      { key: 'batch_delete.confirm', role: 'confirm' },
+    ],
+  },
+  {
+    /**
+     * 「确认弹窗上的取消」反向族：`delete.cancel` / `batch_delete.cancel`。
+     *
+     * 金标准实测（Sheet1 `QYYX_PZ_JCX_05 删除`）：Step3 = 「在【提示框】中，点击【取消】按钮
+     * → 操作取消，数据保留在列表中」⇒ 与「表单放弃」是不同分支（对象不同：弹窗 vs 表单）。
+     */
+    familyId: 'exception.decline',
+    familyKey: 'exception.decline',
+    exactMembers: [
+      { key: 'exception.decline', role: 'primary' },
+      { key: 'delete.cancel', role: 'decline' },
+      { key: 'batch_delete.cancel', role: 'decline' },
+    ],
+  },
+  {
+    /**
+     * 「格式越界」边界族：`create.pattern.<字段>` / `update.pattern.<字段>`。
+     *
+     * 金标准实测（Sheet1 `QYYX_PZ_JCX_04 编辑`）：Step4 = 「清空必填项并输入非法数据
+     * → 界面弹出异常提示，保存失败」⇒ 格式约束是**一条**独立边界场景。
+     */
+    familyId: 'boundary.format',
+    familyKey: 'boundary.format',
+    exactMembers: [
+      { key: 'boundary.format', role: 'primary' },
+      { key: 'create.format', role: 'constrained' },
+      { key: 'update.format', role: 'constrained' },
+    ],
+    suffixMembers: [
+      { prefix: 'create.pattern.', role: 'constrained' },
+      { prefix: 'update.pattern.', role: 'constrained' },
+    ],
+  },
+  {
+    /**
+     * 「长度越界」边界族：`create.length.<字段>` / `update.length.<字段>`。
+     *
+     * 金标准实测（Sheet1 `QYYX_PZ_JCX_03 新增`）：Step6 = 「录入超长字符点击【保存】按钮
+     * → 有字符超出提示或只保存符合要求的部分数据」⇒ 长度约束是**一条**独立边界场景。
+     */
+    familyId: 'boundary.length',
+    familyKey: 'boundary.length',
+    exactMembers: [
+      { key: 'boundary.length', role: 'primary' },
+      { key: 'create.length', role: 'constrained' },
+      { key: 'update.length', role: 'constrained' },
+    ],
+    suffixMembers: [
+      { prefix: 'create.length.', role: 'constrained' },
+      { prefix: 'update.length.', role: 'constrained' },
+    ],
+  },
+  {
+    /**
+     * 「数值范围越界」边界族：`create.range.<字段>` / `update.range.<字段>`。
+     *
+     * 与「长度越界」分族：长度与数值范围是**两种不同的取值边界**（约束属性不同 ⇒ 断言不同）。
+     */
+    familyId: 'boundary.range',
+    familyKey: 'boundary.range',
+    exactMembers: [
+      { key: 'boundary.range', role: 'primary' },
+      { key: 'create.range', role: 'constrained' },
+      { key: 'update.range', role: 'constrained' },
+    ],
+    suffixMembers: [
+      { prefix: 'create.range.', role: 'constrained' },
+      { prefix: 'update.range.', role: 'constrained' },
+    ],
+  },
+  {
+    /**
+     * 「查无匹配结果」边界族（查询能力的**无匹配**业务动作变体）。
+     *
+     * ⚠ 金标准实测（Sheet1 `QYYX_PZ_JCX_01 查询`）：Step3 = 「输入系统中不存在的【名称】信息
+     * → 查询成功，列表显示为空」⇒ 空结果是**取值边界**，不是查询失败。
+     * ⇒ 归入 `boundary.*` 族后，「反向/异常覆盖占比」才可被**统计**
+     *   （此前它们混在查询族里，覆盖键族分布里看不到任何反向族）。
+     *
+     * ⚠ 成员保留**历史形态**键（`query.fields.absent` / `list.query.absent`）：
+     *   族归一是**单一真源** ⇒ 历史产物行上的旧键与新键折叠到同一族键，
+     *   覆盖清单与产物行的比对口径因此保持一致（见 caseRows 的族键比对）。
+     */
+    familyId: 'boundary.empty_result',
+    familyKey: 'boundary.empty_result',
+    exactMembers: [
+      { key: 'boundary.empty_result', role: 'empty' },
+      { key: 'query.fields.absent', role: 'empty' },
+      { key: 'list.query.absent', role: 'empty' },
+    ],
+  },
+  {
+    /**
+     * 「清空条件后查询」边界族（查询能力的**空值条件**业务动作变体）。
+     *
+     * ⚠ 金标准实测（Sheet1 `QYYX_PZ_JCX_01 查询`）：Step4 = 「点击【重置】或清空查询条件后
+     * → 查询成功，列表返回全量数据记录」⇒ 属**取值边界**（空值），且排在正向步骤之后。
+     */
+    familyId: 'boundary.reset_conditions',
+    familyKey: 'boundary.reset_conditions',
+    exactMembers: [
+      { key: 'boundary.reset_conditions', role: 'reset' },
+      { key: 'query.fields.reset', role: 'reset' },
+      { key: 'list.query.reset', role: 'reset' },
+    ],
   },
 ];
 
@@ -182,8 +368,9 @@ export function familyOfKey(coverageKey: string): KeyFamilyMatch | undefined {
     if (exact) {
       return { familyId: spec.familyId, familyKey: spec.familyKey, role: exact.role, label: '' };
     }
-    const suffix = spec.suffixMembers;
-    if (suffix && coverageKey.startsWith(suffix.prefix)) {
+    const suffixes = spec.suffixMembers ?? [];
+    for (const suffix of suffixes) {
+      if (!coverageKey.startsWith(suffix.prefix)) continue;
       // ⚠ 后缀必须非空：`list.column.` 本身不是有效键（无法定位具体列）。
       const label = coverageKey.slice(suffix.prefix.length);
       if (label.length > 0) {

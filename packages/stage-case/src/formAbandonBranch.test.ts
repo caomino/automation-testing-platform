@@ -67,7 +67,7 @@ const updateProfile: FeatureProfile = {
 describe('T6-01：表单态可达 ⇒ 产出「取消 / 放弃」反向分支（derived）', () => {
   it('create：表单态被到达过 ⇒ 产出 create.cancel，级别为 derived（非 observed）', () => {
     const candidates = generateActionScenarios(createProfile, formEvidence(), ctx);
-    const abandon = candidates.find((c) => c.coverageKey === 'create.cancel');
+    const abandon = candidates.find((c) => c.coverageKey === 'exception.abandon');
 
     expect(abandon).toBeDefined();
     expect(abandon?.evidenceLevel).toBe('derived');
@@ -85,7 +85,7 @@ describe('T6-01：表单态可达 ⇒ 产出「取消 / 放弃」反向分支（
       coverageKeys: ['update.ready'],
     });
     const candidates = generateActionScenarios(updateProfile, evidence, ctx);
-    const abandon = candidates.find((c) => c.coverageKey === 'update.cancel');
+    const abandon = candidates.find((c) => c.coverageKey === 'exception.abandon');
 
     expect(abandon).toBeDefined();
     expect(abandon?.evidenceLevel).toBe('derived');
@@ -96,12 +96,12 @@ describe('T6-01：表单态可达 ⇒ 产出「取消 / 放弃」反向分支（
 
   it('⛔ 不产生假的 observed：结构推导出的放弃分支一律不是 observed', () => {
     const candidates = generateActionScenarios(createProfile, formEvidence(), ctx);
-    const abandon = candidates.filter((c) => c.coverageKey === 'create.cancel');
+    const abandon = candidates.filter((c) => c.coverageKey === 'exception.abandon');
     expect(abandon).toHaveLength(1);
     expect(abandon.every((c) => c.evidenceLevel === 'derived')).toBe(true);
   });
 
-  it('判据按**动作类别**绑定：update 功能点未到达 update 态 ⇒ 不产出 update.cancel', () => {
+  it('判据按**动作类别**绑定：update 功能点未到达 update 态 ⇒ 不产出放弃分支', () => {
     // 证据里只到达了 create 态（与该功能点的动作类别不符）⇒ 不得借用别的表单态
     const evidence = formEvidence({
       featureId: 'ABANDON_02',
@@ -110,42 +110,42 @@ describe('T6-01：表单态可达 ⇒ 产出「取消 / 放弃」反向分支（
       coverageKeys: ['update.ready'],
     });
     const candidates = generateActionScenarios(updateProfile, evidence, ctx);
-    expect(candidates.find((c) => c.coverageKey === 'update.cancel')).toBeUndefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')).toBeUndefined();
   });
 });
 
 describe('T6-02：无结构事实 ⇒ 诚实降级（不产出、不伪装）', () => {
-  it('表单态未被到达 ⇒ 不产出 create.cancel', () => {
+  it('表单态未被到达 ⇒ 不产出放弃分支', () => {
     const evidence = formEvidence({ states: ['base'] });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
 
-    expect(candidates.find((c) => c.coverageKey === 'create.cancel')).toBeUndefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')).toBeUndefined();
   });
 
   it('表单态未被到达 ⇒ 不产出假的 observed 放弃行', () => {
     const evidence = formEvidence({ states: ['base'] });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
     // 既不产出，也不得出现任何冒充「取消分支实测」的 observed 行
-    const abandonRows = candidates.filter((c) => c.coverageKey === 'create.cancel');
+    const abandonRows = candidates.filter((c) => c.coverageKey === 'exception.abandon');
     expect(abandonRows).toHaveLength(0);
-    expect(candidates.every((c) => c.evidenceLevel !== 'observed' || !c.coverageKey.includes('cancel'))).toBe(true);
+    expect(candidates.every((c) => c.evidenceLevel !== 'observed' || !c.coverageKey.includes('abandon'))).toBe(true);
   });
 
   it('无结构事实 ⇒ 覆盖清单里也不出现该键（清单 ⇔ 产出同源）', () => {
     const manifest = buildCoverageManifest(createProfile, formEvidence({ states: ['base'] }), ctx);
-    expect(manifest.requiredKeys).not.toContain('create.cancel');
-    expect(manifest.observedKeys).not.toContain('create.cancel');
-    expect(manifest.missingKeys).not.toContain('create.cancel');
-    expect(manifest.needsReviewKeys).not.toContain('create.cancel');
+    expect(manifest.requiredKeys).not.toContain('exception.abandon');
+    expect(manifest.observedKeys).not.toContain('exception.abandon');
+    expect(manifest.missingKeys).not.toContain('exception.abandon');
+    expect(manifest.needsReviewKeys).not.toContain('exception.abandon');
   });
 
   it('有结构事实 ⇒ 清单里进 required + missing（derived 非 observed），不进 observed / needsReview', () => {
     const manifest = buildCoverageManifest(createProfile, formEvidence(), ctx);
-    expect(manifest.requiredKeys).toContain('create.cancel');
+    expect(manifest.requiredKeys).toContain('exception.abandon');
     // derived 键 = required 中尚未被 observed 覆盖 ⇒ 落 missing
-    expect(manifest.missingKeys).toContain('create.cancel');
-    expect(manifest.observedKeys).not.toContain('create.cancel');
-    expect(manifest.needsReviewKeys).not.toContain('create.cancel');
+    expect(manifest.missingKeys).toContain('exception.abandon');
+    expect(manifest.observedKeys).not.toContain('exception.abandon');
+    expect(manifest.needsReviewKeys).not.toContain('exception.abandon');
   });
 });
 
@@ -167,8 +167,8 @@ describe('T6-02：判据不依赖任何控件文字', () => {
 
     // 所有文案组合下结论一致 ⇒ 判据与控件文案无关
     expect(new Set(results).size).toBe(1);
-    // 且该结论里确实含 create.cancel（derived）
-    expect(results[0]).toContain('create.cancel::derived');
+    // 且该结论里确实含放弃分支（derived）
+    expect(results[0]).toContain('exception.abandon::derived');
   });
 
   it('证据里完全不含「取消 / 关闭」字样 ⇒ 结论不变（仍产出 derived 的放弃分支）', () => {
@@ -181,13 +181,13 @@ describe('T6-02：判据不依赖任何控件文字', () => {
     expect(serialized).not.toMatch(/取消|关闭/);
 
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
-    const abandon = candidates.find((c) => c.coverageKey === 'create.cancel');
+    const abandon = candidates.find((c) => c.coverageKey === 'exception.abandon');
     expect(abandon?.evidenceLevel).toBe('derived');
   });
 
   it('⛔ 放弃分支文案不得指名任何控件（动作类别措辞）', () => {
     const candidates = generateActionScenarios(createProfile, formEvidence(), ctx);
-    const abandon = candidates.find((c) => c.coverageKey === 'create.cancel');
+    const abandon = candidates.find((c) => c.coverageKey === 'exception.abandon');
     // 【…】里只允许出现**页面称谓**（来自功能点上下文），不得出现任何控件名
     const bracketed = [...(abandon?.operation ?? '').matchAll(/【([^】]+)】/g)].map((match) => match[1]);
     expect(bracketed.every((name) => name === `${ctx.subModule}的${ctx.testPoint}`)).toBe(true);
@@ -212,25 +212,25 @@ describe('T6-02：与 delete.cancel（弹窗容器推导）互不触发、互不
     uncovered: [],
   } as unknown as FeatureEvidence;
 
-  it('delete：弹窗容器 ⇒ 产出 delete.cancel，且**不**产出 create.cancel / update.cancel', () => {
+  it('delete：弹窗容器 ⇒ 产出弹窗取消分支，且**不**产出表单放弃分支', () => {
     const candidates = generateActionScenarios(
       { featureId: 'ABANDON_03', testPoint: '移除登记', actionKind: 'delete' },
       deleteEvidence,
       ctx,
     );
-    expect(candidates.find((c) => c.coverageKey === 'delete.cancel')?.evidenceLevel).toBe('derived');
-    expect(candidates.find((c) => c.coverageKey === 'create.cancel')).toBeUndefined();
-    expect(candidates.find((c) => c.coverageKey === 'update.cancel')).toBeUndefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.decline')?.evidenceLevel).toBe('derived');
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')).toBeUndefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')).toBeUndefined();
   });
 
-  it('create：即使证据里也有弹窗容器 ⇒ 仍产出 create.cancel（弹窗判据不吞掉表单判据）', () => {
+  it('create：即使证据里也有弹窗容器 ⇒ 仍产出表单放弃分支（弹窗判据不吞掉表单判据）', () => {
     const evidence = formEvidence({ containers: [{ kind: 'dialog', ref: 'dlg', selector: '#dlg' }] });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
 
-    expect(candidates.find((c) => c.coverageKey === 'create.cancel')?.evidenceLevel).toBe('derived');
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')?.evidenceLevel).toBe('derived');
     // 表单类动作**没有**「确认弹窗」分支（确认弹窗是删除类的结构前提）
     expect(candidates.find((c) => c.coverageKey === 'create.confirm')).toBeUndefined();
-    expect(candidates.find((c) => c.coverageKey === 'delete.cancel')).toBeUndefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.decline')).toBeUndefined();
   });
 
   it('两个键在同一批产物里可并存（各自条件独立）', async () => {
@@ -257,8 +257,8 @@ describe('T6-02：与 delete.cancel（弹窗容器推导）互不触发、互不
     });
 
     const rows = output.caseRows.flat();
-    const createAbandon = rows.find((row) => row.featureId === 'ABANDON_01' && row.coverageKeys?.includes('create.cancel'));
-    const deleteAbandon = rows.find((row) => row.featureId === 'ABANDON_03' && row.coverageKeys?.includes('delete.cancel'));
+    const createAbandon = rows.find((row) => row.featureId === 'ABANDON_01' && row.coverageKeys?.includes('exception.abandon'));
+    const deleteAbandon = rows.find((row) => row.featureId === 'ABANDON_03' && row.coverageKeys?.includes('exception.decline'));
 
     expect(createAbandon?.evidenceLevel).toBe('derived');
     expect(deleteAbandon?.evidenceLevel).toBe('derived');
@@ -273,23 +273,23 @@ describe('T6-02：与 .entry 推导**不同源**（判据有区分度）', () =>
     { actionKind: 'create', ref: 'add', selector: '#add', text: '登记', triggerable: false, observed: false },
   ];
 
-  it('入口未观测 + 表单态已到达 ⇒ .entry 与 .cancel 同时产出（两个来源不同的事实）', () => {
+  it('入口未观测 + 表单态已到达 ⇒ .entry 与放弃分支同时产出（两个来源不同的事实）', () => {
     const evidence = formEvidence({ actionEntries: unobservedEntry });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
 
     expect(candidates.find((c) => c.coverageKey === 'create.entry')).toBeDefined();
-    expect(candidates.find((c) => c.coverageKey === 'create.cancel')).toBeDefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')).toBeDefined();
   });
 
-  it('入口未观测 + 表单态**未**到达 ⇒ 仍有 .entry，但没有 .cancel（差别只来自表单态事实）', () => {
+  it('入口未观测 + 表单态**未**到达 ⇒ 仍有 .entry，但没有放弃分支（差别只来自表单态事实）', () => {
     const evidence = formEvidence({ states: ['base'], actionEntries: unobservedEntry });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
 
     expect(candidates.find((c) => c.coverageKey === 'create.entry')).toBeDefined();
-    expect(candidates.find((c) => c.coverageKey === 'create.cancel')).toBeUndefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')).toBeUndefined();
   });
 
-  it('入口已观测 + 表单态已到达 ⇒ 仍产出 .cancel（不依赖「未观测入口」这一信号）', () => {
+  it('入口已观测 + 表单态已到达 ⇒ 仍产出放弃分支（不依赖「未观测入口」这一信号）', () => {
     const evidence = formEvidence({
       actionEntries: [
         { actionKind: 'create', ref: 'add', selector: '#add', text: '登记', triggerable: false, observed: true },
@@ -297,30 +297,30 @@ describe('T6-02：与 .entry 推导**不同源**（判据有区分度）', () =>
     });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
 
-    expect(candidates.find((c) => c.coverageKey === 'create.cancel')?.evidenceLevel).toBe('derived');
+    expect(candidates.find((c) => c.coverageKey === 'exception.abandon')?.evidenceLevel).toBe('derived');
   });
 });
 
 describe('T6-01：缺口闭合验证 —— 「取消/放弃」维度不再恒为 0', () => {
-  it('覆盖清单含 create.cancel ⇒ exception 维度被判为 covered，且标注「由结构推导，非实测」', () => {
+  it('覆盖清单含放弃分支 ⇒ exception 维度被判为 covered，且标注「由结构推导，非实测」', () => {
     const evidence = formEvidence();
     const manifest = buildCoverageManifest(createProfile, evidence, ctx);
     const plan = planCoverage('create', evidence, manifest);
 
     // 该键必须真的进入 exception 维度（键规则表：^(create|update)\.cancel$ ⇒ exception）
-    expect(manifest.requiredKeys).toContain('create.cancel');
+    expect(manifest.requiredKeys).toContain('exception.abandon');
     expect(plan.decisions.exception).toBe('covered');
     // 且如实标注它是结构推导、非实测
-    expect(plan.reasons.join('\n')).toContain('create.cancel');
+    expect(plan.reasons.join('\n')).toContain('exception.abandon');
     expect(plan.reasons.join('\n')).toContain('由结构推导');
   });
 
-  it('无表单态 ⇒ 该维度不因取消分支而多出一项（不硬凑覆盖）', () => {
+  it('无表单态 ⇒ 该维度不因放弃分支而多出一项（不硬凑覆盖）', () => {
     const evidence = formEvidence({ states: ['base'] });
     const manifest = buildCoverageManifest(createProfile, evidence, ctx);
     const plan = planCoverage('create', evidence, manifest);
 
-    expect(manifest.requiredKeys).not.toContain('create.cancel');
-    expect(plan.reasons.join('\n')).not.toContain('create.cancel');
+    expect(manifest.requiredKeys).not.toContain('exception.abandon');
+    expect(plan.reasons.join('\n')).not.toContain('exception.abandon');
   });
 });

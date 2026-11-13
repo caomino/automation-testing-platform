@@ -472,10 +472,16 @@ describe('stage-case 骨架契约（feature-driven）', () => {
       .flat()
       .filter((row) => row.featureId === 'LIST_EVIDENCE')
       .map((row) => row.coverageKeys?.[0]);
-    // ⚠ 批6（T6-01）：表单类动作会**结构推导**出一条「放弃」分支（`create.cancel`，
+    // ⚠ 批6（T6-01）：表单类动作会**结构推导**出一条「放弃」分支（`exception.abandon`，
     //   evidenceLevel='derived'，不伪装实测）⇒ 产出键集 = 证据声明的**观测键 ∪ 结构推导键**。
     //   本断言仍钉死「两组证据互不串味」：新增组的键只多出**本组**结构事实推出的那一条。
-    expect(createCoverageKeys).toEqual([...createObservedEvidence.coverageKeys, 'create.cancel']);
+    //
+    // ⚠ 2026-11-13（反向场景独立成条）：产出的是**族键**（必填/格式折叠进反向 · 异常 / 边界族），
+    //   而证据里登记的仍是**折叠前的原始键** ⇒ 两侧都必须走族归一后比对。
+    expect(createCoverageKeys).toEqual([
+      ...foldCoverageKeys(createObservedEvidence.coverageKeys),
+      'exception.abandon',
+    ]);
     expect(createCoverageKeys).toHaveLength(4);
     // ⚠ 批2（T2-02）：列表覆盖键按**族**归一 ⇒ 产出的是族键（list.display / list.search），
     //   而不是逐列键（list.headers / list.column.*）；被折叠的键不再单独成步。
@@ -555,7 +561,7 @@ describe('stage-case 骨架契约（feature-driven）', () => {
       .flat()
       .find(
         (row) =>
-          row.featureId === 'ROOM_CREATE' && row.coverageKeys?.[0] === 'create.required.用户名',
+          row.featureId === 'ROOM_CREATE' && row.coverageKeys?.[0] === 'exception.required',
       );
     // ⚠ 2026-11-06 真机取证修正：operation 改为**连贯动作句**（对齐公司金标准
     //   `区域影像测试用例.xls` 实解析格式：「在【检查室】页面，…，点击【查询】按钮」），
@@ -665,7 +671,7 @@ describe('证据隔离（按 featureId，无全局 exploredElements）', () => {
       delRows.every((r) => !r.operation.includes('姓名') && !r.operation.includes('手机号')),
     ).toBe(true);
     const cRows = out.caseRows.flat().filter((r) => r.featureId === 'C1');
-    expect(cRows.some((r) => r.coverageKeys?.includes('create.required.姓名'))).toBe(true);
+    expect(cRows.some((r) => r.coverageKeys?.includes('exception.required'))).toBe(true);
   });
 });
 
@@ -1641,12 +1647,12 @@ describe('动作矩阵（端到端）+ AI 仅润色', () => {
     ).toBe(true);
     expect(
       byFeature('HIS_USER_CREATE_01').some((row) =>
-        row.coverageKeys?.includes('create.required.姓名'),
+        row.coverageKeys?.includes('exception.required'),
       ),
     ).toBe(true);
     expect(
       byFeature('HIS_USER_CREATE_01').some((row) =>
-        row.coverageKeys?.includes('create.pattern.手机号'),
+        row.coverageKeys?.includes('boundary.format'),
       ),
     ).toBe(true);
     expect(byFeature('HIS_USER_DELETE_01').every((row) => !row.operation.includes('姓名'))).toBe(

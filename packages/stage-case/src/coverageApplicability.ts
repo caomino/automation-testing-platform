@@ -316,6 +316,94 @@ interface CoverageKeyRule {
  *   令该维度的覆盖率统计失真（旧实现即栽在此处：逐字段必填键被算进 boundary）。
  */
 const COVERAGE_KEY_RULES: readonly CoverageKeyRule[] = [
+  // ── 反向 · 异常 / 边界族（2026-11-13）──────────────────────────────
+  //   ⭐ 反向场景**独立成条**后，覆盖键的**族名**本身就标明了这个场景是反向/异常/边界
+  //   ⇒ ① 覆盖键族分布能直接读出反向占比（金标准：反向·异常 Step 占 22%）；
+  //   ② 反向场景在**独立**的覆盖键上被规划 / 统计 / 断言，不再与正向步骤混在一起。
+  //
+  //   ⚠ 下面每条规则的判据只有**键的结构形态**（前缀 + 分隔符），零系统名 / 页面名 / 控件名
+  //   ⇒ 对任意系统成立（HARD RULE #0）。
+  //
+  //   ⚠ 族键**不含字段后缀** ⇒ `fieldScoped` 一律 false ⇒ 支撑判定按「**任一**字段满足」
+  //   口径（族是聚合语义：一条反向场景覆盖全部同类字段，而非逐字段各判一次）。
+  {
+    pattern: /^exception\.required$/,
+    dimension: 'exception',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'required_field',
+  },
+  {
+    pattern: /^exception\.abandon$/,
+    dimension: 'exception',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'form_state',
+  },
+  {
+    pattern: /^exception\.confirm$/,
+    dimension: 'exception',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'dialog_container',
+  },
+  {
+    pattern: /^exception\.decline$/,
+    dimension: 'exception',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'dialog_container',
+  },
+  {
+    pattern: /^boundary\.format$/,
+    dimension: 'boundary',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'pattern_constraint',
+  },
+  {
+    pattern: /^boundary\.length$/,
+    dimension: 'boundary',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'length_constraint',
+  },
+  {
+    pattern: /^boundary\.range$/,
+    dimension: 'boundary',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'range_constraint',
+  },
+  {
+    /**
+     * 「查无匹配结果」边界族：查询能力在输入**无匹配取值**时返回空集。
+     *
+     * ⚠ 金标准实测（Sheet1 `QYYX_PZ_JCX_01 查询`）：Step3 = 「输入系统中不存在的【名称】信息
+     * → 查询成功，列表显示为空」⇒ 空结果是**取值边界**，不是查询失败。
+     * ⇒ 归入 `boundary.*` 族后，「反向/异常覆盖占比」才可被**统计**（此前它们混在查询族里，
+     *   覆盖键族分布里看不到任何反向族）。
+     */
+    pattern: /^boundary\.empty_result$/,
+    dimension: 'boundary',
+    nature: 'outcome',
+    polarity: 'reverse',
+    support: 'named_field',
+  },
+  {
+    /**
+     * 「清空条件后查询」边界族：查询条件被清空（**空值**输入）后返回全量。
+     *
+     * ⚠ 金标准实测（Sheet1 `QYYX_PZ_JCX_01 查询`）：Step4 = 「点击【重置】或清空查询条件后
+     * → 查询成功，列表返回全量数据记录」⇒ 属**取值边界**（空值），且排在正向步骤之后。
+     */
+    pattern: /^boundary\.reset_conditions$/,
+    dimension: 'boundary',
+    nature: 'fact',
+    polarity: 'reverse',
+    support: 'none',
+  },
+
   // ── 权限类（默认不适用；语义上属反向分支）────────────────────────────
   { pattern: /\.permission$/, dimension: 'permission', nature: 'outcome', polarity: 'reverse', support: 'none' },
   {

@@ -229,8 +229,21 @@ function isObserved(coverageKey: string, profile: FeatureProfile, evidence: Feat
     const kind = coverageKey.slice(0, -'.entry'.length);
     return evidence.actionEntries.some((entry) => entry.actionKind === kind && entry.observed === true);
   }
-  if (coverageKey === 'delete.confirm' || coverageKey === 'delete.cancel' || coverageKey === 'batch_delete.confirm' || coverageKey === 'batch_delete.cancel') {
+  // ⚠ 2026-11-13（反向场景独立成条）：反向 / 边界**族键**的观测态判定。
+  //   族键不再带动作前缀 ⇒ 这里按**族语义**判定（结构事实），不按旧键名。
+  if (coverageKey === 'exception.required') return evidence.fields.some((field) => field.required);
+  if (coverageKey === 'exception.abandon') {
+    return evidence.states.includes('create') || evidence.states.includes('update');
+  }
+  if (coverageKey === 'exception.confirm' || coverageKey === 'exception.decline') {
+    // ⚠ 弹窗分支是**结构推导**（derived），不是实测 ⇒ 只有上游显式声明已观测才算 observed。
     return evidence.coverageManifest?.observedKeys.includes(coverageKey) === true;
+  }
+  if (coverageKey === 'boundary.format') return evidence.fields.some((field) => !!field.pattern);
+  if (coverageKey === 'boundary.length') return evidence.fields.some((field) => field.minLength !== undefined || field.maxLength !== undefined);
+  if (coverageKey === 'boundary.range') return evidence.fields.some((field) => field.minimum !== undefined || field.maximum !== undefined);
+  if (coverageKey === 'boundary.empty_result' || coverageKey === 'boundary.reset_conditions') {
+    return evidence.fields.length > 0;
   }
   const observedKeys = observedCoverageKeys(evidence);
   if (observedKeys.has(coverageKey)) return true;
@@ -486,9 +499,12 @@ function schemaConstraint(schema: { type?: string; format?: string; minLength?: 
  *
  * 证据里存在该删除入口 ⇒ 用其真实文本（`点击【删除】按钮`）；
  * 不存在 ⇒ 用**动作类别**（`触发删除操作`），⛔ 不虚构控件名。
+ *
+ * ⚠ 2026-11-13（反向场景独立成条）：入参从**覆盖键**改为**动作类别** ——
+ *   反向族键（`exception.confirm`）已不带 `delete` / `batch_delete` 前缀，
+ *   动作类别改由**族成员**还原（见 `actionKindOfFamily`）。
  */
-function deleteTriggerText(evidence: FeatureEvidence | undefined, coverageKey: string): string {
-  const kind: ActionKind = coverageKey.startsWith('batch_delete') ? 'batch_delete' : 'delete';
+function deleteTriggerText(evidence: FeatureEvidence | undefined, kind: 'delete' | 'batch_delete'): string {
   const control = observedActionText(evidence, kind);
   return control ? `点击[${control}]按钮` : '触发删除操作';
 }
@@ -565,10 +581,24 @@ const QUERY_VARIANT_EXISTING = 'existing';
 const QUERY_VARIANT_ABSENT = 'absent';
 const QUERY_VARIANT_RESET = 'reset';
 
-/** 一个业务动作变体。 */
+/**
+ * 一个业务动作变体。
+ */
 interface QueryVariantDraft {
   /** 变体标识 */
   variantId: string;
+  /**
+   * 变体对应的**覆盖键**（进入产物的 `coverageKeys`）。
+   *
+   * ⚠ 2026-11-13（反向场景独立成条）：
+   *   - 正向变体（随机取值 / 用已有数据反查）⇒ 留在**查询族**下
+   *     （`query.fields.random` / `list.query.random`）—— 它们断言的是「查询可执行」这一**事实**；
+   *   - 反向变体（查无匹配 / 清空条件）⇒ 归入**边界族**
+   *     （`boundary.empty_result` / `boundary.reset_conditions`）——
+   *     它们断言的是「取值落在边界上」这一**反向覆盖点**，
+   *     此前寄居在查询族里 ⇒ 覆盖键族分布**看不到任何反向族**，反向覆盖占比无法统计。
+   */
+  coverageKey: string;
   /** 场景名 */
   scenarioName: string;
   /** 动作（不含页面前缀，由 composeOperation 统一拼装） */
@@ -627,6 +657,7 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
       : `随机在【${enumName}】下拉框选择一条数据，执行查询`;
     variants.push({
       variantId: QUERY_VARIANT_RANDOM,
+      coverageKey: `${family.familyKey}.${QUERY_VARIANT_RANDOM}`,
       scenarioName: `${prefix}-随机条件`,
       action,
       expected: `查询成功，${area}显示匹配的数据`,
@@ -637,6 +668,7 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
   if (hasListData && inputField && inputName) {
     variants.push({
       variantId: QUERY_VARIANT_EXISTING,
+      coverageKey: `${family.familyKey}.${QUERY_VARIANT_EXISTING}`,
       scenarioName: `${prefix}-已有数据`,
       action: `从列表数据中选择一条已存在的【${inputName}】值，在【${inputName}】查询条件中录入该值并执行查询`,
       expected: `查询成功，${area}显示匹配的数据`,
@@ -647,6 +679,8 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
   if (inputField && inputName) {
     variants.push({
       variantId: QUERY_VARIANT_ABSENT,
+      // ⚠ 反向变体 ⇒ 归入**边界族**（不再寄居在正向查询族里）。
+      coverageKey: 'boundary.empty_result',
       scenarioName: `${prefix}-无匹配数据`,
       action: `在【${inputName}】查询条件中录入系统中不存在的值，执行查询`,
       expected: `查询成功，${area}显示为空`,
@@ -657,6 +691,8 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
   if (labels.length > 0) {
     variants.push({
       variantId: QUERY_VARIANT_RESET,
+      // ⚠ 反向变体 ⇒ 归入**边界族**（清空条件 = 取值落在「空值」边界上）。
+      coverageKey: 'boundary.reset_conditions',
       scenarioName: `${prefix}-重置条件`,
       action: `清空【${labels[0]}】等查询条件后执行查询`,
       expected: `查询成功，${area}返回全量数据记录`,
@@ -933,6 +969,113 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     );
   }
   if (coverageKey === 'update.no_safe_sample') return simple('修改安全样例前置', '确认是否存在只读安全样例及独立修改入口，不点击任意行内操作', '缺少安全样例时保留待复核原因，不执行修改。');
+
+  // ── 反向 · 异常 / 边界族（2026-11-13）──────────────────────────────
+  //   ⭐ 反向场景**独立成条**：族键落在 `exception.*` / `boundary.*` 命名空间下，
+  //   ⇒ 覆盖键族分布能直接读出反向占比（金标准：反向·异常 Step 占 22%~26%），
+  //   且反向分支不再寄居在正向族（`create.*` / `query.*`）里被统计成正向覆盖。
+  //
+  //   ⚠ 措辞一律**动作类别化**（不指名任何具体控件）——「取消/关闭/保存」在不同系统上
+  //   千差万别，写死即系统指纹（HARD RULE #0）。
+  //   ⚠ 动作类别（新增 / 修改 / 删除）从**族成员**还原（族键本身已不带前缀）。
+  if (coverageKey === 'exception.required') {
+    const kind = actionKindOfFamily(family, evidence?.actionKind) === 'update' ? 'update' : 'create';
+    const submit = observedActionText(evidence, kind);
+    // ⚠ 批7（T7-03）：字段名未知 ⇒ **通用措辞**，不写「【页面字段】」占位。
+    // ⚠ 2026-11-13：字段名来自**族成员**（折叠后族键不再带字段名）⇒ 仍指名真实字段。
+    const required = fieldsOfFamily(family, evidence).filter((item) => item.field.required);
+    const target = required.length > 0
+      ? required.map((item) => `[${item.name}]`).join('、')
+      : '页面带必填约束的字段';
+    return simple(
+      '表单必填校验',
+      submit
+        ? `保持${target}为空并点击[${submit}]按钮提交`
+        : `保持${target}为空后执行提交`,
+      '必填字段展示明确校验提示，本次提交未生效。',
+    );
+  }
+  if (coverageKey === 'exception.abandon') {
+    // ⚠ 批6（T6-01）：预期结果按动作类别区分「未新增 / 未修改」——
+    //   修改表单放弃后断言的是「数据未修改」，写成「未新增」与断言对象不符（预期不可判定）。
+    const isCreate = actionKindOfFamily(family, evidence?.actionKind) !== 'update';
+    const kind = isCreate ? '新增' : '修改';
+    return simple(
+      `${kind}取消`,
+      '在表单中录入部分内容后放弃本次录入，不执行提交',
+      isCreate ? '放弃录入后返回原列表页面，数据未新增。' : '放弃录入后返回原列表页面，数据未修改。',
+    );
+  }
+  if (coverageKey === 'exception.confirm') {
+    const trigger = deleteTriggerText(evidence, actionKindOfFamily(family, evidence?.actionKind) === 'batch_delete' ? 'batch_delete' : 'delete');
+    return simple(
+      '删除确认提示',
+      `${trigger}后查看系统弹出的删除确认弹窗与确认按钮，本次不执行确认`,
+      '系统弹出删除确认提示框，展示本次删除的影响范围，本次不执行确认。',
+    );
+  }
+  if (coverageKey === 'exception.decline') {
+    const trigger = deleteTriggerText(evidence, actionKindOfFamily(family, evidence?.actionKind) === 'batch_delete' ? 'batch_delete' : 'delete');
+    return simple(
+      '删除取消',
+      `${trigger}后在删除确认弹窗中走取消按钮，不执行删除`,
+      '操作取消，数据保留在列表中。',
+    );
+  }
+  if (coverageKey === 'boundary.format') {
+    // ⚠ 约束文案取**族内字段**（证据里真实采集到的字段）⇒ 不虚构约束。
+    const constrained = fieldsOfFamily(family, evidence).filter((item) => !!item.field.pattern);
+    if (constrained.length === 0) {
+      return simple('表单格式校验', '对页面带格式约束的字段输入不符合约束的值', '字段展示格式校验提示。');
+    }
+    const actions = constrained.map((item) => `在[${item.name}]输入不符合 ${fieldConstraint(item.field)} 的值`);
+    const expected = constrained.map((item) => `[${item.name}] 按 ${fieldConstraint(item.field)} 展示校验提示`);
+    return simple('表单格式校验', `${actions.join('；')}并查看校验提示`, `${expected.join('；')}。`);
+  }
+  if (coverageKey === 'boundary.length') {
+    const constrained = fieldsOfFamily(family, evidence)
+      .filter((item) => item.field.minLength !== undefined || item.field.maxLength !== undefined);
+    if (constrained.length === 0) {
+      return simple('表单长度校验', '对页面带长度约束的字段输入边界长度值', '字段长度限制按页面定义生效。');
+    }
+    const actions = constrained.map((item) => `在[${item.name}]输入 ${fieldConstraint(item.field)} 的边界值`);
+    const expected = constrained.map((item) => `[${item.name}] 的 ${fieldConstraint(item.field)} 生效`);
+    return simple('表单长度校验', `${actions.join('；')}并查看校验提示`, `${expected.join('；')}。`);
+  }
+  if (coverageKey === 'boundary.range') {
+    const constrained = fieldsOfFamily(family, evidence)
+      .filter((item) => item.field.minimum !== undefined || item.field.maximum !== undefined);
+    if (constrained.length === 0) {
+      return simple('表单数值范围', '对页面带数值范围的字段输入边界值', '字段数值范围按页面定义生效。');
+    }
+    const actions = constrained.map((item) => `在[${item.name}]输入 ${fieldConstraint(item.field)} 的边界值`);
+    const expected = constrained.map((item) => `[${item.name}] 的 ${fieldConstraint(item.field)} 生效`);
+    return simple('表单数值范围', `${actions.join('；')}并查看校验提示`, `${expected.join('；')}。`);
+  }
+  if (coverageKey === 'boundary.empty_result') {
+    // ⚠ 查无匹配结果：断言的是「结果区为空」这一**未达成结果** ⇒ 结构推导（derived），
+    //   绝不可标成 observed（只读探索无法观测到空结果）。
+    const named = namedEvidenceFields(evidence)[0];
+    const area = resultAreaWord(evidence);
+    return simple(
+      '查询无匹配结果',
+      named
+        ? `在【${displayName(named.name)}】查询条件中录入系统中不存在的值，执行查询`
+        : '在页面已采集的查询条件中录入系统中不存在的值，执行查询',
+      `查询成功，${area}显示为空`,
+    );
+  }
+  if (coverageKey === 'boundary.reset_conditions') {
+    const labels = displayNames(family?.labels ?? []);
+    const target = labels.length > 0 ? `【${labels.join('】【')}】` : '页面已采集的查询条件';
+    const area = resultAreaWord(evidence);
+    return simple(
+      '查询条件重置',
+      `清空${target}后执行查询`,
+      `查询成功，${area}返回全量数据记录`,
+    );
+  }
+
   if (coverageKey === 'create.cancel' || coverageKey === 'update.cancel') {
     // ⚠ 批5（T5-05）：**动作类别**措辞（不指名任何具体控件）——
     //   「取消/关闭」在不同系统上的控件名千差万别，写死即系统指纹。
@@ -1032,7 +1175,8 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
   if (coverageKey.endsWith('.confirm') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) {
     // ⚠ 批5（T5-05）：删除入口名**只在证据里存在时**才写；否则用动作类别措辞
     //   （「触发删除操作」）—— ⛔ 不虚构控件名。
-    const trigger = deleteTriggerText(evidence, coverageKey);
+    // ⚠ 2026-11-13：删除类反向键已折叠进 `exception.confirm` 族 ⇒ 本分支仅作兜底。
+    const trigger = deleteTriggerText(evidence, coverageKey.startsWith('batch_delete') ? 'batch_delete' : 'delete');
     return simple(
       '删除确认提示',
       `${trigger}后查看系统弹出的删除确认弹窗与确认按钮，本次不执行确认`,
@@ -1040,7 +1184,8 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     );
   }
   if (coverageKey.endsWith('.cancel') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) {
-    const trigger = deleteTriggerText(evidence, coverageKey);
+    // ⚠ 2026-11-13：删除类反向键已折叠进 `exception.decline` 族 ⇒ 本分支仅作兜底。
+    const trigger = deleteTriggerText(evidence, coverageKey.startsWith('batch_delete') ? 'batch_delete' : 'delete');
     return simple(
       '删除取消',
       `${trigger}后在删除确认弹窗中走取消按钮，不执行删除`,
@@ -1113,12 +1258,19 @@ function resolveScenarioLevel(
   observed: boolean,
   evidence: FeatureEvidence | undefined,
   structure: StructuralEvidence,
+  relatedKeys: readonly string[] = [],
 ): ScenarioLevel {
   const manifest = evidence?.coverageManifest;
-  const explicitlyUncertain = [
+  // ⚠ 2026-11-13（反向场景独立成条）：**族成员键也要参与判定**。
+  //   上游清单里登记的是**折叠前的原始键**（`create.required.名称`），
+  //   而本包产出的是**族键**（`exception.required`）⇒ 只比对族键会漏掉
+  //   上游「显式待复核 / 已观测」的声明 ⇒ 语义漂移（把上游判定过的键重新放行）。
+  //   ⇒ 判定集合 = 族键 ∪ 族成员原始键。
+  const related = unique([coverageKey, ...relatedKeys]);
+  const explicitlyUncertain = related.some((key) => [
     ...(manifest?.needsReviewKeys ?? []),
     ...(manifest?.missingKeys ?? []),
-  ].includes(coverageKey);
+  ].includes(key));
   if (explicitlyUncertain) return 'needs_review';
 
   if (natureOfCoverageKey(coverageKey) === 'fact') {
@@ -1127,15 +1279,17 @@ function resolveScenarioLevel(
 
   // 「结果型」场景：只有**上游显式声明已观测**才算实测。
   // ⚠ 绝不把「字段存在 / 表单可达」当成「校验行为已观测」—— 那是把推导伪装成实测。
-  if ((manifest?.observedKeys ?? []).includes(coverageKey)) return 'observed';
+  if (related.some((key) => (manifest?.observedKeys ?? []).includes(key))) return 'observed';
   return supportsDerivedOutcome(coverageKey, structure) ? 'derived' : 'needs_review';
 }
 
 function draftFor(coverageKey: string, profile: FeatureProfile, evidence: FeatureEvidence | undefined, ctx: ActionScenarioContext, family?: CoverageKeyFamily): ScenarioDraft {
   const observed = isObserved(coverageKey, profile, evidence);
   const structure = extractStructuralEvidence(evidence);
-  const level = resolveScenarioLevel(coverageKey, observed, evidence, structure);
-  const dialogReview = (coverageKey === 'delete.confirm' || coverageKey === 'delete.cancel')
+  // ⚠ 2026-11-13：族成员原始键一并参与级别判定（见 resolveScenarioLevel 的说明）。
+  const relatedKeys = family?.members.map((member) => member.key) ?? [];
+  const level = resolveScenarioLevel(coverageKey, observed, evidence, structure, relatedKeys);
+  const dialogReview = (coverageKey === 'exception.confirm' || coverageKey === 'exception.decline')
     && (evidence?.containers ?? []).some((container) => container.kind === 'dialog')
     && level === 'needs_review';
   const updateEchoReview = coverageKey.startsWith('update.echo.')
@@ -1154,6 +1308,63 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
 }
 
 /**
+ * 族内成员蕴含的**动作类别**（按成员键的前缀段推导）。
+ *
+ * ⚠ 反向 / 边界族的族键**不再带动作前缀**（`exception.required` 而非 `create.required`），
+ *   ⇒ 渲染层需要从**族成员**还原「这是新增还是修改」才能给出正确措辞
+ *   （「数据未新增」vs「数据未修改」—— 断言对象不同，措辞不可混用）。
+ *
+ * ⚠ 判据是**键的结构形态**（成员键的第一段），零系统指纹（HARD RULE #0）。
+ *
+ * @param family 覆盖键族
+ * @param preferred 证据声明的动作类别（族内出现**多个**类别时用于消歧）
+ * @returns 动作类别；无法从成员还原时返回 undefined
+ */
+function actionKindOfFamily(
+  family: CoverageKeyFamily | undefined,
+  preferred?: ActionKind,
+): ActionKind | undefined {
+  const kinds: ActionKind[] = [];
+  for (const member of family?.members ?? []) {
+    const prefix = member.key.split('.')[0];
+    if (
+      (prefix === 'create' || prefix === 'update' || prefix === 'delete' || prefix === 'batch_delete')
+      && !kinds.includes(prefix)
+    ) {
+      kinds.push(prefix);
+    }
+  }
+  if (kinds.length === 0) return undefined;
+  // ⚠ 族内只应有一个动作类别（一个功能点 = 一个动作类别）。
+  //   出现多个（历史证据跨类别混合）⇒ 以证据声明的类别为准（仍取不到 ⇒ 取首个，确定性）。
+  if (kinds.length === 1) return kinds[0];
+  return preferred && kinds.includes(preferred) ? preferred : kinds[0];
+}
+
+/**
+ * 族内成员对应的**证据字段**（按成员携带的实体名匹配证据里的原始字段名）。
+ *
+ * ⚠ 成员标签是**原始名**（`流程名称:`）⇒ 与证据字段按原始名匹配（与覆盖键的匹配口径一致）。
+ *
+ * @param family 覆盖键族
+ * @param evidence 功能点证据
+ */
+function fieldsOfFamily(
+  family: CoverageKeyFamily | undefined,
+  evidence: FeatureEvidence | undefined,
+): { name: string; field: FeatureEvidence['fields'][number] }[] {
+  const fields = evidence?.fields ?? [];
+  const result: { name: string; field: FeatureEvidence['fields'][number] }[] = [];
+  for (const member of family?.members ?? []) {
+    if (!member.label) continue;
+    const field = fields.find((item) => item.name === member.label);
+    if (!field) continue;
+    result.push({ name: displayName(member.label), field });
+  }
+  return result;
+}
+
+/**
  * 该覆盖键命名的字段**是否真的被采集到**。
  *
  * ⚠ 批7（T7-03）：形如 `create.required.<字段名>` 的键，其字段名来自采集到的字段；
@@ -1161,6 +1372,10 @@ function draftFor(coverageKey: string, profile: FeatureProfile, evidence: Featur
  *   （宁可少覆盖，不可产出假内容 —— 与批3/批5 的「诚实降级」口径一致）。
  * ⚠ 证据里**一个具名字段都没有**时不做判定（无法判断 ≠ 不存在）⇒ 保留，
  *   由渲染层改用通用措辞（不写占位符）。
+ *
+ * ⚠ 2026-11-13（反向场景独立成条）：反向 / 边界键**折叠成族**后，族键本身不再带字段名
+ *   （`exception.required`）⇒ 本判据必须作用在**族成员**上 ——
+ *   否则「陈旧字段名」（`create.required.不存在`）会随族一起混进产物。
  */
 function keyNamesKnownField(coverageKey: string, evidence: FeatureEvidence | undefined): boolean {
   const fields = (evidence?.fields ?? []).filter((field) => field.name && field.name.trim().length > 0);
@@ -1194,26 +1409,50 @@ function buildScenarioDrafts(
   //   查询族（`query.fields` 独立查询组 / `list.query` 并入列表组的查询）不再 1 族 1 步，
   //   而是按证据可支持的业务动作展开成多步（随机取值 / 用已有数据反查 / 查不存在的数据 / 清空条件）。
   const drafts: ScenarioDraft[] = [];
+  // ⚠ 2026-11-13（反向场景独立成条）：**覆盖键去重** ——
+  //   反向查询变体的覆盖键已脱离查询族（`boundary.empty_result`），
+  //   若同一功能点的证据里同时存在 `query.field.*` 与 `list.query.field.*`
+  //   （历史遗留 / 跨轮证据残留），两个族会产出**同一个**反向覆盖键
+  //   ⇒ 重复覆盖键在质量门里是**阻断级**问题（coverageKey 重复）。
+  //   ⇒ 此处按**首次出现**保留（族顺序 = 覆盖键首次出现顺序 ⇒ 确定性）。
+  const emittedCoverageKeys = new Set<string>();
   for (const family of families) {
     // ⚠ 批7（T7-03）：覆盖键命名的字段**没被采集到** ⇒ 该键不进候选（不产出假内容）。
-    if (!keyNamesKnownField(family.familyKey, evidence)) continue;
-    const variants = isQueryFamily(family) ? queryFamilyVariants(family, evidence) : [];
+    //
+    // ⚠ 2026-11-13（反向场景独立成条）：**成员级**判据 ——
+    //   反向 / 边界族折叠后，族键不再带字段名（`exception.required`），
+    //   只看族键会放过「陈旧字段名」（`create.required.不存在`）⇒ 必须在**成员**上判定。
+    //   族内**全部**成员都指向未知字段 ⇒ 整个族不进候选（该族没有任何可断言的事实）。
+    const usableMembers = family.members.filter((member) => keyNamesKnownField(member.key, evidence));
+    if (usableMembers.length === 0 && family.members.length > 0) continue;
+    const scopedFamily: CoverageKeyFamily = usableMembers.length === family.members.length
+      ? family
+      : { ...family, members: usableMembers, labels: usableMembers.map((m) => m.label).filter(Boolean) };
+    const variants = isQueryFamily(scopedFamily) ? queryFamilyVariants(scopedFamily, evidence) : [];
     if (variants.length === 0) {
-      drafts.push(draftFor(family.familyKey, profile, evidence, ctx, family));
+      if (emittedCoverageKeys.has(scopedFamily.familyKey)) continue;
+      emittedCoverageKeys.add(scopedFamily.familyKey);
+      drafts.push(draftFor(scopedFamily.familyKey, profile, evidence, ctx, scopedFamily));
       continue;
     }
     // 变体的观测态随**族**判定：族已观测 ⇒ 由它展开出的变体已观测（族继承规则）。
-    const observed = isObserved(family.familyKey, profile, evidence);
+    const observed = isObserved(scopedFamily.familyKey, profile, evidence);
     const reason = observed
       ? ''
-      : reviewReason(evidence, `未观察到 ${family.familyKey} 所需的安全页面或设计证据`);
+      : reviewReason(evidence, `未观察到 ${scopedFamily.familyKey} 所需的安全页面或设计证据`);
     const structure = extractStructuralEvidence(evidence);
     for (const variant of variants) {
-      const variantKey = `${family.familyKey}.${variant.variantId}`;
       // ⚠ 变体键的级别**逐条判定**（不随族一刀切）：
       //   「查不存在的数据」断言的是**未达成的结果**（结果区为空）⇒ 由结构推导 ⇒ derived；
       //   其余变体断言的是「查询可执行」这一事实 ⇒ 随族保持 observed。
-      const level = resolveScenarioLevel(variantKey, observed, evidence, structure);
+      const variantKey = variant.coverageKey;
+      if (emittedCoverageKeys.has(variantKey)) continue;
+      emittedCoverageKeys.add(variantKey);
+      // ⚠ 2026-11-13：反向变体的覆盖键已脱离查询族（`boundary.empty_result`），
+      //   但上游清单登记的仍是**变体原始键**（`query.fields.absent`）⇒ 一并参与判定。
+      const level = resolveScenarioLevel(variantKey, observed, evidence, structure, [
+        `${scopedFamily.familyKey}.${variant.variantId}`,
+      ]);
       drafts.push({
         coverageKey: variantKey,
         scenarioName: variant.scenarioName,

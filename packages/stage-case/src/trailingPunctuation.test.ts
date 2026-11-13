@@ -19,6 +19,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { generateActionScenarios } from './actionScenarioEngine';
+import { normalizeCoverageKeyFamilies } from './coverageKeyFamily';
 import { stripTrailingPunctuation } from './companyStyle';
 import type { FeatureEvidence, FeatureProfile } from '@test-platform/contracts';
 
@@ -123,9 +124,19 @@ describe('D-06b 端到端：字段名带尾随冒号时，文案里不带', () =
       ev,
       { ...ctx, testPoint: '新增' },
     );
-    const required = candidates.find((c) => c.coverageKey.startsWith('create.required.'));
-    expect(required?.coverageKey).toBe('create.required.流程名称:');
+    const required = candidates.find((c) => c.coverageKey === 'exception.required');
+    // ⚠ 2026-11-13：反向场景独立成条后，必填分支折叠成**族键**（`exception.required`），
+    //   原始字段名（含尾随标点）保留在**族成员标签**里 ⇒ 匹配仍用原始名，展示仍归一。
+    expect(required?.coverageKey).toBe('exception.required');
     expect(required?.operation).toContain('【流程名称】');
     expect(required?.operation).not.toContain('流程名称:');
+  });
+
+  it('族成员标签保留**原始字段名**（含尾随标点）⇒ 匹配路径仍用原始名', () => {
+    // ⚠ 2026-11-13：覆盖键折叠成族键后，「用原始名与证据匹配」这条契约
+    //   落在**族成员标签**上（标签即原始名，未做展示归一）。
+    const families = normalizeCoverageKeyFamilies(['create.required.流程名称:']);
+    expect(families[0].familyKey).toBe('exception.required');
+    expect(families[0].labels).toEqual(['流程名称:']);
   });
 });

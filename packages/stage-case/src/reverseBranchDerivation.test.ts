@@ -43,7 +43,7 @@ const createProfile: FeatureProfile = {
 describe('T5-03：反向分支由结构推导放行（derived）', () => {
   it('有必填字段证据 ⇒ 产生「清空必填 → 校验提示」反向 Step，级别为 derived', () => {
     const candidates = generateActionScenarios(createProfile, createEvidence(), ctx);
-    const required = candidates.find((c) => c.coverageKey === 'create.required.名称');
+    const required = candidates.find((c) => c.coverageKey === 'exception.required');
 
     expect(required).toBeDefined();
     expect(required?.evidenceLevel).toBe('derived');
@@ -67,7 +67,7 @@ describe('T5-03：反向分支由结构推导放行（derived）', () => {
       coverageKeys: ['create.ready'],
     });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
-    expect(candidates.find((c) => c.coverageKey === 'create.required.名称')).toBeUndefined();
+    expect(candidates.find((c) => c.coverageKey === 'exception.required')).toBeUndefined();
     // 且不产生任何假的 observed 反向行
     expect(candidates.filter((c) => c.coverageKey.includes('required'))).toHaveLength(0);
   });
@@ -93,8 +93,8 @@ describe('T5-03：反向分支由结构推导放行（derived）', () => {
       evidence,
       ctx,
     );
-    expect(candidates.find((c) => c.coverageKey === 'delete.confirm')?.evidenceLevel).toBe('derived');
-    expect(candidates.find((c) => c.coverageKey === 'delete.cancel')?.evidenceLevel).toBe('derived');
+    expect(candidates.find((c) => c.coverageKey === 'exception.confirm')?.evidenceLevel).toBe('derived');
+    expect(candidates.find((c) => c.coverageKey === 'exception.decline')?.evidenceLevel).toBe('derived');
   });
 
   it('上游显式声明待复核的键不被放行（尊重上游判断）', () => {
@@ -108,17 +108,17 @@ describe('T5-03：反向分支由结构推导放行（derived）', () => {
       },
     });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
-    const required = candidates.find((c) => c.coverageKey === 'create.required.名称');
+    const required = candidates.find((c) => c.coverageKey === 'exception.required');
     expect(required?.evidenceLevel).toBe('needs_review');
     expect(required?.needsReview).toBe(true);
   });
 
   it('清单里 derived 键落在 missing（required 中尚未被 observed 覆盖），不进 observed', () => {
     const manifest = buildCoverageManifest(createProfile, createEvidence(), ctx);
-    expect(manifest.observedKeys).not.toContain('create.required.名称');
-    expect(manifest.needsReviewKeys).not.toContain('create.required.名称');
-    expect(manifest.missingKeys).toContain('create.required.名称');
-    expect(manifest.requiredKeys).toContain('create.required.名称');
+    expect(manifest.observedKeys).not.toContain('exception.required');
+    expect(manifest.needsReviewKeys).not.toContain('exception.required');
+    expect(manifest.missingKeys).toContain('exception.required');
+    expect(manifest.requiredKeys).toContain('exception.required');
   });
 });
 

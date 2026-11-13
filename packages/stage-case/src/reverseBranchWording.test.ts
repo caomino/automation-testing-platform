@@ -72,7 +72,7 @@ describe('T5-05：derived 行文案不含证据外的控件名', () => {
   it('证据里没有动作入口 ⇒ 不出现「点击【保存】按钮」这类虚构控件名', () => {
     const evidence = createEvidence({ actionEntries: [] });
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
-    const required = candidates.find((c) => c.coverageKey === 'create.required.名称');
+    const required = candidates.find((c) => c.coverageKey === 'exception.required');
     expect(required).toBeDefined();
     expect(required!.operation).not.toContain('【保存】');
     expect(required!.operation).not.toContain('按钮');
@@ -83,7 +83,7 @@ describe('T5-05：derived 行文案不含证据外的控件名', () => {
   it('证据里有动作入口 ⇒ 用证据里的真实入口名（不虚构、不替换）', () => {
     const evidence = createEvidence();
     const candidates = generateActionScenarios(createProfile, evidence, ctx);
-    const required = candidates.find((c) => c.coverageKey === 'create.required.名称');
+    const required = candidates.find((c) => c.coverageKey === 'exception.required');
     expect(required!.operation).toContain('【新增申请】');
     // ⛔ 不得凭空出现证据里没有的控件名
     expect(required!.operation).not.toContain('【保存】');
@@ -99,11 +99,11 @@ describe('T5-05：derived 行文案不含证据外的控件名', () => {
     }
     // 必填校验的预期必须点明「校验提示」与「提交未生效」两个可观察事实
     // （⚠ 断言**只针对必填校验分支**：批6 起 derived 行还有「放弃」分支，预期形态不同）
-    for (const candidate of derived.filter((c) => c.coverageKey.includes('required'))) {
+    for (const candidate of derived.filter((c) => c.coverageKey.includes('exception.required'))) {
       expect(candidate.expected).toContain('校验提示');
     }
     // 放弃分支的预期同样必须可判定：点明「数据未新增」这一可观察结果
-    for (const candidate of derived.filter((c) => c.coverageKey.endsWith('.cancel'))) {
+    for (const candidate of derived.filter((c) => c.coverageKey === 'exception.abandon')) {
       expect(candidate.expected).toContain('数据未新增');
     }
   });
@@ -129,7 +129,7 @@ describe('T5-05：derived 行文案不含证据外的控件名', () => {
       withEntry,
       ctx,
     );
-    const confirm = withEntryCandidates.find((c) => c.coverageKey === 'delete.confirm');
+    const confirm = withEntryCandidates.find((c) => c.coverageKey === 'exception.confirm');
     expect(confirm?.operation).toContain('【删除】');
 
     const withoutEntry = { ...withEntry, actionEntries: [] } as unknown as FeatureEvidence;
@@ -138,7 +138,7 @@ describe('T5-05：derived 行文案不含证据外的控件名', () => {
       withoutEntry,
       ctx,
     );
-    const confirm2 = withoutEntryCandidates.find((c) => c.coverageKey === 'delete.confirm');
+    const confirm2 = withoutEntryCandidates.find((c) => c.coverageKey === 'exception.confirm');
     expect(confirm2?.operation).not.toContain('【删除】');
     expect(confirm2?.operation).toContain('触发删除操作');
     // 预期结果仍须可判定

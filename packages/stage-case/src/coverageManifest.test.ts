@@ -148,7 +148,7 @@ describe('T5-02：覆盖维度判定不再恒为 not_applicable', () => {
     const profile = createProfile();
     const evidence = createEvidence();
     const manifest = buildCoverageManifest(profile, evidence, ctx);
-    const exceptionKeys = manifest.requiredKeys.filter((key) => key.startsWith('create.required'));
+    const exceptionKeys = manifest.requiredKeys.filter((key) => key.startsWith('exception.'));
     expect(exceptionKeys.length).toBeGreaterThan(0);
     // 逐字段必填键与族键必须落在**同一维度**（旧实现分裂在 exception / boundary 两处）
     const plan = planCoverage('create', evidence, manifest);

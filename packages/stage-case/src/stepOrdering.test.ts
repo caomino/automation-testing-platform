@@ -100,6 +100,6 @@ describe('T5-04：反向 · 异常永不打头', () => {
     // 必填校验先于格式校验（与证据声明顺序一致）；
     // ⚠ 批6（T6-01）：表单放弃分支（create.cancel）由**复核池**追加 ⇒ 排在同极性末尾，
     //   但**不打乱**既有两个反向键的相对顺序（稳定排序）。
-    expect(reverseKeys).toEqual(['create.required.名称', 'create.pattern.手机号', 'create.cancel']);
+    expect(reverseKeys).toEqual(['exception.required', 'boundary.format', 'exception.abandon']);
   });
 });

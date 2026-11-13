@@ -259,8 +259,8 @@ describe('批3 T3-04：落位对用例产出的影响（端到端）', () => {
     expect(queryRows.map((row) => row.coverageKeys?.[0])).toEqual([
       'query.fields.random',
       'query.fields.existing',
-      'query.fields.absent',
-      'query.fields.reset',
+      'boundary.empty_result',
+      'boundary.reset_conditions',
     ]);
     // 列表组只承载列表维度，**不重复**承载查询维度
     expect(listRows.some((row) => row.coverageKeys?.[0]?.startsWith('list.query.'))).toBe(false);
@@ -289,8 +289,8 @@ describe('批3 T3-04：落位对用例产出的影响（端到端）', () => {
       'list.display',
       'list.query.random',
       'list.query.existing',
-      'list.query.absent',
-      'list.query.reset',
+      'boundary.empty_result',
+      'boundary.reset_conditions',
     ]);
     // 显式落账：绝不静默丢弃
     const result = output.featureResults?.find((item) => item.featureId === 'ROOM_02');
@@ -313,7 +313,7 @@ describe('批3 T3-04：落位对用例产出的影响（端到端）', () => {
     const output = await run(input);
     const rows = output.caseRows.flat().filter((row) => row.featureId === 'ROOM_02');
     const randomRow = rows.find((row) => row.coverageKeys?.[0] === 'list.query.random');
-    const absentRow = rows.find((row) => row.coverageKeys?.[0] === 'list.query.absent');
+    const absentRow = rows.find((row) => row.coverageKeys?.[0] === 'boundary.empty_result');
 
     expect(randomRow?.operation).toContain('【院区】');
     expect(randomRow?.operation).toContain('【名称】');

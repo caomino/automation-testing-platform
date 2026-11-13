@@ -87,10 +87,10 @@ describe('覆盖键族归一：族键折叠', () => {
       'query.field.字段乙',
       'create.required.字段丙',
     ]);
-    // 非查询族的键不受影响
+    // 非查询族的键不受影响（必填键折叠进反向 · 异常族）
     expect(families.map((family) => family.familyKey)).toEqual([
       'query.fields',
-      'create.required.字段丙',
+      'exception.required',
     ]);
     const queryFamily = findCoverageKeyFamily(families, 'query.fields');
     expect(queryFamily?.labels).toEqual(['字段甲', '字段乙']);

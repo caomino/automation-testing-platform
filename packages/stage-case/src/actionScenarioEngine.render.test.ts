@@ -86,9 +86,11 @@ describe('覆盖键不得出现空后缀（无名字段不参与键生成）', (
     //   本例证据只有一个无选项的文本字段、无列表数据 ⇒ 只展开出
     //   「查不存在的数据」「清空条件」两个变体（诚实降级，不臆造随机取值/已有数据变体）。
     const keys = candidates.map((c) => c.coverageKey);
-    expect(keys.every((key) => key.startsWith('query.fields.'))).toBe(true);
-    expect(keys).toContain('query.fields.absent');
-    expect(keys).toContain('query.fields.reset');
+    // ⚠ 2026-11-13（反向场景独立成条）：正向变体留在**查询族**，
+    //   反向变体（查无匹配 / 清空条件）归入**边界族** ⇒ 反向覆盖可被独立统计。
+    expect(keys).toContain('boundary.empty_result');
+    expect(keys).toContain('boundary.reset_conditions');
+    expect(keys.every((key) => key.startsWith('query.fields.') || key.startsWith('boundary.'))).toBe(true);
     // 空后缀键仍然不得出现
     expect(keys.every((k) => !k.endsWith('.'))).toBe(true);
   });

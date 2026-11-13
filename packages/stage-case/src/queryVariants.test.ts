@@ -81,8 +81,8 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     expect(keys).toEqual([
       'query.fields.random',
       'query.fields.existing',
-      'query.fields.absent',
-      'query.fields.reset',
+      'boundary.empty_result',
+      'boundary.reset_conditions',
     ]);
     // 步号连续
     expect(candidates.map((c) => c.step)).toEqual(['Step1', 'Step2', 'Step3', 'Step4']);
@@ -98,8 +98,8 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     const keys = generateActionScenarios(queryProfile, evidence, ctx).map((c) => c.coverageKey);
     expect(keys).not.toContain('query.fields.random');
     expect(keys).toContain('query.fields.existing');
-    expect(keys).toContain('query.fields.absent');
-    expect(keys).toContain('query.fields.reset');
+    expect(keys).toContain('boundary.empty_result');
+    expect(keys).toContain('boundary.reset_conditions');
   });
 
   it('无列表数据 ⇒ 不生成「用已有数据反查」变体', () => {
@@ -112,8 +112,8 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     const keys = generateActionScenarios(queryProfile, evidence, ctx).map((c) => c.coverageKey);
     expect(keys).not.toContain('query.fields.existing');
     expect(keys).toContain('query.fields.random');
-    expect(keys).toContain('query.fields.absent');
-    expect(keys).toContain('query.fields.reset');
+    expect(keys).toContain('boundary.empty_result');
+    expect(keys).toContain('boundary.reset_conditions');
   });
 
   it('只读字段不可录入 ⇒ 不生成「查不存在的数据 / 用已有数据反查」变体', () => {
@@ -127,10 +127,10 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     });
 
     const keys = generateActionScenarios(queryProfile, evidence, ctx).map((c) => c.coverageKey);
-    expect(keys).not.toContain('query.fields.absent');
+    expect(keys).not.toContain('boundary.empty_result');
     expect(keys).not.toContain('query.fields.existing');
     // 清空条件只要求有具名字段 ⇒ 仍成立
-    expect(keys).toContain('query.fields.reset');
+    expect(keys).toContain('boundary.reset_conditions');
   });
 
   it('变体文案使用证据里的真实字段名（⛔ 不硬编码控件名）', () => {
@@ -142,8 +142,8 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
 
     const candidates = generateActionScenarios(queryProfile, evidence, ctx);
     const random = candidates.find((c) => c.coverageKey === 'query.fields.random');
-    const absent = candidates.find((c) => c.coverageKey === 'query.fields.absent');
-    const reset = candidates.find((c) => c.coverageKey === 'query.fields.reset');
+    const absent = candidates.find((c) => c.coverageKey === 'boundary.empty_result');
+    const reset = candidates.find((c) => c.coverageKey === 'boundary.reset_conditions');
 
     expect(random?.operation).toContain('【所属单位】');
     expect(random?.operation).toContain('【业务名称】');
@@ -163,8 +163,8 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
 
     expect(expectedOf('query.fields.random')).toBe('查询成功，列表显示匹配的数据');
     expect(expectedOf('query.fields.existing')).toBe('查询成功，列表显示匹配的数据');
-    expect(expectedOf('query.fields.absent')).toBe('查询成功，列表显示为空');
-    expect(expectedOf('query.fields.reset')).toBe('查询成功，列表返回全量数据记录');
+    expect(expectedOf('boundary.empty_result')).toBe('查询成功，列表显示为空');
+    expect(expectedOf('boundary.reset_conditions')).toBe('查询成功，列表返回全量数据记录');
     // 不得出现公司明令禁止的空泛表达
     for (const candidate of candidates) {
       expect(candidate.expected).not.toMatch(/功能正常|结果正确|系统正常/);
@@ -180,7 +180,7 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     });
 
     const candidates = generateActionScenarios(queryProfile, evidence, ctx);
-    const absent = candidates.find((c) => c.coverageKey === 'query.fields.absent');
+    const absent = candidates.find((c) => c.coverageKey === 'boundary.empty_result');
     expect(absent?.expected).toBe('查询成功，结果区显示为空');
   });
 
@@ -197,8 +197,8 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     expect(keys).toContain('list.display');
     expect(keys).toContain('list.query.random');
     expect(keys).toContain('list.query.existing');
-    expect(keys).toContain('list.query.absent');
-    expect(keys).toContain('list.query.reset');
+    expect(keys).toContain('boundary.empty_result');
+    expect(keys).toContain('boundary.reset_conditions');
     expect(candidates.find((c) => c.coverageKey === 'list.query.random')?.scenarioName).toContain('列表内查询');
   });
 
@@ -226,6 +226,10 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
 
     const manifest = buildCoverageManifest(queryProfile, evidence, ctx);
     expect(manifest.requiredKeys).not.toContain('query.fields');
-    expect(manifest.requiredKeys.every((key) => key.startsWith('query.fields.'))).toBe(true);
+    // ⚠ 2026-11-13（反向场景独立成条）：正向变体在查询族，反向变体在边界族
+    //   ⇒ 变体键**不会**被折回父族，但也不再寄生在父族名下。
+    expect(manifest.requiredKeys).toContain('boundary.empty_result');
+    expect(manifest.requiredKeys).toContain('boundary.reset_conditions');
+    expect(manifest.requiredKeys.every((key) => key.startsWith('query.fields.') || key.startsWith('boundary.'))).toBe(true);
   });
 });
