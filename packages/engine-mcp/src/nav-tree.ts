@@ -327,13 +327,36 @@ export function extractPageActions(
   return out;
 }
 
+/** selector → 稳定短 hash（FNV-1a，36 进制）。用于让 id 反映 selector 的**全量**内容。 */
+function selectorHash(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 /** ActionSpec → ModuleNode（action 子节点）。@T2 透传动作语义到 ModuleNode，避免下游重新猜测。
  *
  * ⚠ id 唯一性：用 **selector** 而非 label 参与 id —— 同页可能有多个同名按钮（不同工具栏），
  *   仅用 label 会造成 id 冲突（下游按 id 增删节点 → 误删）。
+ *
+ * ⭐⭐ 2026-11-13 真机根因修复：**不能只取 selector 的前 40 字符**。
+ *   OA「我的流程」操作列两个按钮：
+ *     `table#bootstrap-table>tbody>tr:nth-of-type(1)>td:nth-of-type(10)>a:nth-of-type(1)` → 跟踪
+ *     `table#bootstrap-table>tbody>tr:nth-of-type(1)>td:nth-of-type(10)>a:nth-of-type(2)` → 撤回
+ *   转义后长 81 字符，差异 `(1)`/`(2)` 全在 40 字符之后 ⇒ 旧实现给两者生成**同一个 id**
+ *   ⇒ `stage-explore/menuFusion` 的 P7「按 id 去重」保留先出现的「跟踪」、丢掉「撤回」
+ *   ⇒ 采集脚本明明采到了 4 个按钮，树上只剩 3 个。
+ *   修法：头部保留可读性 + **全量 selector 的稳定 hash** ⇒ 任意位置的差异都体现在 id 里。
+ *   判据与系统无关（任何 DOM 结构都可能产出长且仅尾部不同的 selector）。
  */
 export function actionToModule(spec: ActionSpec, parentId: string, subsystemId: string, depth: number): ModuleNode {
-  const idSuffix = spec.selector ? spec.selector.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) : spec.label;
+  const rawSel = spec.selector ? spec.selector.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+  const idSuffix = rawSel
+    ? `${rawSel.slice(0, 24)}_${selectorHash(spec.selector ?? '')}`
+    : spec.label;
   return {
     id: `act_${parentId}_${idSuffix}`,
     label: spec.label,

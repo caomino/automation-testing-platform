@@ -807,13 +807,15 @@ describe('page-probe：默认激活的顶级父菜单不得缺失（2026-10-28 �
 
 /**
  * 2026-11-12 用户裁定：「我要真实的按钮，不要写死的」。
- *
- * 反转 2026-10-29 的旧口径：那时为了让列表页「有个列表功能点」，
- * 在采集脚本里凭空 unshift 一条 {text:'列表', tag:'table'} —— 但表格是
- * 页面结构，不是可点击按钮 ⇒ 模块树上出现页面里根本不存在的按钮名。
- * 现改为：只采真实控件；任何表格形态（含空表）都不得产出虚拟「列表」。
+/**
+ * 2026-11-13 用户口径（反转 2026-11-12「删除列表」版）：
+ *  ① 「只要有列表功能就要有列表」⇒ 页面存在可见数据表格（有列头 th 或数据行）
+ *     ⇒ 产出且仅产出一个「列表」功能点；空表（查询无结果）也算列表页。
+ *  ② 「查询和重置属于列表范畴，不单独罗列」⇒ 只过滤**列表页查询工具栏**里的
+ *     query/reset（浏览器端纯结构标记 + Node 侧唯一真源 actionKind），
+ *     表格行内按钮（撤回/跟踪）与业务按钮（如「重置密码」）一概保留。
  */
-describe('page-probe：列表页不再凭空产出「列表」功能点（真实按钮回归锁）', () => {
+describe('page-probe：列表功能点 + 查询/重置归入列表（2026-11-13 用户口径）', () => {
   /** 列表页：有表头 + 数据行（截图里「项目总览」「固资明细」的形态） */
   const LIST_PAGE = `
   <!doctype html><html><body>
@@ -864,45 +866,87 @@ describe('page-probe：列表页不再凭空产出「列表」功能点（真实
   </body></html>`;
 
   const texts = (out: Array<{ text: string }>) => out.map((x) => x.text);
+  type Raw = { text: string; selector: string; tag: string; href: string; listToolbar?: boolean };
 
-  it('列表页（有数据表格）只产出真实按钮，不再凭空插入「列表」', () => {
-    const out = runScript<Array<{ text: string; selector: string; tag: string }>>(
-      getActionExtractScript(),
-      LIST_PAGE,
-    );
-    expect(texts(out)).not.toContain('列表');
-    expect(out.every((x) => x.tag !== 'table')).toBe(true);
-    // 真实工具栏按钮仍按原文采到，不被词表改名。
-    expect(texts(out)).toContain('查询');
-    expect(texts(out)).toContain('重置');
+  it('列表页产出且仅产出一个「列表」功能点（selector 指向表格容器）', () => {
+    const out = runScript<Raw[]>(getActionExtractScript(), LIST_PAGE);
+    expect(texts(out).filter((x) => x === '列表')).toHaveLength(1);
+    const listNode = out.find((x) => x.text === '列表')!;
+    expect(listNode.tag).toBe('table');
+    expect(listNode.selector).toBeTruthy();
   });
 
-  it('表格工具栏的「列」按钮保留原文，不再被改名为「列表」', () => {
-    const out = runScript<Array<{ text: string; tag: string }>>(getActionExtractScript(), LIST_PAGE);
-    expect(out.every((x) => x.text !== '列表')).toBe(true);
+  it('查询工具栏里的「查询」「重置」归入「列表」，不单独罗列（零文案清单）', () => {
+    const raw = runScript<Raw[]>(getActionExtractScript(), LIST_PAGE);
+    expect(raw.find((x) => x.text === '查询')?.listToolbar).toBe(true);
+    expect(raw.find((x) => x.text === '重置')?.listToolbar).toBe(true);
+    const labels = rawActionsToSpecs(raw).map((s) => s.label);
+    expect(labels).toContain('列表');
+    expect(labels).not.toContain('查询');
+    expect(labels).not.toContain('重置');
   });
 
-  it('表单页（无表格）不产出「列表」', () => {
-    const out = runScript<Array<{ text: string }>>(getActionExtractScript(), FORM_PAGE);
-    expect(texts(out)).not.toContain('列表');
+  it('表格行内业务按钮（撤回/跟踪）不归入列表，必须保留', () => {
+    const html = `
+    <!doctype html><html><body>
+      <main style="position:absolute;left:220px;top:0;width:1000px;height:800px;">
+        <table id="grid" style="position:absolute;left:240px;top:80px;width:900px;height:300px;">
+          <thead><tr><th>编号</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td><a href="javascript:void(0)" onclick="x()">跟踪</a><a href="javascript:void(0)" onclick="y()">撤回</a></td></tr>
+            <tr><td>2</td><td><a href="javascript:void(0)" onclick="x()">跟踪</a><a href="javascript:void(0)" onclick="y()">撤回</a></td></tr>
+          </tbody>
+        </table>
+      </main>
+    </body></html>`;
+    const raw = runScript<Raw[]>(getActionExtractScript(), html);
+    expect(raw.filter((x) => x.text === '撤回').every((x) => x.listToolbar === false)).toBe(true);
+    const labels = rawActionsToSpecs(raw).map((s) => s.label);
+    expect(labels).toContain('列表');
+    expect(labels).toContain('撤回');
+    expect(labels).toContain('跟踪');
   });
 
-  it('「列选择器面板」（ul[role=menu] 平铺列名）**不**产出「列表」', () => {
-    // 面板是 ul[role=menu] > li[role=menuitem]，**不是 table** ⇒ 判据天然不命中
-    const out = runScript<Array<{ text: string }>>(getActionExtractScript(), HEADER_ONLY_TABLE);
-    expect(texts(out)).not.toContain('列表');
-    // 且面板里的列名本身也不该被当成按钮/功能点
-    expect(texts(out)).not.toContain('编号');
-    expect(texts(out)).not.toContain('名称');
+  it('表单页（无表格）不产出「列表」，且提交按钮原样保留', () => {
+    const raw = runScript<Raw[]>(getActionExtractScript(), FORM_PAGE);
+    expect(texts(raw)).not.toContain('列表');
+    expect(rawActionsToSpecs(raw).map((s) => s.label)).toContain('提交');
   });
 
-  it('空表（查询无结果）也不产出虚拟「列表」', () => {
-    const out = runScript<Array<{ text: string; tag: string }>>(getActionExtractScript(), EMPTY_TABLE);
-    expect(texts(out)).not.toContain('列表');
-    expect(out.every((x) => x.tag !== 'table')).toBe(true);
+  it('「列选择器面板」（ul[role=menu] 平铺列名）不是数据表，不产出「列表」', () => {
+    const raw = runScript<Raw[]>(getActionExtractScript(), HEADER_ONLY_TABLE);
+    expect(texts(raw)).not.toContain('列表');
+    // 面板里的列名本身也不该被当成按钮/功能点
+    expect(texts(raw)).not.toContain('编号');
+    expect(texts(raw)).not.toContain('名称');
+    // 无数据表 ⇒ 查询按钮不带工具栏标记 ⇒ 不会被归入列表
+    expect(rawActionsToSpecs(raw).map((s) => s.label)).toContain('查询');
   });
 
-  it('词表仍可把「列表」识别为 list 语义（仅分类，不用于生成节点）', () => {
+  it('空表（查询无结果但有列头）仍是列表页，产出「列表」', () => {
+    const raw = runScript<Raw[]>(getActionExtractScript(), EMPTY_TABLE);
+    expect(texts(raw).filter((x) => x === '列表')).toHaveLength(1);
+  });
+
+  it('业务按钮「重置密码」不在查询工具栏时保留（证明不是字面词清单）', () => {
+    const html = `
+    <!doctype html><html><body>
+      <main style="position:absolute;left:220px;top:0;width:1000px;height:800px;">
+        <table id="grid" style="position:absolute;left:240px;top:80px;width:900px;height:300px;">
+          <thead><tr><th>编号</th></tr></thead>
+          <tbody><tr><td>1</td></tr><tr><td>2</td></tr></tbody>
+        </table>
+        <button style="position:absolute;left:240px;top:500px;width:100px;height:30px;">重置密码</button>
+      </main>
+    </body></html>`;
+    const raw = runScript<Raw[]>(getActionExtractScript(), html);
+    expect(raw.find((x) => x.text === '重置密码')?.listToolbar).toBe(false);
+    const labels = rawActionsToSpecs(raw).map((s) => s.label);
+    expect(labels).toContain('重置密码');
+    expect(labels).toContain('列表');
+  });
+
+  it('词表把「列表」识别为 list 语义', () => {
     expect(classifyActionType('列表')).toEqual({ kind: 'list', label: '列表' });
   });
 });

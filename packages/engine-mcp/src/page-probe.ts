@@ -25,6 +25,8 @@ export interface RawAction {
   selector: string;
   tag: string;
   href: string;
+  /** 是否位于「列表页查询工具栏」（浏览器端纯结构判定，Node 侧据此收拢 query/reset） */
+  listToolbar?: boolean;
 }
 
 /**
@@ -738,11 +740,44 @@ function __tpExtractActions(excludeGlobalNav, doc, viewControlSource) {
       if (!htx || htx.length > 24) continue;
       if (headerTexts.indexOf(htx) < 0) headerTexts.push(htx);
     }
-    // ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
-    //   原先这里检测「页面有数据表格」并凭空插入一个名为「列表」的功能点，
-    //   但表格是**页面结构**，不是可点击按钮 ⇒ 树上出现页面里不存在的按钮名，
-    //   且 selector 指向 table ⇒ 用例阶段点不到。现只采真实控件；
-    //   「列表」信息由页面属性 / 证据侧承载，不再冒充 action 节点。
+    // ⭐ 2026-11-13 用户裁定「只要有列表功能就要有列表」：
+    //   页面存在**可见数据表格**（tbody 有数据行）⇒ 该页具备「列表」功能，
+    //   必须产出且仅产出一个名为「列表」的功能点（selector 指向表格容器）。
+    //   与 2026-11-12 删除版的区别：判据是**实采到的表格结构**，不是凭空标签；
+    //   同时圈出「列表页查询工具栏」，供 Node 侧按 actionKind 把 查询/重置
+    //   归入「列表」而不单独罗列（结构判定在此，语义判定在唯一真源）。
+    const visibleDataTables = [];
+    for (const tb of D.querySelectorAll('table')) {
+      const r = tb.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      const st = DV.getComputedStyle ? DV.getComputedStyle(tb) : window.getComputedStyle(tb);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      // 标准 HTML 语义：有列头（th / role=columnheader）⇒ 数据表；
+      // 或有 ≥2 个数据行 ⇒ 列表。空表（查询无结果）**仍是列表页**，只要有表头就成立。
+      const hasHeader = tb.querySelectorAll('th, [role="columnheader"]').length > 0;
+      const hasRows = tb.querySelectorAll('tbody tr').length >= 2;
+      if (!hasHeader && !hasRows) continue;
+      visibleDataTables.push({ el: tb, rect: r });
+    }
+    const hasVisibleDataTable = visibleDataTables.length > 0;
+    /**
+     * 「列表页查询工具栏」判定（**纯结构 + 几何，零文案 / 零类名 / 零系统名**）：
+     *   ① 页面必须有可见数据表格（否则谈不上「列表范畴」）；
+     *   ② 元素不在表格内 —— 表格行内按钮（撤回/跟踪…）是业务动作，必须保留；
+     *   ③ 元素位于标准 HTML 查询表单 form 内，或位于表格**上方且水平对齐**的工具条内。
+     *   ⚠ 这里只打标记，**不判断文字是不是「查询/重置」**：
+     *     动作语义由 Node 侧唯一真源 classifyActionType 给出，避免第二套词表。
+     */
+    const inListToolbar = (el, r) => {
+      if (!hasVisibleDataTable || !el.closest) return false;
+      if (el.closest('table, thead, tbody, tfoot')) return false;
+      if (el.closest('form')) return true;
+      for (const t of visibleDataTables) {
+        if (r.bottom <= t.rect.top + 8 &&
+            r.left >= t.rect.left - 40 && r.right <= t.rect.right + 40) return true;
+      }
+      return false;
+    };
     /**
      * **纯图标按钮**判定：元素自身没有直接文字节点，名称只能来自 title/aria-label。
      * （页面上只显示一个图标，文字藏在属性里 ⇒ 那是「工具构件」而非「文字命令」。）
@@ -1095,12 +1130,23 @@ function __tpExtractActions(excludeGlobalNav, doc, viewControlSource) {
         seen.add(rowKey);
       }
       seen.add(key);
-      out.push({ text: text, selector: uniqueSel, tag: tag, href: tag === 'a' ? (h.getAttribute('href') || '') : '' });
+      out.push({
+        text: text, selector: uniqueSel, tag: tag,
+        href: tag === 'a' ? (h.getAttribute('href') || '') : '',
+        listToolbar: inListToolbar(h, rect),
+      });
     }
 
-    // ⛔ 2026-11-12 用户裁定「我要真实的按钮，不要写死的」：
-    //   原先有表格就 unshift 一条 {text:'列表', tag:'table'} 冒充功能点，
-    //   页面上并没有这个按钮。现已整段删除；return 之前只保留真实采集结果。
+    // ⭐ 2026-11-13：有可见数据表格 ⇒ 产出且仅产出一个「列表」功能点。
+    if (hasVisibleDataTable) {
+      const t = visibleDataTables[0].el;
+      const listSel = t.id
+        ? '#' + t.id
+        : (t.getAttribute('data-testid')
+          ? "[data-testid='" + t.getAttribute('data-testid') + "']"
+          : 'table');
+      out.unshift({ text: '列表', selector: listSel, tag: 'table', href: '', listToolbar: false });
+    }
     return out;
   } catch (e) {
     return [];
@@ -1223,6 +1269,11 @@ export function rawActionsToSpecs(raw: RawAction[], pageUrl?: string): ActionSpe
     const text = (r.text || '').trim();
     if (!text) continue;
     const { kind } = classifyActionType(text);
+    // ⭐ 2026-11-13 用户裁定「查询和重置属于列表范畴，不单独罗列」：
+    //   只过滤**列表页查询工具栏**里的 query/reset（浏览器端纯结构标记），
+    //   语义来自唯一真源 classifyActionType ⇒ 零文案清单、零系统特征。
+    //   表格行内按钮、业务按钮（如「重置密码」若不在查询工具栏）一概保留。
+    if (r.listToolbar && (kind === 'query' || kind === 'reset')) continue;
     const key = `${kind}:${text}`;
     if (seen.has(key)) continue;
     seen.add(key);

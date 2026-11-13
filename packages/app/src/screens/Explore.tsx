@@ -525,18 +525,11 @@ export function Explore() {
     toast(`已生成 ${rowCount} 行功能表，请到「功能点」页查看`);
   };
 
-  /** 快捷添加功能（按钮级预设）：作为当前选中节点的子节点 */
-  const handleAddActionPreset = async (label: string) => {
-    if (!selectedModuleId) {
-      toast("请先在左侧模块树选中一个节点（功能将挂在其下）");
-      return;
-    }
-    const node: ModuleNodeView = { id: `act-${Date.now()}-${label}`, name: label, type: "action" };
-    exploreAddModule(selectedModuleId, node);
-    toast(`已添加功能：${label}`);
-    await saveModuleTreeToBackend();
-  };
-
+  /** 快捷功能(按钮级) 预设已删除（2026-11-13 用户要求清掉写死的 CRUD 模板）。
+   *  ⛔ 原实现把「新增/修改/列表/删除/查询/导出」六个固定词做成按钮，
+   *    点一下就往树里插入同名词节点 ⇒ 与「探索产出页面真实按钮」直接冲突。
+   *    人工补录请走「+ 功能」（自由输入真实控件名）或「👆 人工补充」录制。
+   */
   const handleDeleteSelected = async () => {
     const idsToDelete = treeChecked.length > 0 ? treeChecked : (selectedModuleId ? [selectedModuleId] : []);
     if (idsToDelete.length === 0) {
@@ -890,14 +883,6 @@ export function Explore() {
             <Button size="sm" variant="pri" onClick={handleGenerateFeature}>
               🌳 生成功能表
             </Button>
-          </div>
-          <div className="row" style={{ marginTop: 8, flexWrap: "wrap", gap: 6 }}>
-            <span style={{ fontSize: 12, color: "var(--mut)" }}>快捷功能(按钮级)：</span>
-            {["新增", "修改", "列表", "删除", "查询", "导出"].map((label) => (
-              <Button key={label} size="sm" onClick={() => handleAddActionPreset(label)}>
-                {label}
-              </Button>
-            ))}
           </div>
           <div className="row">
             <Button

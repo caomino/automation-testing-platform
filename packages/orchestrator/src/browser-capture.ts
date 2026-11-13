@@ -41,7 +41,8 @@ export class BrowserCaptureService {
       engineType: 'direct',
       headless: false,
       manualTakeover: true,
-      viewport: { width: 1366, height: 768 },
+      // 2026-11-13：不再写死 1366×768 —— 可见浏览器窗口最大化、视口跟随窗口实际尺寸，
+      // 与探索链路同口径（窄视口会把列表最右侧的操作按钮挤出视口导致漏采）。
       timeoutMs: 60000,
     };
 

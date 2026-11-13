@@ -500,6 +500,24 @@ export class PlaywrightEngine implements CaptureEngine {
     this.clickOnLivePage = config.clickOnLivePage === true;
   }
 
+  /**
+   * 解析浏览器视口（2026-11-13 用户要求「探索打开浏览器时要铺满整个窗口」）。
+   *
+   * 优先级：① 显式配置 viewport 原样使用；② 可见浏览器 ⇒ `null`
+   * （Playwright 语义：不覆盖视口，视口 = 窗口实际尺寸），配合 launch 的
+   * `--start-maximized` 即铺满屏幕；③ 无头模式没有可最大化的窗口，
+   * 沿用既有尺寸，避免改动无头测试基线。
+   *
+   * ⛔ 为什么不能写死 1366×768：真机 OA 列表页「操作」列在最右，
+   * 窄视口下最右侧按钮（如「撤回」）被挤到横向滚动区之外，
+   * `page-probe` 的「横向完全出界 ⇒ 不可见」判据会把它剔除 ⇒ 功能点漏采。
+   * 判据是通用的（任何系统、任何宽表格都成立），不是针对某个系统的补丁。
+   */
+  private resolveViewport(): { width: number; height: number } | null {
+    if (this.config.viewport) return this.config.viewport;
+    return this.config.headless ? { width: 1366, height: 768 } : null;
+  }
+
   async launch(): Promise<void> {
     this.navigationPath = [];
     const cdpUrl = this.config.cdpUrl || process.env.TEST_PLATFORM_CDP_URL;
@@ -515,17 +533,20 @@ export class PlaywrightEngine implements CaptureEngine {
         args: [
           '--ignore-certificate-errors',
           '--ignore-ssl-errors',
+          // 可见浏览器窗口最大化；视口由 resolveViewport() 的 null 跟随窗口实际尺寸。
+          // CDP 连接模式下窗口由对方进程控制，这里的 args 不生效（launch 分支才走到）。
+          ...(this.config.headless ? [] : ['--start-maximized']),
           ...(this.config.manualTakeover ? ['--remote-debugging-port=0'] : []),
         ],
       });
     }
 
     const contextOptions: {
-      viewport: { width: number; height: number };
+      viewport: { width: number; height: number } | null;
       ignoreHTTPSErrors: boolean;
       storageState?: PlaywrightStorageState | string;
     } = {
-      viewport: this.config.viewport ?? { width: 1366, height: 768 },
+      viewport: this.resolveViewport(),
       ignoreHTTPSErrors: true,
     };
 
@@ -612,7 +633,8 @@ export class PlaywrightEngine implements CaptureEngine {
       }).filter(([key]) => key),
     )).catch(() => ({} as Record<string, string>));
     const context = await this.browser.newContext({
-      viewport: this.config.viewport ?? { width: 1366, height: 768 },
+      // 沙箱副本与主 context 同口径：铺满窗口，避免窄视口下横向按钮被判为不可见。
+      viewport: this.resolveViewport(),
       ignoreHTTPSErrors: true,
       storageState,
     });

@@ -9,6 +9,7 @@ import {
   dedupModuleTree,
   extractPageActions,
   aiFallback,
+  actionToModule,
   type RawNavItem,
   type PageControl,
 } from '../nav-tree.js';
@@ -138,5 +139,42 @@ describe('aiFallback', () => {
     const ai: AIClient = { complete: async () => ({ text: '我无法识别' }) };
     const tree = await aiFallback(ai, ctx);
     expect(tree).toBeNull();
+  });
+});
+
+/**
+ * 2026-11-13 真机回归锁：长 selector 仅在**尾部**不同的两个行内操作按钮
+ * （真实 OA「我的流程」的「跟踪」/「撤回」）必须生成不同 id。
+ * 旧实现 slice(0,40) 让两者 id 相同 ⇒ menuFusion 的 P7「按 id 去重」把「撤回」丢掉
+ * ⇒ 采集脚本采到 4 个按钮，树上只剩 3 个。
+ */
+describe('actionToModule id 唯一性（长 selector 尾部差异）', () => {
+  const selA = 'table#bootstrap-table>tbody>tr:nth-of-type(1)>td:nth-of-type(10)>a:nth-of-type(1)';
+  const selB = 'table#bootstrap-table>tbody>tr:nth-of-type(1)>td:nth-of-type(10)>a:nth-of-type(2)';
+
+  it('前 40 字符相同、仅尾部不同 ⇒ id 不同（撤回不被去重吞掉）', () => {
+    expect(selA.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)).toBe(
+      selB.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40),
+    ); // 先坐实旧实现确实会碰撞
+    const a = actionToModule(
+      { label: '跟踪', kind: 'other' as const, selector: selA, text: '跟踪' },
+      'p1', 'sys1', 2,
+    );
+    const b = actionToModule(
+      { label: '撤回', kind: 'other' as const, selector: selB, text: '撤回' },
+      'p1', 'sys1', 2,
+    );
+    expect(a.id).not.toBe(b.id);
+    expect(new Set([a.id, b.id]).size).toBe(2);
+    expect(a.actionText).toBe('跟踪');
+    expect(b.actionText).toBe('撤回');
+  });
+
+  it('同一 selector 生成的 id 稳定可重复', () => {
+    const mk = () => actionToModule(
+      { label: '跟踪', kind: 'other' as const, selector: selA, text: '跟踪' },
+      'p1', 'sys1', 2,
+    );
+    expect(mk().id).toBe(mk().id);
   });
 });
