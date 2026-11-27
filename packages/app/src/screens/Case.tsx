@@ -1,15 +1,31 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useRef, useEffect, type ChangeEvent } from "react";
 import { Button, Card, Modal, Tag, Toggle, ConfirmDialog, SearchableSelect } from "../components";
 import { useApp } from "../context";
 import { useModalManager } from "../hooks/useModalManager";
 import { buildCaseInput } from "../services/pipeline";
 import { resolveScreenshotRows } from "../services/caseScreenshot";
+import { tryParseBaseFromId } from "../services/abbr";
 import { DEFAULT_CONCLUSION_RULE } from "../services/caseDelivery";
+import { diffMetaPatch } from "../services/caseMetaPatch";
 import { aggregateBlockingReasons, summarizeBlockingReasons } from "./blockingSummary";
 import { summarizeUncoveredFeatures, summarizeUncoveredText } from "./uncoveredFeatures";
-import type { CaseGroupView, CaseStepView } from "../context";
+import { summarizeCoverageDecisions, formatCoverageCategoryLine } from "./coverageVisibility";
+import type { CaseGroupView, CaseStepView, MetaHeader } from "../context";
 
-const COL_WIDTHS = [9, 22, 5, 22, 22, 6, 6, 4, 4];
+// ⭐ 2026-11-17：末三列 + 操作列原先只有 6/6/4/4%，在屏④实际内容区宽度下
+//   中文表头必然换行并与「操作」列的 +/× 按钮重叠（真机截图可见）。
+//   ⇒ 表格给固定最小宽度、外层横向滚动，列宽按内容重分配（合计 100%）。
+const COL_WIDTHS = [11, 18, 6, 20, 20, 8, 8, 5, 4];
+const CASE_TABLE_MIN_WIDTH = 1080;
+
+/**
+ * meta 在线编辑的块级身份。
+ * ⛔ 屏④ 现在一个页面块一张 meta 表（真机实测同屏 8 张），若所有块共用同一个
+ *    `editingCell` 判断，点任一格会同时插入 8 个 autoFocus 输入框，互相抢焦点
+ *    ⇒ 立刻触发 blur ⇒ 编辑态瞬间被清空（点击看似「点了没反应」）。
+ *    用 groupId 承载块标识，只有被点中的那一块进入编辑态。
+ */
+const metaEditKey = (blockKey: string): string => `meta::${blockKey}`;
 
 function coverageId(featureId: string | undefined, coverageKey: string): string {
   return `${featureId ?? ''}:${coverageKey}`;
@@ -67,6 +83,7 @@ export function Case() {
     caseStepUpdate,
     caseGroupUpdate,
     caseUpdateMeta,
+    caseImportWorkbook,
     caseSetSelection,
     caseToggleAi,
     readOnlyClickPolicy,
@@ -77,6 +94,8 @@ export function Case() {
   } = useApp();
 
   const { openModal, closeModal, isModalOpen } = useModalManager();
+  /** 屏④「导入 Excel」的隐藏文件选择器（按钮只负责触发 click）。 */
+  const importFileRef = useRef<HTMLInputElement>(null);
   const [confirmDelete, setConfirmDelete] = useState<{
     open: boolean;
     groupId: string;
@@ -90,9 +109,24 @@ export function Case() {
   } | null>(null);
   const [cellValue, setCellValue] = useState("");
   const [metaForm, setMetaForm] = useState(metaHeader);
+  /**
+   * ⛔ 2026-11-14 真机补齐三按钮时发现的缺陷：metaForm 原先用 useState(metaHeader)
+   *    初始化后从不回同步 ⇒ 切换系统 / 导入 Excel / 在线编辑 meta 之后，点
+   *    「应用配置到 Excel」会把上一个系统的旧值（含空值）写回当前系统，属数据污染。
+   *    metaHeader 变化即重置表单；弹窗打开期间 metaHeader 不变，不会打断用户编辑。
+   */
+  useEffect(() => { setMetaForm(metaHeader); setTouchedMetaFields(new Set()); }, [metaHeader]);
+  /** 用户在配置弹窗里亲手编辑过的字段：只有这些字段允许被清空（PRD §6.3）。 */
+  const [touchedMetaFields, setTouchedMetaFields] = useState<ReadonlySet<string>>(new Set());
+  const editMetaField = (field: keyof MetaHeader, value: string) => {
+    setMetaForm((prev) => ({ ...prev, [field]: value }));
+    setTouchedMetaFields((prev) => new Set(prev).add(field));
+  };
   const [showGenHistory, setShowGenHistory] = useState(false);
   /** ⛔ 2026-11-06：失败明细默认折叠（展开态），避免首屏被逐条红字占满。 */
   const [showBlockingDetail, setShowBlockingDetail] = useState(false);
+  // ⚠️ AC-49：族内明细默认折叠（每族只显示前 3 条），避免展开后仍是 N 条红字平铺。
+  const [expandedBlockingGroups, setExpandedBlockingGroups] = useState<string[]>([]);
   const [moduleSearchQuery, setModuleSearchQuery] = useState("");
 
   // batchId -> 生成批次元数据（spec §6.5 / §17.7：每组用例可追溯来源）
@@ -277,15 +311,42 @@ export function Case() {
     return map;
   }, [caseGroups]);
 
+  /**
+   * 屏④ 每个页面块自己的 meta 头（金标准：一块一份，不是全表一份）。
+   *
+   * ⭐ 主规格 §5.3 / §6：
+   *   「测试点标识」= 该块 featureId 去掉 `_NN` 的 **3 段 base**；
+   *   「测试点」  = **页面名**（moduleName），不是按钮名；
+   *   其余人员/时间/规则/预置条件是全局配置，仍取 metaHeader。
+   *
+   * 这两项由功能点表结构推导 ⇒ 在表里只读展示；可编辑的全局字段走 caseUpdateMeta。
+   * 这样「每块显示自己的 meta」与「在线编辑只改全局配置」互不污染。
+   */
+  const blockMetaOf = (moduleName: string, groups: CaseGroupView[]): MetaHeader => {
+    const base = groups
+      .flatMap((g) => [g.featureId, ...g.steps.map((s) => s.featureId)])
+      .map((id) => tryParseBaseFromId(String(id ?? "")))
+      .find((b): b is string => Boolean(b));
+    return {
+      ...metaHeader,
+      testPointId: base ?? metaHeader.testPointId,
+      testPoint: moduleName || metaHeader.testPoint,
+    };
+  };
+
   const filteredModules = useMemo(() => {
     const modules = Array.from(groupedByModule.keys());
     if (caseSelectedModules.length === 0) return modules;
     return modules.filter((m) => caseSelectedModules.includes(m));
   }, [groupedByModule, caseSelectedModules]);
-  const requiredCoverageKeys = useMemo(() => new Set([
-    ...Object.values(featureEvidence).flatMap((evidence: any) => (evidence?.coverageManifest?.requiredKeys ?? evidence?.coverageKeys ?? []).map((key: string) => coverageId(evidence?.featureId || '', key))),
-    ...caseGroups.flatMap((group) => (group.coverageKeys ?? []).map((key) => coverageId(groupFeatureId(group), key))),
-  ]), [caseGroups, featureEvidence]);
+  // ⭐ 2026-11-17：**分子分母同源**。旧实现把 `featureEvidence.requiredKeys` 塞进分母，
+  //   真机实测其中 837 个是**未折叠的逐列** `list.column.*` 计划键，而分子只统计
+  //   折叠后的族键 ⇒ 屏④ 显示「覆盖 73/890」，看似覆盖率仅 8%，实为口径错配，
+  //   且它根本不是 PRD 的 G-1 功能点覆盖率（G-1 由生成批次记录独立追溯）。
+  //   ⇒ 分母只取**当前产物自身**的覆盖键；计划缺口由「未产出用例」独立呈现。
+  const requiredCoverageKeys = useMemo(() => new Set(
+    caseGroups.flatMap((group) => (group.coverageKeys ?? []).map((key) => coverageId(groupFeatureId(group), key))),
+  ), [caseGroups]);
   const observedCoverageKeys = useMemo(() => new Set(
     caseGroups
       .filter((group) => !group.needsReview && group.evidenceLevel === 'observed')
@@ -302,18 +363,24 @@ export function Case() {
     () => summarizeUncoveredFeatures(caseGenerations, { currentFeatureIds }),
     [caseGenerations, currentFeatureIds],
   );
+  // ⭐ 2026-11-27「五类决策可见性」：把后端已落库的 coverageDecisions + reasons 汇总成
+  //   「为什么某类没覆盖」的可审核信息。零改生成逻辑、零伪造场景（PRD O-9）。
+  const coverageDecisionSummary = useMemo(
+    () => summarizeCoverageDecisions(caseGenerations, { currentFeatureIds }),
+    [caseGenerations, currentFeatureIds],
+  );
   const blockingMessages = useMemo(() => [
     ...caseQualityGateIssues.filter((issue) => issue.blocking).map((issue) => issue.message),
     ...Object.values(featureEvidence).flatMap((evidence: any) => (evidence?.coverageManifest?.missingKeys ?? []).map((key: string) => `${evidence?.featureId} 缺少已观测覆盖：${key}`)),
     ...localCaseBlockingMessages(caseGroups),
-    // ⛔ 2026-11-06 真机取证修正：**二次探索没采到证据、因而根本没生成用例**的功能点，
-    //   在 caseGroups 里没有对应分组 ⇒ 旧实现完全不出现在屏④ ⇒ 用户看不到「哪些功能点没生成、为什么」。
-    //   （真机事故：OA 90 个 needs_review 功能点中，只有已生成的部分能被看到。）
-    //   正解：把这类功能点按其 reviewReason 纳入失败面板，与已生成但需复核的分开归类。
-    ...Object.values(featureEvidence)
-      .filter((evidence: any) => evidence?.needsReview && !caseGroups.some((g) => g.featureId === evidence.featureId))
-      .map((evidence: any) => `${evidence.featureId ?? 'unknown'} 未生成用例：${evidence.reviewReason ?? '证据不足'}`),
-  ].filter((message, index, all) => all.indexOf(message) === index), [caseGroups, caseQualityGateIssues, featureEvidence]);
+    // ⛔ 2026-11-15 真机取证修正（PRD FR-15.8「阻塞问题列表改读**落库**的 featureResults，
+    //   不从内存临时状态拼装」）：
+    //   旧实现从**内存 featureEvidence** 挑 needsReview 项 ⇒ 把「屏②落库的**旧代证据**」
+    //   与本批结果混在一起累计 ⇒ 屏上两个数字互相矛盾（真机：落库明细 34 / 内存 90），
+    //   用户看到的报错既不可信也不可行动。
+    //   正解：改读**落库的批次明细**（`uncoveredSummary.items` = 最新批次、当前代口径）。
+    ...uncoveredSummary.items.map((item) => item),
+  ].filter((message, index, all) => all.indexOf(message) === index), [caseGroups, caseQualityGateIssues, uncoveredSummary]);
   // ⛔ 2026-11-06：失败明细按**原因归类聚合**，避免 90 条红字平铺刷屏（真机事故）。
   const blockingReasonGroups = useMemo(() => aggregateBlockingReasons(blockingMessages), [blockingMessages]);
   const isExecutable = caseGroups.length > 0 && needsReviewCount < caseGroups.length && blockingMessages.length === 0;
@@ -328,6 +395,12 @@ export function Case() {
     const { groupId, stepId, field } = editingCell;
     if (stepId) {
       caseStepUpdate(groupId, stepId, { [field]: cellValue } as Partial<CaseStepView>);
+    } else if (groupId.startsWith("meta::")) {
+      // ⛔ 真机验收修复（2026-11-14）：meta 单元格此前走 caseGroupUpdate("meta", …)，
+      //    而不存在 id 为 "meta" 的用例分组 ⇒ 编辑既不生效也不落库。
+      //    正解：写全局 meta 配置（caseUpdateMeta 会同步 saveMetaConfig）。
+      //    块标识只用于「哪一块进入编辑态」，不用于「存到哪一块」——人员/时间等是全局配置。
+      caseUpdateMeta({ [field]: cellValue } as Partial<MetaHeader>);
     } else {
       caseGroupUpdate(groupId, { [field]: cellValue } as Partial<CaseGroupView>);
     }
@@ -335,9 +408,12 @@ export function Case() {
     setCellValue("");
   };
 
+  /** PRD §6.3：写入 Excel 顶部可编辑行；空值不得覆盖已有值（除非用户在弹窗里亲手清空）。 */
   const handleSaveMeta = () => {
-    caseUpdateMeta(metaForm);
-    toast("配置已同步");
+    const patch = diffMetaPatch(metaHeader, metaForm, touchedMetaFields);
+    const count = Object.keys(patch).length;
+    if (count > 0) caseUpdateMeta(patch);
+    toast(count > 0 ? `配置已同步（${count} 个字段）` : "配置无变更");
     closeModal();
   };
 
@@ -348,9 +424,9 @@ export function Case() {
   };
 
   const handleExportXls = async () => {
-    // ⛔ 2026-11-10：对齐公司金标准 —— 导出件改为 .xls，且**每个用例块一个 sheet**
-    //   （meta 头 10 标签 → 八列表头 → 数据区 → 末尾 2 行截图位）。
-    //   旧实现是 CSV 全局拍平：无 meta 头、多块混一个文件、截图位只追加 1 次到末尾。
+    // ⛔ 2026-11-14：导出件改为金标准四级结构 —— 一张工作表内连续放多个页面块，
+    //   每块 9 行 meta + 八列表头 + 用例组（列 0/1 按组合并）+ 1 行截图位，块间不空行。
+    //   工作表分组键取功能点表列 5「子模块」（空则回退列 4/3），⛔ 不写死系统名。
     // ⚠ 导出模块**动态载入**：xlsx（SheetJS）体积大且不可摇树，
     //   静态引入会把首屏包体从 560KB 抬到 916KB ⇒ 只在用户真的点导出时才加载该 chunk。
     if (caseGroups.length === 0) {
@@ -358,13 +434,64 @@ export function Case() {
       return;
     }
     const { buildExportSheets, exportCaseXls } = await import("../services/caseXlsExport");
-    const sheets = buildExportSheets(caseGroups, metaHeader, currentCaseWorkbook);
+    const sheets = buildExportSheets(caseGroups, metaHeader, currentCaseWorkbook, featureRows);
     if (sheets.length === 0) {
       toast("暂无可导出的测试用例");
       return;
     }
     const fileName = exportCaseXls(sheets);
     toast(`已导出 ${fileName}`);
+  };
+
+  /** 屏④「导入 Excel」：解析 → 明确列出不兼容块 → 整体替换当前产物并落库。 */
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = ""; // 允许连续导入同一个文件
+    if (!file) return;
+    try {
+      const { parseCaseFile } = await import("../services/caseXlsImport");
+      const { sheets, failures } = await parseCaseFile(file);
+      if (sheets.length === 0) {
+        toast(`导入失败：${failures[0]?.reason ?? "未识别到用例块"}`);
+        return;
+      }
+      await caseImportWorkbook(sheets);
+      const warning = failures.length > 0 ? `，另有 ${failures.length} 块不兼容（${failures[0].reason}）` : "";
+      toast(`已导入 ${sheets.length} 张工作表 / ${sheets.reduce((n, s) => n + s.rows.length, 0)} 行${warning}`);
+    } catch (error) {
+      toast(`导入失败：${error instanceof Error ? error.message : "文件无法解析"}`);
+    }
+  };
+
+  /** 屏④「📋 复制到 Excel」：HTML + TSV 双格式，权限受限时降级纯 TSV。 */
+  const handleCopyToExcel = async () => {
+    if (caseGroups.length === 0) {
+      toast("暂无可复制的测试用例");
+      return;
+    }
+    const { buildExportSheets } = await import("../services/caseXlsExport");
+    const { copyCaseToExcel } = await import("../services/caseClipboard");
+    const sheets = buildExportSheets(caseGroups, metaHeader, currentCaseWorkbook, featureRows);
+    const result = await copyCaseToExcel(sheets);
+    if (result === "full") toast("已复制到 Excel（HTML + TSV，保留合并与列结构）");
+    else if (result === "tsv") toast("剪贴板不支持富文本，已降级为 TSV（列结构保留）");
+    else toast("复制失败：剪贴板 API 不可用，请先手动导出 Excel");
+  };
+
+  /**
+   * 屏④ 顶部「应用配置到 Excel」：把配置面板当前值写入顶部可编辑行。
+   * ⛔ 不传 touched ⇒ 顶部快捷入口默认是「只补非空值」，绝不用表单空值抹掉已有 meta
+   *    （PRD §6.3「空值不得覆盖已有值」）；需要清空请走 ⚙ 配置弹窗。
+   */
+  const handleApplyMetaToExcel = () => {
+    const patch = diffMetaPatch(metaHeader, metaForm);
+    const count = Object.keys(patch).length;
+    if (count === 0) {
+      toast("配置已是最新，无需写入（空值不覆盖已有值）");
+      return;
+    }
+    caseUpdateMeta(patch);
+    toast(`已写入 Excel 顶部行：${count} 个字段`);
   };
 
   const handleAddStep = (groupId: string, afterStepId?: string) => {
@@ -399,7 +526,8 @@ export function Case() {
     setConfirmDelete(null);
   };
 
-  const renderMetaTable = () => {
+  const renderMetaTable = (blockMeta: MetaHeader, blockKey: string) => {
+    const editKey = metaEditKey(blockKey);
     const tdStyle = (bold = false, center = true) => ({
       border: "1px solid #000",
       padding: "4px",
@@ -426,62 +554,58 @@ export function Case() {
         <tbody>
           <tr>
             <td style={labelStyle}>系统名称</td>
-            <td colSpan={2} style={span2Style} onClick={() => startEditCell("meta", undefined, "system", metaHeader.system)}>
-              {editingCell?.field === "system" ? (
+            <td colSpan={2} style={span2Style} onClick={() => startEditCell(editKey, undefined, "system", blockMeta.system)}>
+              {editingCell?.groupId === editKey && editingCell?.field === "system" ? (
                 <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.system || ""}
+              ) : blockMeta.system || ""}
             </td>
             <td style={labelStyle}>测试点标识</td>
-            <td colSpan={4} style={span4Style} onClick={() => startEditCell("meta", undefined, "testPointId", metaHeader.testPointId)}>
-              {editingCell?.field === "testPointId" ? (
-                <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.testPointId || ""}
+            <td colSpan={4} style={{ ...span4Style, cursor: "default" }} title="由该块功能点标识推导（3 段 base），不在此编辑">
+              {blockMeta.testPointId || ""}
             </td>
           </tr>
           <tr>
             <td style={labelStyle}>测试点</td>
-            <td colSpan={7} style={span7Style} onClick={() => startEditCell("meta", undefined, "testPoint", metaHeader.testPoint)}>
-              {editingCell?.field === "testPoint" ? (
-                <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.testPoint || ""}
+            <td colSpan={7} style={{ ...span7Style, cursor: "default" }} title="该块页面名，由功能点表列 7 推导，不在此编辑">
+              {blockMeta.testPoint || ""}
             </td>
           </tr>
           <tr>
             <td style={labelStyle}>测试人员</td>
-            <td colSpan={7} style={span7Style} onClick={() => startEditCell("meta", undefined, "testers", metaHeader.testers)}>
-              {editingCell?.field === "testers" ? (
+            <td colSpan={7} style={span7Style} onClick={() => startEditCell(editKey, undefined, "testers", blockMeta.testers)}>
+              {editingCell?.groupId === editKey && editingCell?.field === "testers" ? (
                 <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.testers || ""}
+              ) : blockMeta.testers || ""}
             </td>
           </tr>
           <tr>
             <td style={labelStyle}>委托单位人员</td>
-            <td colSpan={7} style={span7Style} onClick={() => startEditCell("meta", undefined, "clientStaff", metaHeader.clientStaff)}>
-              {editingCell?.field === "clientStaff" ? (
+            <td colSpan={7} style={span7Style} onClick={() => startEditCell(editKey, undefined, "clientStaff", blockMeta.clientStaff)}>
+              {editingCell?.groupId === editKey && editingCell?.field === "clientStaff" ? (
                 <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.clientStaff || ""}
+              ) : blockMeta.clientStaff || ""}
             </td>
           </tr>
           <tr>
             <td style={labelStyle}>开发单位人员</td>
-            <td colSpan={7} style={span7Style} onClick={() => startEditCell("meta", undefined, "developerStaff", metaHeader.developerStaff)}>
-              {editingCell?.field === "developerStaff" ? (
+            <td colSpan={7} style={span7Style} onClick={() => startEditCell(editKey, undefined, "developerStaff", blockMeta.developerStaff)}>
+              {editingCell?.groupId === editKey && editingCell?.field === "developerStaff" ? (
                 <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.developerStaff || ""}
+              ) : blockMeta.developerStaff || ""}
             </td>
           </tr>
           <tr>
             <td style={span2LabelStyle}>初次测试时间</td>
-            <td colSpan={2} style={span2Style} onClick={() => startEditCell("meta", undefined, "firstTestDate", metaHeader.firstTestDate)}>
-              {editingCell?.field === "firstTestDate" ? (
+            <td colSpan={2} style={span2Style} onClick={() => startEditCell(editKey, undefined, "firstTestDate", blockMeta.firstTestDate)}>
+              {editingCell?.groupId === editKey && editingCell?.field === "firstTestDate" ? (
                 <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.firstTestDate || ""}
+              ) : blockMeta.firstTestDate || ""}
             </td>
             <td style={span4LabelStyle}>回归测试时间</td>
-            <td colSpan={4} style={span4Style} onClick={() => startEditCell("meta", undefined, "regressionDate", metaHeader.regressionDate)}>
-              {editingCell?.field === "regressionDate" ? (
+            <td colSpan={4} style={span4Style} onClick={() => startEditCell(editKey, undefined, "regressionDate", blockMeta.regressionDate)}>
+              {editingCell?.groupId === editKey && editingCell?.field === "regressionDate" ? (
                 <input className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus />
-              ) : metaHeader.regressionDate || ""}
+              ) : blockMeta.regressionDate || ""}
             </td>
           </tr>
           <tr>
@@ -492,10 +616,10 @@ export function Case() {
           </tr>
           <tr>
             <td style={labelStyle}>预置条件</td>
-            <td colSpan={7} style={span7Style} onClick={() => startEditCell("meta", undefined, "precondition", metaHeader.precondition)}>
-              {editingCell?.field === "precondition" ? (
+            <td colSpan={7} style={span7Style} onClick={() => startEditCell(editKey, undefined, "precondition", blockMeta.precondition)}>
+              {editingCell?.groupId === editKey && editingCell?.field === "precondition" ? (
                 <textarea className="cell-edit" value={cellValue} onChange={(e) => setCellValue(e.target.value)} onBlur={commitEditCell} autoFocus rows={2} style={{ width: "100%", minHeight: 40 }} />
-              ) : metaHeader.precondition || ""}
+              ) : blockMeta.precondition || ""}
             </td>
           </tr>
         </tbody>
@@ -521,7 +645,8 @@ export function Case() {
     });
 
     return (
-      <table className="w-full" style={{ borderCollapse: "collapse", tableLayout: "fixed" }}>
+      <div style={{ overflowX: "auto" }}>
+      <table className="w-full" style={{ borderCollapse: "collapse", tableLayout: "fixed", minWidth: CASE_TABLE_MIN_WIDTH }}>
         <thead>
           <tr>
             <th style={thStyle(COL_WIDTHS[0])}>用例编号</th>
@@ -638,11 +763,9 @@ export function Case() {
               </td>
             </tr>
           )}
-          {/* ⛔ 2026-11-10：对齐公司金标准 —— **每个用例块（sheet）末尾各有一行**截图占位
-              （金标准实测：每块末尾 2 行「软件截图 / [请在此处粘贴截图]」，测试人员在此贴图）。
-              旧实现是**全局硬编码同一句**（判据是 caseGroups 非空）⇒ 各块显示的截图位内容完全一样，
-              且从不反映后端已按块写好的 screenshotRef ⇒ 与金标准、与导出件都不一致。
-              现在占位内容取自**该块**的 screenshotRef（批4-02 已透传），缺省时用金标准默认文案。 */}
+          {/* ⛔ 2026-11-14 按金标准原件实解析校准：58 块里 57 块只有 **1 行**「软件截图」，
+              仅 Sheet1 首块是 2 行 ⇒ 新件统一 1 行，旧库已存在的多行原样保留（不截断不补齐）。
+              占位内容取自**该块**的 screenshotRef，与导出件共用同一个 resolveScreenshotRows。 */}
           {groups.length > 0 && (
             <tr>
               <td colSpan={9} style={{ border: "1px solid #000", padding: "16px 8px", textAlign: "left", color: "var(--mut, #888)", fontSize: 13 }}>
@@ -659,6 +782,7 @@ export function Case() {
           )}
         </tbody>
       </table>
+      </div>
     );
   };
 
@@ -671,11 +795,18 @@ export function Case() {
         </div>
         <div className="row">
           <Button variant="pri" onClick={() => openModal('config')}>⚙ 配置</Button>
-          <Button onClick={() => openModal('selectModule')}>📋 选择模块（已选 {caseSelectedModules.length}）</Button>
+          <Button
+            onClick={() => openModal('selectModule')}
+            disabled={featureRows.length === 0}
+            title={featureRows.length === 0 ? "请先在屏③ 功能点审核生成并确认功能点表" : "选择要生成用例的模块"}
+          >
+            📋 选择模块（已选 {caseSelectedModules.length}）
+          </Button>
           <Button
             variant="pri"
-            disabled={pipelineLoading}
+            disabled={pipelineLoading || caseSelectedModules.length === 0}
             onClick={handleGenerateSelected}
+            title="至少选中 1 个模块才能生成"
           >
             {pipelineLoading ? "⏳ 生成中..." : "生成选中"}
           </Button>
@@ -707,7 +838,38 @@ export function Case() {
           </Button>
           <Toggle on={caseAiOn} onChange={(v) => caseToggleAi(v)} label="AI 辅助" />
           <Toggle on={readOnlyClickPolicy === 'allow_all'} onChange={(v) => setReadOnlyClickPolicy(v ? 'allow_all' : 'strict')} label="只读点击：放行" />
-          <Button onClick={handleExportXls}>导出 XLS</Button>
+          <Button
+            onClick={() => importFileRef.current?.click()}
+            disabled={pipelineLoading}
+            title="导入金标准结构的 .xls/.xlsx；兼容双布局 meta、R0、判定规则跨行、1/2 行截图位、已填交付值、重复编号"
+          >
+            导入 Excel
+          </Button>
+          <Button
+            onClick={handleExportXls}
+            disabled={caseGroups.length === 0}
+            title={caseGroups.length === 0 ? "无当前有效用例，不能导出" : "按金标准四级结构导出（每块自带 meta 头）"}
+          >
+            导出 Excel
+          </Button>
+          <Button
+            onClick={handleCopyToExcel}
+            disabled={caseGroups.length === 0}
+            title={caseGroups.length === 0 ? "表格未渲染，不能复制" : "写 HTML + TSV 双格式；粘贴保留列结构与合并单元格"}
+          >
+            📋 复制到 Excel
+          </Button>
+          <Button onClick={handleApplyMetaToExcel} title="把当前配置写入 Excel 顶部可编辑行（空值不覆盖已有值）">
+            应用配置到 Excel
+          </Button>
+          <input
+            ref={importFileRef}
+            type="file"
+            accept=".xls,.xlsx"
+            style={{ display: "none" }}
+            onChange={handleImportFile}
+            data-testid="case-import-file"
+          />
         </div>
       </div>
 
@@ -749,7 +911,11 @@ export function Case() {
         <span style={{ fontSize: 13, color: "var(--mut)" }}>
           用例列表（{caseGroups.length} 个用例分组 · {caseGroups.reduce((sum, g) => sum + g.steps.length, 0)} 个步骤）
         </span>
-        {requiredCoverageKeys.size > 0 && <Tag tone="info">覆盖 {observedCoverageKeys.size}/{requiredCoverageKeys.size}</Tag>}
+        {requiredCoverageKeys.size > 0 && (
+          <span title={`覆盖键维度（与产物同源口径，非 G-1 功能点覆盖率）\n批次: ${caseGroups.find((group) => group.batchId)?.batchId ?? '当前批次'}\n系统: ${metaHeader.system || '当前系统'}`}>
+            <Tag tone="info">覆盖键 {observedCoverageKeys.size}/{requiredCoverageKeys.size}</Tag>
+          </span>
+        )}
         {needsReviewCount > 0 && <Tag tone="warn">待复核 {needsReviewCount}</Tag>}
         {uncoveredSummary.count > 0 && <Tag tone="warn">未产出用例 {uncoveredSummary.count}</Tag>}
         <span style={{ marginLeft: "auto" }} />
@@ -813,6 +979,33 @@ export function Case() {
         </div>
       )}
 
+      {/* ⭐ 2026-11-27：五类覆盖决策的一行摘要 —— 让「为什么某类没覆盖」在首屏可见、
+          可点开批次记录查看逐类依据。仅呈现后端已落库的决策，零伪造。 */}
+      {coverageDecisionSummary.hasNonCovered && caseGenerations.length > 0 && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: "8px 12px",
+            borderRadius: 8,
+            border: "1px solid var(--bd, #eee)",
+            background: "var(--card, rgba(0,0,0,0.02))",
+            color: "var(--mut, #64748b)",
+            fontSize: 12,
+            lineHeight: 1.7,
+          }}
+        >
+          <span style={{ fontWeight: 500 }}>五类覆盖决策：</span>
+          {coverageDecisionSummary.categories.map((category) => formatCoverageCategoryLine(category)).join("　|　")}
+          <button
+            type="button"
+            onClick={() => setShowGenHistory(true)}
+            style={{ background: "none", border: "none", padding: "0 0 0 8px", cursor: "pointer", color: "var(--pri, #2563eb)", fontSize: 12 }}
+          >
+            查看依据
+          </button>
+        </div>
+      )}
+
       {showGenHistory && caseGenerations.length > 0 && (
         <Card title="生成批次记录（每组用例可追溯其生成来源）" style={{ marginBottom: 16 }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
@@ -837,6 +1030,30 @@ export function Case() {
               ))}
             </tbody>
           </table>
+          {/* ⭐ 2026-11-27：五类覆盖决策可见性 —— 展示每类 covered/not_applicable/needs_review 的
+              功能点数，以及非 covered 的具体依据（后端已落库，前端此前未消费）。
+              依据按类别聚合去重；纯呈现，不改生成逻辑、不伪造场景（PRD O-9）。 */}
+          {coverageDecisionSummary.featureCount > 0 && (
+            <details style={{ marginTop: 12, fontSize: 12, color: "var(--mut, #64748b)" }}>
+              <summary style={{ cursor: "pointer", fontWeight: 600, color: "var(--pri, #2563eb)" }}>
+                五类覆盖决策与依据（{coverageDecisionSummary.featureCount} 个功能点）
+              </summary>
+              <div style={{ paddingTop: 8, lineHeight: 1.8 }}>
+                {coverageDecisionSummary.categories.map((category) => (
+                  <div key={category.category} style={{ marginBottom: 6 }}>
+                    <div style={{ fontWeight: 500 }}>{formatCoverageCategoryLine(category)}</div>
+                    {category.basis.length > 0 && (
+                      <div style={{ paddingLeft: 12, color: "var(--mut, #64748b)" }}>
+                        {category.basis.map((basis, index) => (
+                          <div key={`${category.category}-${index}`}>{basis}</div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
         </Card>
       )}
 
@@ -868,37 +1085,63 @@ export function Case() {
               textAlign: "left",
             }}
           >
-            {showBlockingDetail ? '▾' : '▸'} {summarizeBlockingReasons(blockingReasonGroups)}
+            {showBlockingDetail ? '▾' : '▸'} {summarizeBlockingReasons(blockingReasonGroups, uncoveredSummary.count)}
           </button>
           {showBlockingDetail && (
             <div style={{ marginTop: 8, color: "var(--dng, #b91c1c)", lineHeight: 1.7 }}>
-              {blockingReasonGroups.map((group) => (
-                <div key={group.key} style={{ marginBottom: 6 }}>
-                  <div style={{ fontWeight: 500 }}>
-                    · {group.title}（{group.count}）
-                  </div>
-                  {group.items.map((item, index) => (
-                    <div key={`${group.key}-${index}`} style={{ paddingLeft: 12, color: "var(--mut, #64748b)" }}>
-                      {item}
+              {blockingReasonGroups.map((group) => {
+                // ⚠️ AC-49：「同类原因聚合展开」⇒ 族内明细默认也只显示前 3 条，
+                //   否则展开后仍是 N 条平铺（真机：90 条红字把用例表挤到屏幕下方）。
+                const expanded = expandedBlockingGroups.includes(group.key);
+                const visible = expanded ? group.items : group.items.slice(0, 3);
+                const rest = group.items.length - visible.length;
+                return (
+                  <div key={group.key} style={{ marginBottom: 6 }}>
+                    <div style={{ fontWeight: 500 }}>
+                      · {group.title}（{group.count}）
                     </div>
-                  ))}
-                </div>
-              ))}
+                    {visible.map((item, index) => (
+                      <div key={`${group.key}-${index}`} style={{ paddingLeft: 12, color: "var(--mut, #64748b)" }}>
+                        {item}
+                      </div>
+                    ))}
+                    {rest > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedBlockingGroups((prev) => (
+                          prev.includes(group.key)
+                            ? prev.filter((key) => key !== group.key)
+                            : [...prev, group.key]
+                        ))}
+                        style={{
+                          background: 'none', border: 'none', padding: 0, marginLeft: 12,
+                          cursor: 'pointer', color: '#b45309', fontSize: 12, textAlign: 'left',
+                        }}
+                      >
+                        {expanded ? '收起该类明细' : `…还有 ${rest} 条，点击展开`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
       )}
 
-      {filteredModules.map((moduleName) => (
-        <Card key={moduleName} title={`模块: ${moduleName}`} style={{ marginBottom: 16 }}>
-          {renderMetaTable()}
-          {renderDataTable(groupedByModule.get(moduleName) || [])}
-        </Card>
-      ))}
+      {filteredModules.map((moduleName) => {
+        const blockGroups = groupedByModule.get(moduleName) || [];
+        return (
+          <Card key={moduleName} title={`模块: ${moduleName}`} style={{ marginBottom: 16 }}>
+            {renderMetaTable(blockMetaOf(moduleName, blockGroups), moduleName)}
+            {renderDataTable(blockGroups)}
+          </Card>
+        );
+      })}
 
       {filteredModules.length === 0 && caseGroups.length > 0 && (
         <Card title="测试用例" style={{ marginBottom: 16 }}>
-          {renderMetaTable()}
+          {renderMetaTable(blockMetaOf("", caseGroups), "")}
           {renderDataTable(caseGroups)}
         </Card>
       )}
@@ -910,45 +1153,49 @@ export function Case() {
         footer={
           <>
             <Button onClick={closeModal}>取消</Button>
-            <Button variant="pri" onClick={handleSaveMeta}>应用配置</Button>
+            <Button variant="pri" onClick={handleSaveMeta}>应用配置到 Excel</Button>
           </>
         }
       >
         <div className="field">
           <label>系统名称</label>
-          <input className="text-input" value={metaForm.system} onChange={(e) => setMetaForm({ ...metaForm, system: e.target.value })} />
+          <input className="text-input" value={metaForm.system} onChange={(e) => editMetaField('system', e.target.value)} />
         </div>
         <div className="field">
           <label>测试点 ID</label>
-          <input className="text-input" value={metaForm.testPointId} onChange={(e) => setMetaForm({ ...metaForm, testPointId: e.target.value })} />
+          <input className="text-input" value={metaForm.testPointId} onChange={(e) => editMetaField('testPointId', e.target.value)} />
         </div>
         <div className="field">
           <label>测试点</label>
-          <input className="text-input" value={metaForm.testPoint} onChange={(e) => setMetaForm({ ...metaForm, testPoint: e.target.value })} />
+          <input className="text-input" value={metaForm.testPoint} onChange={(e) => editMetaField('testPoint', e.target.value)} />
         </div>
         <div className="field">
           <label>测试人员</label>
-          <input className="text-input" value={metaForm.testers} onChange={(e) => setMetaForm({ ...metaForm, testers: e.target.value })} />
+          <input className="text-input" value={metaForm.testers} onChange={(e) => editMetaField('testers', e.target.value)} />
         </div>
         <div className="field">
           <label>委托单位人员</label>
-          <input className="text-input" value={metaForm.clientStaff} onChange={(e) => setMetaForm({ ...metaForm, clientStaff: e.target.value })} />
+          <input className="text-input" value={metaForm.clientStaff} onChange={(e) => editMetaField('clientStaff', e.target.value)} />
         </div>
         <div className="field">
           <label>开发单位人员</label>
-          <input className="text-input" value={metaForm.developerStaff} onChange={(e) => setMetaForm({ ...metaForm, developerStaff: e.target.value })} />
+          <input className="text-input" value={metaForm.developerStaff} onChange={(e) => editMetaField('developerStaff', e.target.value)} />
         </div>
         <div className="field">
           <label>初次测试时间</label>
-          <input className="text-input" value={metaForm.firstTestDate} onChange={(e) => setMetaForm({ ...metaForm, firstTestDate: e.target.value })} />
+          <input className="text-input" value={metaForm.firstTestDate} onChange={(e) => editMetaField('firstTestDate', e.target.value)} />
         </div>
         <div className="field">
           <label>回归测试时间</label>
-          <input className="text-input" value={metaForm.regressionDate} onChange={(e) => setMetaForm({ ...metaForm, regressionDate: e.target.value })} />
+          <input className="text-input" value={metaForm.regressionDate} onChange={(e) => editMetaField('regressionDate', e.target.value)} />
+        </div>
+        <div className="field">
+          <label>测试结论判定规则</label>
+          <textarea className="text-input" value={metaForm.conclusionRule} onChange={(e) => editMetaField('conclusionRule', e.target.value)} rows={2} style={{ width: "100%" }} placeholder="两行规则可用换行分隔" />
         </div>
         <div className="field">
           <label>预置条件</label>
-          <textarea className="text-input" value={metaForm.precondition} onChange={(e) => setMetaForm({ ...metaForm, precondition: e.target.value })} rows={3} style={{ width: "100%" }} />
+          <textarea className="text-input" value={metaForm.precondition} onChange={(e) => editMetaField('precondition', e.target.value)} rows={3} style={{ width: "100%" }} />
         </div>
       </Modal>
 
