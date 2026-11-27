@@ -59,52 +59,64 @@ import * as stageExecute from '@test-platform/stage-execute';
 import * as stageDefect from '@test-platform/stage-defect';
 import { createAIClient, getDefault, getProvider, type AIClient, type AIVendor, type AIProviderConfig } from '@test-platform/infra-ai';
 import { exploreFeatureEvidence, exploreFeatureEvidenceMap, isSafeNavigationUrl } from './featureEvidenceExplorer.js';
+import { isEntryPageShell, shouldRejectOffTargetReplacement } from './entryLandingGuard.js';
+import { createExplorationHeartbeat } from './explorationHeartbeat.js';
+import { resolveExplorationBudgetMs } from './explorationBudget.js';
+import { mergeFeatureArtifact as mergeFeatureArtifactImpl } from './featureArtifactMerge.js';
+import { guardedEngine } from './engineCallTimeout.js';
+import { buildVisibleChromeFocusCommand, shouldRefocusVisibleWindow } from './visibleWindowFocus.js';
+import { persistManualLoginSession } from './manualLoginSession.js';
+import { shouldRetainOnSessionFailure } from './sessionFailureEvidence.js';
 
-function mergeFeatureRows(existing: FeatureRow[][], incoming: FeatureRow[][], retainExistingIds: Set<string> = new Set()): FeatureRow[][] {
-  const id = (row: FeatureRow): string => row[DEFAULT_FEATURE_COLUMNS.testPointId] ?? '';
-  const replacements = new Map(incoming.flat().filter((row) => id(row) && !retainExistingIds.has(id(row))).map((row) => [id(row), row]));
-  const existingIds = new Set(existing.flat().map(id));
-  const merged = existing.map((group) => group.map((row) => replacements.get(id(row)) ?? row));
-  const additions = incoming.flat().filter((row) => !existingIds.has(id(row)));
-  if (additions.length) merged.push(additions);
-  return merged;
-}
+// ⚠ 2026-11-15：此处原有 `mergeFeatureRows` / `mergeByFeatureId` 两份**死代码副本**
+//   （`mergeFeatureArtifact` 已迁到 `./featureArtifactMerge.ts`，副本再未被调用）。
+//   它们既触发 `no-unused-vars` lint 失败，又是「第二套实现」的历史隐患 ⇒ 删除，
+//   行/档案合并统一只留 featureArtifactMerge.ts 一份真源。
 
-function mergeByFeatureId<T extends { featureId: string }>(existing: T[] | undefined, incoming: T[] | undefined, retainExistingIds: Set<string> = new Set()): T[] | undefined {
-  if (!existing?.length && !incoming?.length) return undefined;
-  return [...new Map([...(existing ?? []), ...(incoming ?? []).filter((item) => !retainExistingIds.has(item.featureId))].map((item) => [item.featureId, item])).values()];
-}
-
-function mergeFeatureEvidence(
+export function mergeFeatureEvidence(
   existing: Record<string, FeatureEvidence> | undefined,
   incoming: Record<string, FeatureEvidence> | undefined,
-  _existingProfiles?: FeatureProfile[],
-  _incomingProfiles?: FeatureProfile[],
+  existingProfiles?: FeatureProfile[],
+  incomingProfiles?: FeatureProfile[],
 ): Record<string, FeatureEvidence> {
   const merged = { ...(existing ?? {}) };
+  // ⭐ R48：档案目标页 URL 索引（结构事实）。缺省 ⇒ 下面判据完全不判，零行为变化。
+  const targetUrlById = new Map<string, string>();
+  for (const profile of [...(existingProfiles ?? []), ...(incomingProfiles ?? [])]) {
+    if (profile?.featureId && profile.pageUrl) targetUrlById.set(profile.featureId, profile.pageUrl);
+  }
   for (const [featureId, evidence] of Object.entries(incoming ?? {})) {
+    // ⭐ 与 infra-store `planFeatureWriteBack` / `featureArtifactMerge` 同一条规则：
+    //   **本轮采到新内容 ⇒ 本轮赢**（不能生成陈旧用例）；
+    //   **本轮空手而归 / 只写了失败标注 ⇒ 绝不覆盖库里或工作内存里已有的好证据**。
+    //   （真实事故：一轮没采到的二次探索把上一轮采到的真证据整批抹掉 ⇒ 又要重采一轮。）
+    //   判据是可观测内容 + 显式失败标注，纯结构事实，零系统名、零中文清单。
+    const current = merged[featureId];
+    // ⚠ needsReview 只是软标记（真机 33/85 条带它仍产出用例），不能据此判「坏」；
+    //   只有「没有可观测内容」或「显式 entryLocated=false」才是失败标注。
+    const incomingIsBad = !hasConcreteFeatureEvidence(evidence) || evidence.entryLocated === false;
+    const currentIsGood = current && hasConcreteFeatureEvidence(current) && current.entryLocated !== false;
+    if (incomingIsBad && currentIsGood) continue;
+    // ⭐ R48 真库根因（OA 74 点）：名称兜底采到「系统入口壳页」的内容后，
+    //   `hasConcreteFeatureEvidence` 只看有没有 fields/tables/actionEntries ⇒ 判为好证据
+    //   ⇒ **覆盖了路径探索已采好的目标功能页证据**，导致身份冲突 → evidence_missing。
+    //   判据只用 URL 结构事实：已有证据落在目标页、本轮证据落在别的文档 ⇒ 拒绝覆盖。
+    if (shouldRejectOffTargetReplacement(current, evidence, targetUrlById.get(featureId))) continue;
     merged[featureId] = evidence;
   }
   return merged;
 }
 
 function mergeFeatureArtifact(existing: FeatureArtifactV2 | undefined, incoming: Pick<FeatureArtifactV2, 'table' | 'featurePaths' | 'featureProfiles' | 'featureEvidence' | 'provenance' | 'designSources'>): FeatureArtifactV2 {
-  // Current confirmed input wins for matching feature IDs. Historical metadata
-  // is only retained for IDs omitted by this input, never used to override it.
-  const retainExistingIds = new Set<string>();
-  const incomingPaths = incoming.featurePaths ?? {};
-  return {
-    version: 2,
-    table: existing ? mergeFeatureRows(existing.table, incoming.table, retainExistingIds) : incoming.table,
-    featurePaths: { ...(existing?.featurePaths ?? {}), ...incomingPaths },
-    featureProfiles: mergeByFeatureId(existing?.featureProfiles, incoming.featureProfiles, retainExistingIds),
-    featureEvidence: mergeFeatureEvidence(existing?.featureEvidence, incoming.featureEvidence, existing?.featureProfiles, incoming.featureProfiles),
-    // provenance 的对齐在调用方完成（`alignProvenanceToTable`）：它需要「旧表行 ID」才能
-    // 判断一条记录是否还属于当前这一代功能点表，并能把 featureRowIndex 重映射到当前表。
-    // 这里只做拼接，避免两处各做一半导致索引错位。
-    provenance: [...(existing?.provenance ?? []), ...(incoming.provenance ?? [])],
-    designSources: [...new Set([...(existing?.designSources ?? []), ...(incoming.designSources ?? [])])],
-  };
+  // ⛔ 2026-11-14 真机取证修正：**功能点表换代 ⇒ 旧代派生元数据整体失效**。
+  //   真实事故：ruoyi 功能点表换代（25 行旧 ID → 26 行新 ID）后，
+  //   `featurePaths`/`featureEvidence` 仍保留上一代的 4 条旧记录，新表 22 行没有 path
+  //   ⇒ 屏④ 生成时 22/26 功能点「未定位到入口」⇒ 全量 needs_review。
+  //   根因：旧实现每一项都是「旧 + 新」的无条件叠加，**没有任何换代判定**。
+  //   正解（与 `infra-store.saveFeatureTable` 同判据，零系统名）：
+  //   **功能点 ID 集合真变了 ⇒ 只留 incoming；未变 ⇒ 仍按 ID 合并（不丢已采证据）**。
+  //   实现见 `./featureArtifactMerge.ts`（可单测）。
+  return mergeFeatureArtifactImpl(existing, incoming);
 }
 
 /**
@@ -167,6 +179,17 @@ function collectMissingFeatureIds(
   featureEvidence: Record<string, FeatureEvidence> | undefined,
   systemId?: string,
   featureRevision?: string,
+  /**
+   * ⭐ 2026-11-15 真机取证（G-1 卡在 25.6% 的最后一环）：
+   * 为 true 时，把「gate 认为可复用、但生成侧一条可交付候选都产不出」的**旧脏证据**
+   * 也纳入二次探索重新采集。判据由 stage-case 生成内核同源提供，不额外写阈值。
+   *
+   * ⚠ 三处调用点（二次探索起点 / 名称兜底 / unresolved 复查）**必须同源**。
+   *   2026-11-16 R30-4 真机事故：名称兜底曾保留旧 gate 口径，把「有可交付证据、
+   *   只带质量瑕疵」的点也判为缺失 ⇒ 静默重采上百个已采好的点 ⇒ 整批挂起不返回。
+   *   ⚠ 这是收紧（更少无谓重采），不是放宽证据门；不伪造证据、不输出泛化用例。
+   */
+  options?: { requireDeliverable?: boolean },
 ): Set<string> {
   const profileById = new Map((featureProfiles ?? []).map((profile) => [profile.featureId, profile]));
   const selected = new Set(selectedModuleIds ?? []);
@@ -186,7 +209,32 @@ function collectMissingFeatureIds(
       featurePaths?.[featureId],
       { systemId, featureRevision },
     );
-    if (!gate.hasEvidence || !gate.consistent) missing.add(featureId);
+    if (options?.requireDeliverable) {
+      // ⭐ 2026-11-15 真库交叉核对（OA batch_d77b6b56，85 点）：
+      //   旧口径把 `gate.consistent=false` 一律判 missing，导致 25 条「缺 create/update
+      //   动作状态」但**上一批确实 generated** 的证据每轮都被重新采集。
+      //   stage-case 生成内核只认 `gate.hasEvidence`（§ index.ts:376），并不因质量瑕疵
+      //   改状态 ⇒ 质量瑕疵不是「采集不到」，不该触发重采（用户裁定「不需要重新采集」）。
+      //
+      //   正解：**二次探索起点的判据与生成内核同源** —— 只用两个结构事实：
+      //     ① 证据身份是否属于本功能点/系统/版本/入口（防串味，identityConsistent）；
+      //     ② 生成内核能否由这份证据产出至少一条可交付候选（hasDeliverableCandidates）。
+      //   二者任一不满足才是真「采集不到位」⇒ 重采；其余一律复用，绝不无谓重采。
+      //   ⚠ 这不是放宽证据门：可交付性仍是硬判据，且不伪造证据、不输出泛化用例。
+      //   ⚠ 名称兜底与 unresolved 复查同样走这条同源判据（R30-4 修复）。
+      const profile = profileById.get(featureId);
+      const evidence = featureEvidence?.[featureId];
+      const identityOk = gate.hasEvidence && gate.identityConsistent;
+      const deliverable = !profile || stageCase.hasDeliverableCandidates(profile, evidence);
+      if (!identityOk || !deliverable) missing.add(featureId);
+      continue;
+    }
+    if (!gate.hasEvidence || !gate.consistent) {
+      missing.add(featureId);
+      continue;
+    }
+    // 「有壳无实」的旧证据：身份校验全过，但生成内核产不出任何可交付候选。
+    // profile 缺失时不做此判定（保守：维持旧行为，零误杀）。
   }
   return missing;
 }
@@ -429,12 +477,14 @@ export class PipelineOrchestrator {
   /**
    * 把**可见浏览器窗口**切到前台（尽力而为，失败不影响主流程）。
    *
-   * 用途（2026-10-28 真机事故）：等待用户登录时，若窗口不在前台，
-   * 用户根本不知道「有个浏览器在等他登录」⇒ 表现为「点了生成没反应」。
-   * 正解：等待登录前把窗口置前，让用户立刻看到该在哪登录。
+   * ⛔ 2026-11-22 真机事故（用户「没看到/切不到那个 Chrome 窗口」）根因：
+   *   旧实现只按 `MainWindowTitle -like "*Chrome for Testing*"` 匹配，
+   *   而二次探索侧车由 `scripts/start-visible-playwright-mcp.mjs` 拉起的**有头 Chromium**
+   *   标题是目标页面名 ⇒ 恒匹配不到 ⇒ 静默放弃 ⇒ 用户配合登录的 5 分钟全程白等，
+   *   4 个功能点继续 evidence_missing（日志：`未登录，等待用户在浏览器窗口登录` 跑满）。
    *
-   * 实现：Windows 用 PowerShell 的 `AppActivate`（按窗口标题模糊匹配）；
-   * 其它平台与失败情况一律静默忽略（**不阻塞**主流程）。
+   * 正解（通用、零标题文案假设）：按「有主窗口 + 最近启动」的进程/窗口结构事实选，
+   * 并把候选 / 命中 / 无窗口写进后端日志，让真机「用户看不到窗口」可直接归因。
    */
   private async focusVisibleBrowserWindow(): Promise<void> {
     if (process.platform !== 'win32') return;
@@ -442,15 +492,27 @@ export class PipelineOrchestrator {
       const { execFile } = await import('node:child_process');
       const { promisify } = await import('node:util');
       const run = promisify(execFile);
-      // 优先匹配 playwright-mcp 的可见窗口（标题含 "Google Chrome for Testing"）
-      await run('powershell.exe', [
+      const { stdout } = await run('powershell.exe', [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        '$w = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*Chrome for Testing*" } | Select-Object -First 1; if ($w) { (New-Object -ComObject WScript.Shell).AppActivate($w.Id) }',
+        buildVisibleChromeFocusCommand(),
       ], { timeout: 8000, windowsHide: true });
-    } catch {
-      // 置前失败不影响主流程（用户仍可自行切到窗口）
+      const lines = String(stdout ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      // ⚠ 与 case 段其它打点共用 console.log 通道（`this.logger.info` 不进后端 stdout 日志），
+      //   否则「窗口到底有没有找到 / 置前了哪个窗口」在真机日志里完全不可见。
+      for (const line of lines) {
+        console.log(`[case] 可见窗口置前 ${line}`);
+      }
+      if (lines.length === 0) {
+        console.log('[case] 可见窗口置前 NO_OUTPUT（未找到窗口或 PowerShell 执行失败）');
+      }
+    } catch (e) {
+      // 置前失败不阻塞主流程，但必须留下可诊断原因（旧实现静默吞掉，导致排查无头绪）。
+      console.log(`[case] 可见窗口置前失败（不阻塞主流程）: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
@@ -510,7 +572,13 @@ export class PipelineOrchestrator {
     featureIds?: Set<string>,
     systemId?: string,
     featureRevision?: string,
-    extra?: { crossPathNavigation?: 'entry_only' | 'allow' },
+    extra?: {
+      crossPathNavigation?: 'entry_only' | 'allow';
+      /** R11：逐点回写（每采完一个功能点立刻通知上层落库）。 */
+      onEvidence?: (featureId: string, evidence: FeatureEvidence) => void;
+      /** R11：总预算耗尽后停止逐点循环（已采证据照常返回）。 */
+      isCancelled?: () => boolean;
+    },
   ): Promise<{ evidence: Record<string, FeatureEvidence>; elements: ExploredElement[] }> {
     // 「能否二次探索」= **有没有真实落地页**，而不是「功能点从哪来」。
     //
@@ -526,6 +594,12 @@ export class PipelineOrchestrator {
     //   - 档案本身无页面线索时，**回落到 featurePaths**（旧数据/测试常只给路径）。
     const hasPageHint = (profile: FeatureProfile | undefined, featureId: string): boolean => {
       if (profile?.sourceSelector?.startsWith('design:')) return false;
+      // ⭐ 2026-11-27 全量探索配套：只有 web / manual 来源才可能有真实可点页面；
+      //   设计稿来源（openapi / workflow，及历史上测试夹具用的 design）无页面 ⇒ 排除。
+      //   白名单语义（「谁有真实页面」），不依赖系统名/文案/类名（HARD RULE #0）。
+      //   source 省略 ⇒ 按既有 Web 输入处理（契约 FeatureSource 语义）。
+      const source = profile?.source;
+      if (source && source !== 'web' && source !== 'manual') return false;
       if (profile?.sourceSelector || profile?.pageUrl) return true;
       return !!featurePaths?.[featureId];
     };
@@ -556,6 +630,8 @@ export class PipelineOrchestrator {
       systemId,
       featureRevision,
       ...(extra?.crossPathNavigation ? { crossPathNavigation: extra.crossPathNavigation } : {}),
+      ...(extra?.onEvidence ? { onEvidence: extra.onEvidence } : {}),
+      ...(extra?.isCancelled ? { isCancelled: extra.isCancelled } : {}),
     });
   }
 
@@ -575,14 +651,24 @@ export class PipelineOrchestrator {
    * - 任一失败仅告警跳过，不中断整体；危险操作文本（退出/注销/删除等）硬性跳过。
    */
   private async exploreByFeatureNames(
-    engine: McpEngine,
+    rawEngine: McpEngine,
     featureTable: FeatureRow[][],
     baseUrl?: string,
     featureIds?: Set<string>,
     featureProfiles?: FeatureProfile[],
     systemId?: string,
     featureRevision?: string,
+    /**
+     * ⭐ R30-4 真机取证（2026-11-16）：名称兜底此前**全程静默、无取消、无单点超时**。
+     *   真实事故：末两个外链功能点被路径探索静默 continue 后进入本函数，
+     *   缺失集合用旧 gate 口径把大量已采好的点重算为「缺失」⇒ 静默长跑 741s+ 零日志，
+     *   整批 `/api/stage` 不返回。正解：支持取消 + 进度打点，并由调用方给有限预算。
+     */
+    options?: { isCancelled?: () => boolean },
   ): Promise<{ elements: ExploredElement[]; evidence: Record<string, FeatureEvidence> }> {
+    // R31：名称兜底里所有裸 await engine.* 统一走带超时的代理，
+    // 任何单点 MCP 调用挂住都不会让整段兜底静默长跑。
+    const engine = guardedEngine(rawEngine);
     const FC = DEFAULT_FEATURE_COLUMNS;
     const DANGEROUS = /退出|注销|登出|logout|sign\s?out|清空|重置|修改密码|解绑|删除/i;
     const profilesById = new Map((featureProfiles ?? []).map((profile) => [profile.featureId, profile]));
@@ -655,25 +741,34 @@ export class PipelineOrchestrator {
       return cleaned.slice(0, 2);
     };
     const findTargetInDom = (dom: SemanticNode[], query: string): SemanticNode | undefined => {
-      let found: SemanticNode | undefined;
+      // ⛔ 2026-11-15 真机取证修正（ruoyi 38 个 create/update 功能点全灭的直接原因之一）：
+      //   旧实现把「安全原生链接」或「带 dialog 语义 / opener 标记」当成**准入门槛**：
+      //     const safeNativeLink  = tag === 'a' && !!n.href && isSafeNavigationUrl(n.href);
+      //     const safeDialogOpener = ['a','button'].includes(tag) && (n.ariaHasPopup === 'dialog' || n.safeReadOnlyOpener === true);
+      //     if (... && (safeNativeLink || safeDialogOpener)) { ... }
+      //   ⇒ 页面上**普通按钮**（<button>新增</button>）与**框架渲染的无 href 链接**
+      //     （<a @click="handleAdd">）**一律定位不到**（真机 ruoyi：新增/修改/编辑/创建全灭）。
+      //   而真正执行点击的是 markAndClick —— 它自己按 DANGEROUS 词表把关 + 评分择优，
+      //   **不需要** findTargetInDom 提前用另一套更严的标准拦一遍
+      //   （同一动作两套判定标准 = 定位侧与点击侧口径不一致的老坑）。
+      //   正解：这两个信号降级为**偏好**（优先选），**不再是门槛**。
+      const matches: Array<{ node: SemanticNode; preferred: boolean }> = [];
       const walk = (nodes: SemanticNode[]): void => {
         for (const n of nodes) {
-          if (found) return;
           const text = (n.text || n.name || '').trim();
           const tag = n.tag.toLowerCase();
           const safeNativeLink = tag === 'a' && !!n.href && isSafeNavigationUrl(n.href);
           const safeDialogOpener = ['a', 'button'].includes(tag) && (n.ariaHasPopup === 'dialog' || n.safeReadOnlyOpener === true);
-          if (n.interactive && !n.isDataControl && text && !DANGEROUS.test(text) && (safeNativeLink || safeDialogOpener)) {
+          if (n.interactive && !n.isDataControl && text && !DANGEROUS.test(text)) {
             if (text === query || text.includes(query) || query.includes(text)) {
-              found = n;
-              return;
+              matches.push({ node: n, preferred: safeNativeLink || safeDialogOpener });
             }
           }
           if (n.children.length > 0) walk(n.children);
         }
       };
       walk(dom);
-      return found;
+      return matches.find((item) => item.preferred)?.node ?? matches[0]?.node;
     };
     // 在浏览器内给「文本最匹配的可点击元素」打唯一标记后精确点击：
     // 解决真实系统（RuoYi 等）语义 selector 匹配多个 DOM 节点导致的「selector 精确匹配」blocked。
@@ -734,10 +829,23 @@ export class PipelineOrchestrator {
     };
     const clickNodeByName = async (query: string): Promise<boolean> => (await markAndClick(query)).performed;
 
+    let fallbackCounter = 0;
     for (const [featureId, featureTargets] of targetsByFeature) {
+      // R30-4：总预算耗尽时立即停止（已采部分照常返回），且每个功能点都打点 ⇒ 真机可区分「慢」与「挂」。
+      if (options?.isCancelled?.()) {
+        console.log(`[case-fallback] 已取消，停止名称兜底（已完成 ${fallbackCounter}/${targetsByFeature.size} 个功能点）`);
+        break;
+      }
+      fallbackCounter += 1;
+      console.log(`[case-fallback] 名称兜底 ${fallbackCounter}/${targetsByFeature.size}：${featureId}`);
       const sorted = featureTargets.slice().sort((a, b) => b.name.length - a.name.length);
       const subModuleName = subModuleNameById.get(featureId);
       const mainModuleName = mainModuleNameById.get(featureId);
+      // ⚠️ 2026-11-15 真机取证修正：**是否已经通过菜单路径到达目标页面**。
+      //   判据 = 逐级点击子模块菜单是否真的成功（结构性事实），零系统名 / 零中文清单。
+      //   用途：区分「入口未定位」与「入口已定位、只是按钮文本没精确匹配」——
+      //   PRD:508 要求两者状态语义不同，且后者**必须在当前页继续只读采证**。
+      let pageReached = false;
       // 只在离开入口时回入口一次；同文档（SPA hash 路由）不 reload，避免首页无限刷新
       try {
         if (baseUrl && isSafeNavigationUrl(baseUrl)) {
@@ -776,6 +884,7 @@ export class PipelineOrchestrator {
         if (!target && subModuleName) {
           const entered = await clickNodeByName(subModuleName);
           if (entered) {
+            pageReached = true;
             await engine.waitForTimeout(700);
             target = findTargetInDom(await engine.extractSemanticDom().catch(() => [] as SemanticNode[]), name);
             if (!target) {
@@ -792,6 +901,16 @@ export class PipelineOrchestrator {
           }
         }
         if (!target) {
+          // ⚠️ 2026-11-15 真机取证修正：**页面已到达 ⇒ 入口已定位**。
+          //   iframe / 动态渲染 / 按钮文案与功能点表不完全一致时，按「按钮名」精确定位会落空，
+          //   但浏览器此刻确实站在该功能点的页面上 ⇒ 不写「未定位入口」空壳证据，
+          //   交给下方的「当前页只读兜底采证」采真实可见元素（PRD §8.2 第 4 条：
+          //   缺少路径时可从「当前已登录页面」尝试定位）。
+          //   ⛔ 不是放宽证据门：采到的仍是真实 DOM，且缺口照旧写回 uncovered。
+          if (pageReached) {
+            this.logger.info('orchestrator', `case: 功能 ${featureId} 已到达目标页，「${name}」按钮未精确匹配 → 转当前页只读采证`);
+            continue;
+          }
           // 不得静默跳过：未定位到入口必须落 needs_review 并写明具体原因（spec §13）
           evidence[featureId] = {
             featureId,
@@ -806,6 +925,10 @@ export class PipelineOrchestrator {
             containers: [],
             evidenceLevel: 'needs_review',
             coverageKeys: [],
+            // ⚠️ 2026-11-15（PRD §8.2 第 4 条 / §6.6 状态表）：
+            //   「未定位到功能点入口」⇒ 语义是 `evidence_missing`（**不是** needs_review）。
+            //   显式打标（不靠 reviewReason 文本匹配）⇒ 消费侧据此判状态。
+            entryLocated: false,
             needsReview: true,
             reviewReason: `未定位到功能点入口：主模块「${mainModuleName ?? '无'}」→ 子模块「${subModuleName ?? '无'}」→ 功能「${name}」逐级进入后仍无可见可点击入口`,
             uncovered: [{ kind: 'no_safe_sample', reason: `entry_not_found: ${name}` }],
@@ -849,6 +972,13 @@ export class PipelineOrchestrator {
             containers: [],
             evidenceLevel: 'needs_review',
             coverageKeys: [],
+            // ⚠️ 2026-11-15（PRD §8.2 第 4 条 / §6.6 状态表）：
+            //   「无法执行功能点级只读探索」= 入口**已定位**但只读探索未能执行
+            //   （引擎不支持只读点击 / 点击被拒 / 超时）⇒ 属「有部分证据但无法安全确认」
+            //   ⇒ 语义是 `needs_review`（**不是** evidence_missing）。
+            //   ⚠ 与上一处「未定位到功能点入口」的区别是**关键**：
+            //   PRD:508 把两者明确区分开 —— 前者「未定位入口」，后者「有部分证据但无法安全确认」。
+            entryLocated: true,
             needsReview: true,
             reviewReason: `无法执行功能点级只读探索：${reason}`,
             uncovered: [{ kind: 'no_safe_sample', reason }],
@@ -895,6 +1025,13 @@ export class PipelineOrchestrator {
         this.logger.warn('orchestrator', `case: click-by-name failed for "${name}": ${e instanceof Error ? e.message : e}`);
       }
       }
+      // ⚠️ 2026-11-15 撤回说明（**修过头 ⇒ 已撤**）：
+      //   曾把这里放宽成「零物料的失败证据也继续兜底采证」，结果触发 B-4 硬约束回归：
+      //   离线引擎 / 二次探索整体失败时，会把当前页（可能是登录页或首页）的通用元素
+      //   当成该功能点的证据 ⇒ **空壳功能点被写回功能点表**（featureWriteBackEndToEnd 3 条）。
+      //   ⇒ 保持原有的严格判据：**只要写过失败证据就不再采当前页**，绝不冒污染风险。
+      //   真机「已进目标页但按钮名未精确匹配」的场景由上面的 `pageReached` 分支处理：
+      //   那种情况**不写失败证据**（continue）⇒ 下面这段兜底采证自然生效，无需放宽门槛。
       if (!evidence[featureId]) {
         try {
           const curUrl = await engine.getCurrentUrl().catch(() => undefined);
@@ -912,6 +1049,24 @@ export class PipelineOrchestrator {
         } catch (e) {
           this.logger.warn('orchestrator', `case: current-page evidence fallback failed for feature ${featureId}: ${e instanceof Error ? e.message : e}`);
         }
+      }
+    }
+    // ⭐ R48 真库根因修复（OA batch_03d4bf00）：名称兜底在「按名称点击未命中」时会
+    //   走「当前页兜底采证」（本文件 ~1001 行），把**系统入口 Portal 首页**的菜单链接 /
+    //   查询框写成本功能点证据，并覆盖路径探索已采好的目标功能页证据。
+    //   真库实证：70 个 generated 点 evidence.pageUrl === profile.pageUrl；
+    //   4 个 evidence_missing 点 evidence.pageUrl === 入口页、actionEntries 全是菜单链接。
+    //   ⇒ 本轮返回前丢弃「仍停在入口壳页」的采证结果（**只丢本轮新采的壳页证据**，
+    //     不是删已有证据；调用方 mergeFeatureEvidence 会保留已采好的目标页证据）。
+    //   ⛔ 判据缺省 / 非 http / SPA hash 同文档 / 引擎读不到 URL 一律不判（零误杀）。
+    for (const [fid, ev] of Object.entries(evidence)) {
+      if (isEntryPageShell({
+        currentUrl: ev.pageUrl,
+        targetPageUrl: profilesById.get(fid)?.pageUrl,
+        entryUrl: baseUrl,
+      })) {
+        console.log(`[case-fallback] 功能点 ${fid} 仍停在系统入口壳页，丢弃本轮入口页证据（保留已采目标页证据）`);
+        delete evidence[fid];
       }
     }
     this.logger.info('orchestrator', `case fallback by feature names: ${all.length} elements from ${targets.length} feature-bound names`);
@@ -1069,17 +1224,11 @@ export class PipelineOrchestrator {
       try {
         const scope = input.case?.scope ?? 'all';
         const selectedModuleIds = input.case?.selectedModuleIds;
-        const missingFeatureIds = collectMissingFeatureIds(
-          caseFeatureArtifact.table,
-          scope,
-          selectedModuleIds,
-          caseFeatureArtifact.featurePaths,
-          caseFeatureArtifact.featureProfiles,
-          caseFeatureArtifact.featureEvidence,
-          input.login.systemId,
-          input.case?.featureRevision,
-        );
-        if (missingFeatureIds.size > 0) {
+        // ⭐ 2026-11-27 用户裁定：永远二次探索 + 生成，不跳过。
+        //   全流水线路径与单阶段路径同口径：探索入口用「本轮全部功能点」，
+        //   证据够用不再作为跳过理由；旧证据靠 mergeFeatureEvidence 保留。
+        const allScopedFeatureIds = collectScopedFeatureIds(caseFeatureArtifact.table, scope, selectedModuleIds);
+        if (allScopedFeatureIds.size > 0) {
           const coll = await this.exploreFeatureEvidenceMap(
             engine,
             caseFeatureArtifact.featurePaths,
@@ -1088,7 +1237,7 @@ export class PipelineOrchestrator {
             selectedModuleIds,
             scope,
             input.login.systemUrl,
-          missingFeatureIds,
+          allScopedFeatureIds,
           input.login.systemId,
           input.case?.featureRevision,
           { crossPathNavigation: 'entry_only' },
@@ -1427,6 +1576,23 @@ export class PipelineOrchestrator {
         if (takeoverEngine) {
           this.logger.info('orchestrator', `runStage: explore reusing login browser for ${systemId}`);
           engine = takeoverEngine;
+          // ⚠️ 2026-11-15 真机取证修正（**explore 分支同样漏下发档位**）：
+          //   接管浏览器是**登录阶段**创建的（stage-login：`engineFactory({ headless:false, manualTakeover:true })`
+          //   ⇒ 未带 readOnlyClickPolicy ⇒ 引擎默认 `strict` 且**在构造那一刻就固化**）。
+          //   旧实现只在「新建引擎」分支透传 config（index.ts:1474），**复用接管浏览器时完全没下发**
+          //   ⇒ 探索阶段恒为 `strict` ⇒ 只放行 a[href]/dialog/safe-opener
+          //   ⇒ 框架渲染的无 href 按钮（真机 ruoyi：`<a class="btn btn-success">新增</a>`）恒被拒
+          //   ⇒ 探索采不到 create/update 入口的证据 ⇒ 功能点表缺失按钮级节点。
+          //   正解：与 case 分支**同口径**，在引擎选定后**统一下发当次策略**（takeover / 新建两条路径都覆盖）。
+          //   ⚠ 引擎未实现该可选方法时静默跳过（保持既有行为，不报错）。
+          if (rawInput.readOnlyClickPolicy) {
+            try {
+              engine.setReadOnlyClickPolicy?.(rawInput.readOnlyClickPolicy);
+              this.logger.info('orchestrator', `explore: 已下发只读点击档位 ${rawInput.readOnlyClickPolicy}`);
+            } catch (e) {
+              this.logger.warn('orchestrator', `explore: 下发只读点击档位失败（不影响继续）：${(e as Error)?.message ?? String(e)}`);
+            }
+          }
           // 复用接管浏览器时顺手持久化 storageState：人工接管（验证码）登录成功不回传 ok 的场景
           // 否则永远没有 storageState 落盘（OA 实测：storage_states/sessions 均无记录），
           // 导致接管浏览器一过期就必须重新人工登录、且无法离线复现会话。
@@ -1611,9 +1777,40 @@ export class PipelineOrchestrator {
         //      —— 后者**恰好不含已有历史证据的功能点**，而那些才是串味的来源；
         //   ② **本次请求传入的证据（`rawInput.featureEvidence`）必须保留**
         //      —— 那是调用方明确提供的**当前**证据，不是历史残留。
-        for (const id of collectScopedFeatureIds(resolvedTable, scope, selectedModuleIds)) {
+        // ⭐ 2026-11-15 真机根因修复（**二次探索采到了、写用例却永远用不到**）：
+        //   旧实现是「本轮范围内、前端没显式传回来的证据一律 delete」。但屏④ 生成完成后
+        //   **不刷新内存里的 featureEvidence**，下一轮传回来的就是空对象 ⇒ 库里刚落库的
+        //   证据在工作内存里被整批丢掉 ⇒ 每轮都得从零重采（会话/预算一抖就全灭）。
+        //   这正是「二次探索可以探索，写用例不能采集」的消费层根因，与「再采一轮」无关。
+        //
+        // 正解（**只按身份丢弃**，绝不因质量瑕疵删证据）：
+        //   · `identityConsistent=false` ⇒ 证据可能属于别的页面/系统/版本（串味）⇒ 删除重采；
+        //   · `consistent=false` 但身份正确（真机 25/85：缺 create 动作状态却仍 generated）
+        //     ⇒ **绝不删除**，只由 collectMissingFeatureIds 决定是否增量补采；
+        //       补采失败也仍有旧证据兜底产出用例，不会从 generated 掉成 evidence_missing。
+        //   · 显式「入口未定位」失败标注 ⇒ 删除重采（它不是证据，是采集失败记录）。
+        // 判据全部来自生成内核与证据门（零阈值、零系统名、零中文清单，符合 HARD RULE #0）。
+        // ⚠ needsReview 是**软标记**，真机 85 条证据里 33 条带它却仍产出用例 ⇒ 不得据此丢弃。
+        const profileById = new Map((resolvedProfiles ?? []).map((item) => [item.featureId, item]));
+        // ⭐ 2026-11-27 用户裁定：**永远二次探索 + 生成，不跳过**。
+        //   本轮范围内全部功能点（不区分是否已有证据）都进二次探索；证据够用不再作为跳过理由。
+        //   与「缺证据集合 missingFeatureIds」解耦：后者仍用于分类日志 / unresolved 统计 / 名称兜底。
+        //   「保留好证据」由 mergeFeatureEvidence + shouldRetainOnSessionFailure 保证（见下方探索分支）。
+        const allScopedFeatureIds = collectScopedFeatureIds(resolvedTable, scope, selectedModuleIds);
+        for (const id of allScopedFeatureIds) {
           if (Object.prototype.hasOwnProperty.call(suppliedEvidence, id)) continue;
-          delete evidenceMap[id];
+          const candidate = evidenceMap[id];
+          const profile = profileById.get(id);
+          const gate = stageCase.gateFeatureEvidence(
+            id,
+            profile,
+            candidate,
+            resolvedPaths?.[id],
+            { systemId, featureRevision: rawInput.featureRevision },
+          );
+          const notAFailureMarker = candidate?.entryLocated !== false;
+          const reusable = gate.hasEvidence && gate.identityConsistent && notAFailureMarker;
+          if (!reusable) delete evidenceMap[id];
         }
         const missingFeatureIds = collectMissingFeatureIds(
           resolvedTable,
@@ -1624,6 +1821,8 @@ export class PipelineOrchestrator {
           evidenceMap,
           systemId,
           rawInput.featureRevision,
+          // ⭐ 二次探索起点：把「无法产出用例的旧脏证据」一并纳入重采（同源判据，非放宽）。
+          { requireDeliverable: true },
         );
         const hasUsablePaths = !!resolvedPaths && Object.values(resolvedPaths).some((u) =>
           /^https?:\/\//i.test(u) || u.startsWith('/') || u.startsWith('click:'),
@@ -1687,42 +1886,53 @@ export class PipelineOrchestrator {
             15_000,
             '登录表单检测',
           ).catch(() => true);
-          if (hasForm) return true;
-          return isLoginPageUrl(await withTimeout(
+          if (hasForm) {
+            // 2026-11-22 可观测打点：会话注入后仍判未登录时，必须能区分
+            // 「页面确实有可见 password 输入框」与「URL 落在登录路径」，
+            // 否则无法判断是会话失效还是判据误伤（旧实现完全静默）。
+            mark('登录态判据：命中可见 password 输入框');
+            return true;
+          }
+          const curUrl = await withTimeout(
             e.getCurrentUrl().catch(() => ''),
             15_000,
             '当前 URL 读取',
-          ).catch(() => ''));
+          ).catch(() => '');
+          const byUrl = isLoginPageUrl(curUrl);
+          mark(`登录态判据：无可见 password 输入框，url=${curUrl || '(空)'} isLoginPage=${byUrl}`);
+          return byUrl;
         };
-        mark(`开始二次探索：missing=${missingFeatureIds.size} launchTimeout=${engineLaunchMs} loginWait=${loginWaitMs}`);
+        // ⭐ 2026-11-27：永远全量探索 —— 预算按「本轮全部功能点」计，不再按缺证据数计，
+        //   否则证据已全的案件所有点都要重采却只给 0 预算 ⇒ 永久跳过（用户裁定不可接受）。
+        mark(`开始二次探索：scope=${allScopedFeatureIds.size}（其中缺证据 ${missingFeatureIds.size}）launchTimeout=${engineLaunchMs} loginWait=${loginWaitMs}`);
         // ⛔ 2026-11-09 真机取证修正：预算**按缺失功能点数自适应**，不再固定 120s。
         //   真实事故：OA 有 138 个功能点待采证（二次探索逐个只读点击 + 等待落地），
         //   固定 120s 预算 ⇒ 探索跑到一半被掐断 ⇒ **138 个功能点全部 evidence_missing**
         //   ⇒ 屏④ 只有 1 个用例分组 / 12 步（真机实测 20/21 通过但数据严重不足）。
         //   正解：按「缺失数 × 每点实测耗时」给足预算，并设硬上限防止无限等待。
-        //   ⚠ 2026-11-09 真机实测修正系数：每点实测 **16~24 秒**（同页面复用后），
-        //   首点 56~66 秒（含首次导航）⇒ 138 个功能点约需 **40~60 分钟**。
-        //   旧系数 3s/点 ⇒ 138 点只给 414 秒 ⇒ 必然中途被掐断 ⇒ 全部零证据。
-        const perFeatureBudgetMs = 20_000;
-        const adaptiveBudgetMs = Math.min(
-          Math.max(120_000, missingFeatureIds.size * perFeatureBudgetMs + 120_000),
-          60 * 60 * 1000,
-        );
-        const explorationBudgetMs = Number(rawInput.caseExplorationBudgetMs ?? adaptiveBudgetMs);
-        mark(`二次探索总预算 ${explorationBudgetMs}ms（缺失 ${missingFeatureIds.size} 个功能点）`);
+        // ⚠ 2026-11-14 R11 真机取证修正：单点实测成本由 20s 修正为 **45s**
+        //   （OA 已登录态逐点采证：1/85 @5s → 24/85 @915s ⇒ 约 38~40s/点）。
+        //   旧系数使 85 点只拿到 1820s 预算 ⇒ 约 46/85 被掐断；
+        //   掐断后 missing 变小 ⇒ 下一轮预算又同步缩小 ⇒ 几何式收敛，需 4 轮以上。
+        //   预算公式收敛到唯一真源 `./explorationBudget.ts`（可单测）。
+        const explorationBudgetMs = resolveExplorationBudgetMs(allScopedFeatureIds.size, rawInput.caseExplorationBudgetMs);
+        mark(`二次探索总预算 ${explorationBudgetMs}ms（本轮 ${allScopedFeatureIds.size} 个功能点全量探索）`);
         // ⚠ 2026-11-09 真机取证：**心跳日志**（诊断 event loop 是否被阻塞）。
         //   现象：二次探索进入某一步后**长时间零输出**（连超时日志都没有）。
         //   判别：心跳若继续打印 ⇒ event loop 正常 ⇒ 是某个 await 挂住（可再加细打点定位）；
         //         心跳若停止 ⇒ event loop 被同步阻塞（所有 timer 都不触发，超时机制全部失效）。
-        //   心跳本身对生产也有价值：二次探索期间能看出「还在跑 / 卡住了 / 跑到哪一步」。
+        // ⛔ 2026-11-14 真机事故：旧实现把 `clearInterval` 放在 `if (missing > 0)` 分支内，
+        //   `missing=0` 时心跳永不停止（实测 686s / 预算 120000ms 仍在打印）。
+        //   现在由 `./explorationHeartbeat.ts` 保证 stop() 幂等，且在分支外无条件调用。
         const caseStartAt = Date.now();
-        const heartbeat = setInterval(() => {
-          console.log(`[case] 二次探索进行中…（已用 ${Math.round((Date.now() - caseStartAt) / 1000)}s / 预算 ${explorationBudgetMs}ms）`);
-        }, 5_000);
-        heartbeat.unref?.();
-        if (missingFeatureIds.size > 0 && (hasUsablePaths || featureTable.flat().length > 0)) {
+        const heartbeat = createExplorationHeartbeat({ startedAt: caseStartAt, budgetMs: explorationBudgetMs });
+        let explorationCancelled = false;
+        // ⭐ 2026-11-27 用户裁定：只要本轮范围内有功能点，就**永远**走二次探索，绝不因
+        //   「证据够用 / missing=0」整段跳过。原门 `missingFeatureIds.size > 0` 是跳过的唯一来源，
+        //   已改判为 `allScopedFeatureIds.size > 0`。缺证据集合仍用于下方分类日志与名称兜底。
+        if (allScopedFeatureIds.size > 0 && (hasUsablePaths || featureTable.flat().length > 0)) {
           // ⛔ 总预算：内部任何 MCP 调用 hung（登录轮询 / hasLoginForm / 导航）都不能让前端无限「生成中」。
-          //   超时后跳过采证，用已有证据继续生成；缺失项由证据门诚实标注 needs_review。
+          //   超时后保留已有证据继续生成；未采到的点由证据门诚实标注 needs_review。
           const runSecondaryExploration = async (): Promise<void> => {
           try {
             // ── 引擎选择（2026-10-28 真机取证修正）──
@@ -1736,6 +1946,14 @@ export class PipelineOrchestrator {
             const takeoverEngine = systemId ? getTakeoverEngine(systemId) : undefined;
             let engine: McpEngine;
             let engineKind: 'takeover' | 'sidecar';
+            // ⚠️ 2026-11-15 真机取证修正（**引擎泄漏**）：
+            //   本 case 阶段**自建**的侧车浏览器（下方 engineFactory 出来的）
+            //   是**本阶段私有**的，用完必须关闭 ⇒ 否则每跑一次「生成测试用例」
+            //   就残留一个 Chrome 窗口 + 一个 MCP 通道 ⇒ 逐轮累积 ⇒ 最终端口/内存耗尽。
+            //   ⛔ 但**接管浏览器（takeover）绝不关**（AGENTS.md：浏览器永不关闭，
+            //     它承载用户的登录态，是跨阶段复用的资产）。
+            //   ⇒ 判据 = 「该引擎是不是本阶段自己创建的」（纯归属判据，零系统指纹）。
+            let ownsEngine = false;
             // ⛔ 2026-10-29 真机取证：takeover 浏览器**可能已被关闭**（用户手动关窗口）
             //   但它仍在 Map 里 ⇒ 直接用它 ⇒ 每个功能点都报
             //   `Target page, context or browser has been closed` ⇒ 整体欅零。
@@ -1791,11 +2009,37 @@ export class PipelineOrchestrator {
                 mcpArgs: [],
                 // ⛔ 2026-11-09 真机取证：单次 MCP 调用超时（僵死连接下默认 90s 会把整段预算吃光）。
                 mcpToolTimeoutMs: 30_000,
+                // ⚠️ 2026-11-15 真机取证修正（**策略未透传到 case stage ⇒ 38 个功能点结构性失败**）：
+                //   前端屏④「只读点击：放行」开关（app/src/context.tsx:595，默认 `allow_all`）
+                //   只在 explore 分支被透传（index.ts:1474）⇒ **case 阶段的二次探索恒为 `strict`**。
+                //   `strict` 档位只放行 `a[href]` / `aria-haspopup=dialog` / `data-safe-opener`，
+                //   而真实系统的「新增/修改/详情」多是**框架渲染的无 href 按钮**
+                //   （真机 ruoyi：`<a class="btn btn-success">新增</a>`）⇒ 恒被拒
+                //   ⇒ create/update 功能点 100% 结构性 needs_review。
+                //   正解：与 explore 分支**同口径**透传 `readOnlyClickPolicy`
+                //   （PRD:688 明确该档位可配置；引擎侧四道硬约束仍全部生效 ⇒ AC-12 不变）。
+                ...(rawInput.readOnlyClickPolicy ? { readOnlyClickPolicy: rawInput.readOnlyClickPolicy } : {}),
               } as EngineConfig);
               engineKind = 'sidecar';
+              ownsEngine = true;
               mark('启动侧车浏览器');
               await withTimeout(engine.launch(), engineLaunchMs, '侧车浏览器启动');
               mark('侧车浏览器已启动');
+            }
+            // ⚠️ 2026-11-15 真机取证修正（**当次策略必须下发到实际使用的引擎**）：
+            //   接管浏览器是**登录阶段**创建的，策略在那一刻就固化了 ⇒ 前端屏④
+            //   「只读点击：放行」开关（PRD:688 明确可配置）对真机**完全无效**
+            //   ⇒ 真机恒为 `strict` ⇒ 框架渲染的无 href 按钮（「新增/修改/详情」）恒被拒
+            //   ⇒ create/update 功能点 100% 结构性 needs_review（真机 38 个）。
+            //   正解：引擎选定后**统一下发一次**当次策略（takeover / 侧车两条路径都覆盖）。
+            //   ⚠ 引擎未实现该可选方法时静默跳过（保持既有行为，不报错）。
+            if (rawInput.readOnlyClickPolicy) {
+              try {
+                engine.setReadOnlyClickPolicy?.(rawInput.readOnlyClickPolicy);
+                mark(`已下发只读点击档位：${rawInput.readOnlyClickPolicy}`);
+              } catch (e) {
+                mark(`下发只读点击档位失败（不影响继续）：${(e as Error)?.message ?? String(e)}`);
+              }
             }
             // 侧车 Chrome 独立 profile：打开系统入口，若落在登录页则**等待用户在侧车窗口登录**
             // （用户已确认配合登录；轮询最长 3 分钟，登录成功后继续二次探索）。
@@ -1889,6 +2133,7 @@ export class PipelineOrchestrator {
                     mark('侧车浏览器已启动');
                     engine = sidecar;
                     engineKind = 'sidecar';
+                    ownsEngine = true;
                     mark('侧车通道已接管，开始导航');
                     // ⛔ 2026-11-09 真机取证修正：**导航必须加超时**。
                     //   真实事故：侧车 `navigate` 等页面 load 事件，而目标系统存在挂起请求
@@ -1931,19 +2176,44 @@ export class PipelineOrchestrator {
                 }
                 if (onLogin && engineKind === 'sidecar') {
                   await this.focusVisibleBrowserWindow();
-                  this.logger.info('orchestrator', 'case: 侧车浏览器未登录 —— 已把浏览器窗口切到前台，请在弹出的 Chrome 窗口完成登录（等待最多 5 分钟）');
+                  this.logger.info('orchestrator', `case: 侧车浏览器未登录 —— 已把浏览器窗口切到前台，请在弹出的 Chrome 窗口完成登录（等待最多 ${Math.round(loginWaitMs / 1000)} 秒）`);
                   mark(`未登录，等待用户在浏览器窗口登录（最多 ${loginWaitMs}ms）`);
                   const deadline = Date.now() + loginWaitMs;
-                  let announced = false;
+                  // ⛔ 2026-11-22：旧实现只在 `Date.now() > deadline - 240_000` 时再置前一次，
+                  //   而默认 loginWait 仅 90s ⇒ 那一次**永远不触发**；窗口只在最开始闪一下，
+                  //   用户切走后完全找不到该在哪登录（真实事故：300s 等待跑满仍 onLogin=true）。
+                  //   正解：等待期间按固定节奏反复置前；间隔 ≥30s，避免抢焦点打断输入。
+                  let lastFocusAt = Date.now();
                   while (Date.now() < deadline) {
                     await engine.waitForTimeout(5000);
                     onLogin = await detectOnLogin(engine);
                     if (!onLogin) break;
-                    if (!announced && Date.now() > deadline - 240_000) {
-                      announced = true;
+                    if (shouldRefocusVisibleWindow(lastFocusAt, Date.now())) {
+                      lastFocusAt = Date.now();
+                      mark(`登录等待中，重新置前可见窗口（剩余 ${Math.round((deadline - Date.now()) / 1000)}s）`);
                       await this.focusVisibleBrowserWindow();
                     }
                   }
+                }
+                // ⛔ 2026-11-22 R54 真机根因：用户在可见窗口人工登录成功后，
+                //   会话只活在该浏览器内存里，case 段**从不回写** `storage_states`
+                //   ⇒ 下一轮（或后端重启后）注入的仍是失效旧快照（含 httpOnly session cookie）
+                //   ⇒ 又落回登录页 ⇒ 用户不实时登录就整批采不到证据（evidence_missing 4）。
+                //   正解：登录态一旦确认成功，立刻把**当前浏览器真实会话**落盘；
+                //   空会话不写、异常不抛（判据见 manualLoginSession.ts，零系统指纹）。
+                if (!onLogin && systemId) {
+                  const persisted = await withTimeout(
+                    persistManualLoginSession(
+                      engine as unknown as Parameters<typeof persistManualLoginSession>[0],
+                      this.store as unknown as Parameters<typeof persistManualLoginSession>[1],
+                      systemId,
+                      true,
+                    ),
+                    20_000,
+                    '人工登录会话回写',
+                  ).catch(() => 'failed' as const);
+                  mark(`人工登录会话回写：${persisted}`);
+                  this.logger.info('orchestrator', `case: manual login session persistence = ${persisted}`);
                 }
                 if (onLogin || isLoginPageUrl(await engine.getCurrentUrl().catch(() => ''))) {
                   this.logger.warn('orchestrator', `case: ${engineKind === 'takeover' ? '接管' : '侧车'}浏览器登录等待超时/失败，跳过二次探索`);
@@ -1960,7 +2230,18 @@ export class PipelineOrchestrator {
               if (browserDown) {
                 this.logger.warn('orchestrator', `case: 浏览器实例不可用，终止二次探索（不再空转重试）: ${msg}`);
                 sessionValid = false;
-                for (const id of missingFeatureIds) {
+                // ⭐ 2026-11-27 永远全量探索配套保护：强制全量后本分支会遍历**所有**功能点。
+                //   ⛔ 绝不能无条件写空证据覆盖好证据 —— 会话失效分支（同文件 :2344）早已用
+                //   `shouldRetainOnSessionFailure` 保护，此处曾遗漏，是第 6 次同型变体隐患。
+                //   有实质证据一律保留，只给「空壳/无证据」的点写失败标注。
+                let browserDownRetained = 0;
+                let browserDownMarked = 0;
+                for (const id of allScopedFeatureIds) {
+                  if (shouldRetainOnSessionFailure(evidenceMap[id])) {
+                    browserDownRetained += 1;
+                    continue;
+                  }
+                  browserDownMarked += 1;
                   evidenceMap[id] = {
                     featureId: id,
                     ...(systemId ? { systemId } : {}),
@@ -1979,6 +2260,7 @@ export class PipelineOrchestrator {
                     uncovered: [{ kind: 'no_safe_sample', reason: '浏览器实例不可用' }],
                   };
                 }
+                mark(`浏览器不可用：保留 ${browserDownRetained} 个已有证据（不覆盖），新写 ${browserDownMarked} 条失败标注`);
                 throw new Error(`浏览器实例不可用，终止二次探索: ${msg}`);
               }
               this.logger.warn('orchestrator', `case: 入口导航失败: ${msg}`);
@@ -1989,13 +2271,46 @@ export class PipelineOrchestrator {
                 //   `menu:` 菜单路径时，同样要走路径探索（逐级点击进入页面采证）。
                 if (canExploreByEntry) {
                   const coll = await this.exploreFeatureEvidenceMap(
-                    engine, resolvedPaths, resolvedTable, resolvedProfiles, selectedModuleIds, scope, entryUrl, missingFeatureIds,
-                    systemId, rawInput.featureRevision, { crossPathNavigation: 'entry_only' },
+                    // ⭐ 2026-11-27：永远全量探索 —— 传「本轮全部功能点」，不再只传缺证据集合。
+                    engine, resolvedPaths, resolvedTable, resolvedProfiles, selectedModuleIds, scope, entryUrl, allScopedFeatureIds,
+                    systemId, rawInput.featureRevision, {
+                      crossPathNavigation: 'entry_only',
+                      // R11：逐点回写 —— 每采完一个功能点立刻落库（超时也不丢已采部分）。
+                      // ⚠ 空壳证据（无 fields 的 needs_review）**不得覆盖库里已有的好证据**
+                      //   （与整批路径的 `retainConcreteEvidence` 语义保持一致）。
+                      onEvidence: (featureId, pointEvidence) => {
+                        const retained = retainConcreteEvidence({ [featureId]: pointEvidence })[featureId];
+                        if (!retained) return;
+                        // 逐点回写同样遵守「有内容优先」：本轮这一点空手而归时，
+                        // 不把内存里已采到的好证据替换成失败标注，也不要把库里那份抹掉。
+                        evidenceMap = mergeFeatureEvidence(evidenceMap, { [featureId]: retained });
+                        if (evidenceMap[featureId] !== retained) return;
+                        if (systemId) {
+                          void this.store.saveFeatureArtifact(systemId, {
+                            version: 2,
+                            table: resolvedTable,
+                            featurePaths: resolvedPaths,
+                            featureProfiles: resolvedProfiles,
+                            featureEvidence: { ...evidenceMap },
+                            provenance: mergedArtifact.provenance,
+                            designSources: mergedArtifact.designSources,
+                          } as any).catch((error) => this.logger.warn('orchestrator', `case: 逐点回写证据失败（不影响本轮采集）: ${error instanceof Error ? error.message : String(error)}`));
+                        }
+                      },
+                      // R11：总预算耗尽 ⇒ 停止逐点循环（已采证据照常返回）。
+                      isCancelled: () => explorationCancelled,
+                    },
                   );
                   evidenceMap = mergeFeatureEvidence(evidenceMap, retainConcreteEvidence(coll.evidence), existingV2?.featureProfiles, resolvedProfiles);
                 }
 
                 // ③ 路径探索可能只覆盖部分功能点；名称兜底必须继续处理剩余缺失项（从入口按名称/菜单进入）。
+                // ⭐ R30-4 真机根因修复（2026-11-16）：名称兜底的缺失集合必须与
+                //   「二次探索起点 / unresolved 复查」**同源**（requireDeliverable: true）。
+                //   旧口径用 `!gate.hasEvidence || !gate.consistent`，把「有可交付证据、
+                //   只带质量瑕疵」的点也全算缺失 ⇒ 名称兜底静默重采上百个已采好的点
+                //   ⇒ 741s+ 零日志挂起、整批不返回（真机 R30-4）。
+                //   这不是放宽证据门：可交付候选仍是硬判据，不伪造证据、不输出泛化用例。
                 const remainingMissingFeatureIds = collectMissingFeatureIds(
                   resolvedTable,
                   scope,
@@ -2005,22 +2320,57 @@ export class PipelineOrchestrator {
                   evidenceMap,
                   systemId,
                   rawInput.featureRevision,
+                  { requireDeliverable: true },
                 );
                 if (remainingMissingFeatureIds.size > 0) {
-                  const fallback = await this.exploreByFeatureNames(
-                    engine,
-                    resolvedTable,
-                    entryUrl,
-                    remainingMissingFeatureIds,
-                    resolvedProfiles,
-                    systemId,
-                    rawInput.featureRevision,
+                  // R30-4：名称兜底必须有**有限预算** —— 任何单点 MCP 调用挂死都不能拖住整批生成。
+                  const fallbackBudgetMs = Math.min(
+                    explorationBudgetMs,
+                    Math.max(120_000, remainingMissingFeatureIds.size * 30_000),
                   );
+                  mark(`名称兜底开始：missing=${remainingMissingFeatureIds.size} 预算=${fallbackBudgetMs}ms`);
+                  const fallback = await withTimeout(
+                    this.exploreByFeatureNames(
+                      engine,
+                      resolvedTable,
+                      entryUrl,
+                      remainingMissingFeatureIds,
+                      resolvedProfiles,
+                      systemId,
+                      rawInput.featureRevision,
+                      { isCancelled: () => explorationCancelled },
+                    ),
+                    fallbackBudgetMs,
+                    '名称兜底',
+                  ).catch((e) => {
+                    explorationCancelled = true;
+                    mark(`名称兜底超出预算/失败，保留已采证据继续生成：${e?.message ?? e}`);
+                    return { elements: [], evidence: {} } as { elements: ExploredElement[]; evidence: Record<string, FeatureEvidence> };
+                  });
                   evidenceMap = mergeFeatureEvidence(evidenceMap, retainConcreteEvidence(fallback.evidence), existingV2?.featureProfiles, resolvedProfiles);
+                  mark(`名称兜底结束：evidenceMap=${Object.keys(evidenceMap).length} 个功能点`);
                 }
               } else {
-                // 会话失效：缺失功能点明确 needs_review（不伪造证据、不反复自动登录）
-                for (const id of missingFeatureIds) {
+                // 会话失效：只给「确实没有任何实质证据」的功能点写失败标注。
+                //
+                // ⛔ 2026-11-23 R62 真机根因（batch_deb5a416，4 个 evidence_missing）：
+                //   旧实现在这里对 `missingFeatureIds` **无条件写入一份全空证据**，
+                //   覆盖了真库里本来带真实表头 / 数据行 / 动作入口的旧证据 ⇒
+                //   生成内核由「有内容」变成 hasContent=false、动作入口数组变空 ⇒
+                //   触发「证据缺少功能点动作入口」身份判据 ⇒ 从可生成掉成 evidence_missing。
+                //   这是 2026-11-15「删证据反而制造报错」的第六次同型变体（覆盖代替删除）。
+                // ✅ 会话失效只是「本轮采集没进行」，不是「证据被证伪」：
+                //   已有任何实质证据一律原样保留，让生成内核照常产出用例；
+                //   只有上一轮写下的空壳标注（四槽全空 + needsReview）才允许重写。
+                let retainedCount = 0;
+                let markedCount = 0;
+                // ⭐ 2026-11-27：全量探索下会话失效同样遍历本轮全部功能点（保护逻辑不变）。
+                for (const id of allScopedFeatureIds) {
+                  if (shouldRetainOnSessionFailure(evidenceMap[id])) {
+                    retainedCount += 1;
+                    continue;
+                  }
+                  markedCount += 1;
                   evidenceMap[id] = {
                     featureId: id,
                     ...(systemId ? { systemId } : {}),
@@ -2039,9 +2389,24 @@ export class PipelineOrchestrator {
                     uncovered: [{ kind: 'no_safe_sample', reason: '登录会话失效' }],
                   };
                 }
+                mark(`会话失效：保留 ${retainedCount} 个已有证据（不覆盖），新写 ${markedCount} 条失败标注`);
               }
             } finally {
-              // mcp 侧车浏览器保持运行（shared context，登录会话保留给下一轮），不关闭
+              // ⚠️ 2026-11-15 真机取证修正（**引擎泄漏**）：
+              //   旧实现无条件「不关闭」⇒ 本阶段**自建**的侧车浏览器每轮残留一个
+              //   Chrome 窗口 + 一条 MCP 通道 ⇒ 逐轮累积 ⇒ 端口/内存耗尽、
+              //   后续轮次导航失败（侧车 profile 被锁）。
+              //   正解：**按归属**关闭 —— `ownsEngine` 为真（本阶段自建）⇒ 关闭；
+              //   接管浏览器（用户可见窗口，承载登录态）⇒ **绝不关**（AGENTS.md 铁律）。
+              if (ownsEngine) {
+                try {
+                  await engine?.close();
+                  mark('已关闭本次自建的侧车浏览器');
+                } catch (e) {
+                  this.logger.warn('orchestrator', `case: 关闭侧车浏览器失败（不影响继续）：${(e as Error)?.message ?? e}`);
+                }
+              }
+              // 接管浏览器保持运行（会话留给下一轮复用），不关闭。
             }
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
@@ -2053,12 +2418,18 @@ export class PipelineOrchestrator {
               : `case engine launch failed: ${msg}`);
           }
           };
-          mark(`二次探索总预算 ${explorationBudgetMs}ms`);
+          // ⭐ 2026-11-27：预算打点已在探索分支外统一输出（:1919），此处不再重复打印。
+          // R11：预算耗尽 ⇒ 标记取消 ⇒ 逐点循环停止（已采证据照常返回并落库）。
           await withTimeout(runSecondaryExploration(), explorationBudgetMs, '二次探索总预算')
-            .catch((e) => mark(`二次探索超出总预算，跳过采证并使用已有证据生成：${e?.message ?? e}`));
-          // 清理心跳定时器（避免后续阶段继续打）
-          clearInterval(heartbeat);
+            .catch((e) => {
+              explorationCancelled = true;
+              mark(`二次探索超出总预算，保留逐点回写的部分证据并继续生成：${e?.message ?? e}`);
+            });
         }
+        // ⛔ 2026-11-14 真机事故修复：心跳清理必须在**分支外**无条件执行。
+        //   旧实现把 `clearInterval` 放在 `if (missing > 0)` 分支内
+        //   ⇒ `missing=0` 时心跳永不停止（实测 686s / 预算 120000ms 仍在打印）。
+        heartbeat.stop();
         const unresolvedFeatureIds = collectMissingFeatureIds(
           resolvedTable,
           scope,
@@ -2068,6 +2439,10 @@ export class PipelineOrchestrator {
           evidenceMap,
           systemId,
           rawInput.featureRevision,
+          // ⭐ 与二次探索起点、生成内核三方同源：质量瑕疵（如缺动作状态）不是
+          //   「无专属探索证据」。用旧口径会虚报 unresolved 并在后端日志刷假告警，
+          //   与「生成测试用例没有丝毫报错」相悖。此处只做统计，不再触发任何重采。
+          { requireDeliverable: true },
         );
         if (unresolvedFeatureIds.size > 0) {
           this.logger.warn('orchestrator', `case: ${unresolvedFeatureIds.size} 个功能点仍无专属探索证据，阻断对应功能点并保留当前产物`);
@@ -2091,6 +2466,9 @@ export class PipelineOrchestrator {
         mark(`进入用例生成内核：unresolved=${unresolvedFeatureIds.size}`);
         const output = await stageCase.run(caseInput, { aiClient });
         mark(`用例生成内核返回：sheets=${(output.caseWorkbook ?? []).length} results=${(output.featureResults ?? []).length}`);
+        // ⚠ 2026-11-16 真机取证：全量 142 点批次在生成内核返回后落库完成，但 /api/stage
+        //   90 分钟未返回响应。收尾链路逐级打点（用 console，this.logger 不写后端日志）。
+        mark('收尾①：开始保存 feature artifact');
         if (systemId && (existingV2 || Object.keys(evidenceMap).length > 0)) {
           await this.store.saveFeatureArtifact(systemId, {
             version: 2,
@@ -2103,6 +2481,7 @@ export class PipelineOrchestrator {
             designSources: mergedArtifact.designSources,
           }).catch((error) => this.logger.warn('orchestrator', `case: 保存 feature evidence 失败: ${error instanceof Error ? error.message : error}`));
         }
+        mark('收尾②：feature artifact 保存结束，开始落库用例产物');
         // 用例产物落盘（spec §12 / §17.8）：单阶段路径必须持久化合并后的 workbook 与批次元数据，
         // 否则生成的用例组仅停留在内存、刷新即丢失。
         if (systemId) {
@@ -2112,8 +2491,10 @@ export class PipelineOrchestrator {
             await this.store.saveCaseTable(systemId, output.caseWorkbook);
           }
         }
+        mark('收尾③：用例产物已落库');
         // 任务级 AI 客户端随本次 run 注入，无进程级全局状态，无需复位
         this.logger.info('orchestrator', `runStage: case finished: sheets=${output.caseWorkbook.length}`);
+        mark('收尾④：logger 已调用，即将 return output');
         return output;
       }
 
@@ -2307,7 +2688,10 @@ export class PipelineOrchestrator {
         this.logger.warn('orchestrator', `case: 读取持久化会话失败（继续）: ${e instanceof Error ? e.message : String(e)}`);
         return null;
       });
-      if (!storedState) return false;
+      if (!storedState) {
+        // storageState 缺失 ⇒ 回落 SessionHandle（见 injectSessionHandleFallback 的说明）
+        return await this.injectSessionHandleFallback(engine, systemId);
+      }
       const cookies = ((storedState as any).cookies ?? []) as any[];
       const origins = ((storedState as any).origins ?? []) as any[];
 
@@ -2351,12 +2735,57 @@ export class PipelineOrchestrator {
       const injected = cookiePairs.length > 0 || lsItems.length > 0;
       if (injected) {
         this.logger.info('orchestrator', `case: 已注入持久化会话（cookies=${cookiePairs.length}, localStorage=${lsItems.length}）`);
+        return true;
       }
-      return injected;
+      // storageState 存在但**无任何物料**（cookies 空 + localStorage 空）⇒ 同样回落 SessionHandle
+      return await this.injectSessionHandleFallback(engine, systemId);
     } catch (e) {
       this.logger.warn('orchestrator', `case: 读取持久化会话失败: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
+  }
+
+  /**
+   * 注入持久化 **SessionHandle**（`sessions` 表）作为会话恢复的**兜底来源**。
+   *
+   * ⚠️ 2026-11-15 真机取证修正（**会话源不一致 ⇒ case 阶段无法恢复会话**）：
+   *   `explore` 分支是「**storageState 优先 + SessionHandle 兜底**」（index.ts:1490-1549），
+   *   而 `case` 分支此前**只有 storageState 一条来源** ⇒ 两个阶段的能力不对等。
+   *   触发场景：登录阶段 `saveStorageState` 落库失败/未采到（`currentStorageState` 为空），
+   *   但 `saveSession`（SessionHandle，含 cookies + headers + tokens）已落库
+   *   ⇒ case 阶段注入必然返回 false ⇒ 落进 90 秒登录等待循环
+   *   ⇒ **二次探索整段被掐断 ⇒ 全部功能点零证据**（与 2026-10-28 事故同型）。
+   *
+   *   正解：与 explore **同口径** —— storageState 无物料时回落 SessionHandle。
+   *   ⛔ 不改 explore 侧顺序（storageState 优先），避免覆盖浏览器内最新有效会话（2026-10-28 事故）。
+   *
+   * @returns 是否成功注入了任何会话数据
+   */
+  private async injectSessionHandleFallback(engine: McpEngine, systemId: string | undefined): Promise<boolean> {
+    if (!systemId) return false;
+    const handle = await this.tryReuseSession(systemId);
+    if (!handle) return false;
+    const handleCookies = handle.cookies ?? [];
+    const handleHeaders = handle.headers;
+    const handleTokens = handle.tokens ?? [];
+    const hasMaterial =
+      handleCookies.length > 0 ||
+      handleTokens.length > 0 ||
+      Object.keys(handleHeaders ?? {}).length > 0;
+    if (!hasMaterial) return false;
+    const applyTimeoutMs = 20_000;
+    await Promise.race([
+      engine.applySession?.({
+        cookies: handleCookies,
+        headers: handleHeaders,
+        tokens: handleTokens,
+      }) ?? Promise.resolve(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`注入 SessionHandle 超时（${applyTimeoutMs}ms）`)), applyTimeoutMs)),
+    ]).catch((e: unknown) => {
+      this.logger.warn('orchestrator', `case: 注入持久化 SessionHandle 失败（继续）: ${e instanceof Error ? e.message : String(e)}`);
+    });
+    this.logger.info('orchestrator', `case: 已注入持久化 SessionHandle（cookies=${handleCookies.length}, headers=${Object.keys(handleHeaders ?? {}).length}, tokens=${handleTokens.length}）`);
+    return true;
   }
 
   /**

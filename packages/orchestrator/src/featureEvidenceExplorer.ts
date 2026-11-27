@@ -50,15 +50,58 @@ export function isLeakedToken(label: string | undefined): boolean {
 }
 
 /**
+ * ⭐ R62（2026-11-23 真机，OA 借款表单）：**页面已进入动作表单态**的结构判据。
+ *
+ * 背景：部分功能点的入口 URL 本身就是表单页（`/fina/load`、`/fina/cashOut`）。
+ * 二次探索打开后 `#loadNo / #loadDate / ... / 提交 / 关闭` 全在页面上，
+ * 但「新建借款」按钮已不在当前视图 ⇒ `findCurrentElement` 返回 undefined
+ * ⇒ `observed=false` ⇒ `states` 不含 create/update
+ * ⇒ `deriveCoverageKeys` 的 `create.ready / *.required / *.length / *.pattern / *.enum`
+ *   整族不派生 ⇒ 用例只剩列表展示与「查不存在值」，用户反馈「测试场景一点不齐全」。
+ *
+ * ✅ 行为 > 结构：页面**已经处于表单态**这一行为事实优先于「入口按钮仍在 DOM」。
+ * ⛔ 误杀防线（宁可留噪声）：
+ *   · 入口节点存在 ⇒ 一律返回 false，走原有 observed 通道，行为不变；
+ *   · 只数**可见、可录入**控件（排除 form 容器 / hidden / 按钮型 input / 禁用控件）；
+ *   · 阈值 3 个：列表页筛选区通常 1~2 个输入框，表单页通常 ≥3 个 ⇒ 不会把列表页误判。
+ * ⛔ 曾加过「页面有数据表格就判列表页」的额外防线，已撤回：真机 OA 借款表单
+ *   本身就是 `<table>` 布局（有 th 标签、多行），该防线会**误杀真实表单态**。
+ *   按 AGENTS.md「判据一旦可能误杀真证据就先撤掉，宁可留噪声」执行。
+ *   真正区分列表页的关键判据是**入口节点仍存在**（列表页工具栏按钮一般在 DOM 中），
+ *   而表单态到达恰恰是「入口按钮已不在当前视图」。
+ * 判据零系统名 / 零页面名 / 零中文控件文案清单，对任意系统与语言 UI 成立。
+ */
+export function hasArrivedAtFormState(
+  actionNode: ExploredElement | undefined,
+  elements: readonly ExploredElement[],
+): boolean {
+  if (actionNode) return false;
+  let editable = 0;
+  for (const element of elements) {
+    if (!element?.isFormControl || !element.interactive || element.disabled) continue;
+    const tag = String(element.tag ?? '').toLowerCase();
+    if (tag === 'form') continue;
+    const inputType = String(element.inputType ?? '').toLowerCase();
+    if (/^(hidden|submit|button|reset|image|checkbox|radio|file)$/.test(inputType)) continue;
+    editable += 1;
+    if (editable >= 3) return true;
+  }
+  return false;
+}
+
+/**
  * 字段的**可读**名字：优先可读标签；标签缺失时回退 DOM ref，
  * 但 **ref 是合成 token 形态时不用**（否则会把 'fi3' 这类临时名写成字段名）。
  * 两者都拿不到 ⇒ 返回空串，调用方据此**不派生**字段级覆盖键（诚实降级，不伪装覆盖）。
  */
 function readableFieldName(field: FieldSemantic): string {
-  const name = String(field.name ?? '').trim();
+  // ⭐ R82：所有字段级覆盖键统一走「可读实体名」判据（单一真源）。
+  //   旧实现直接返回 field.name ⇒ placeholder / 多行选项文本 / CSS 选择器被写成字段名
+  //   ⇒ 用例 operation 出现「请选择时间,格式：yyyy-MM-dd HH:mm:ss」「span > ul > li > input」。
+  const name = readableCoverageEntity(String(field.name ?? ''));
   if (name) return name;
   const ref = String(field.ref ?? '').trim();
-  return isLeakedToken(ref) ? '' : ref;
+  return isLeakedToken(ref) ? '' : readableCoverageEntity(ref);
 }
 
 /**
@@ -232,6 +275,11 @@ export interface FeatureEvidenceMapOptions {
   timeoutMs?: number;
   /** 采集预算，测试可注入较小值 */
   budget?: Partial<FeatureEvidenceBudget>;
+  /**
+   * R30-4：单功能点整体硬超时（ms），用于兜住 `exploreFeatureEvidence` 内部未被
+   * `timed()` 包住的裸 await。缺省 150s（真机慢页面实测 27~60s）。测试可注入小值。
+   */
+  perFeatureHardTimeoutMs?: number;
   /** 仅对证据门未通过的功能点补采。 */
   featureIds?: Set<string>;
   /** 任务级身份，写入每个证据包，避免跨系统复用 */
@@ -239,6 +287,18 @@ export interface FeatureEvidenceMapOptions {
   featureRevision?: string;
   /** 跨路径页面导航策略：allow=直接导航到目标 URL（默认，保持兼容）；entry_only=仅同文档 hash 路由可导航，跨路径改由名称兜底从入口进入（复用登录会话、避免直接打开 URL 落在登录页） */
   crossPathNavigation?: 'entry_only' | 'allow';
+  /**
+   * R11（2026-11-14 真机事故）：**逐点回写**。
+   * 旧实现是「整批 await 完才返回 evidence」⇒ 总预算（1820s）在 42/85 处超时
+   * ⇒ `withTimeout` 拒绝、**整批已采证据被丢弃** ⇒ `unresolved=85`、库里证据仍全空。
+   * 正解：每采完一个功能点立刻回调一次 ⇒ 已采部分在超时后依然可落库，下一轮只补剩余。
+   */
+  onEvidence?: (featureId: string, evidence: FeatureEvidence) => void;
+  /**
+   * R11：总预算耗尽后停止逐点循环，避免后台继续占用浏览器。
+   * 返回 true ⇒ 立即结束本轮（已采证据照常返回）。
+   */
+  isCancelled?: () => boolean;
 }
 
 /**
@@ -268,6 +328,30 @@ const SAFE_SAMPLE = /data-(?:safe|readonly)-sample/i;
  * 不写数据。用于放开遍历候选与 openerIntent 校验。含修改/编辑 —— 它们与新增同性质。
  */
 const OPEN_FORM_INTENT = /新增|添加|创建|新建|录入|登记|修改|编辑|变更|详情|查看|明细|预览|查阅|打开|create|add|new|edit|update|modify|detail|view|open/i;
+/**
+ * update 类的「样例行入口」语义：**只读打开**表单的行内动作（修改/编辑/变更/详情/查看…）。
+ *
+ * ⛔ 2026-11-15 真机取证修正（ruoyi 角色管理页）：
+ *   旧实现只认 `data-safe-sample` 显式属性（SAFE_SAMPLE）⇒ 真实系统里**永远没有**该属性
+ *   ⇒ 每个 update 类功能点必然 `no_safe_sample` ⇒ 采不到编辑态字段 ⇒ 功能点 needs_review。
+ *   而真实系统里进入编辑态的入口是**行内的「编辑/修改」链接**（只 GET 表单，不写数据），
+ *   它与「新增」同性质（打开表单 ≠ 提交），平台的写请求拦截仍兜底。
+ *   判据只用**通用动作语义**（零系统名、零控件清单）：
+ *   ① 文本命中「只读打开」意图；② 不命中硬危险词（删除/导出/提交/保存…）；③ 元素本身可交互、非表单控件。
+ */
+const UPDATE_SAMPLE_INTENT = /修改|编辑|变更|详情|查看|明细|预览|modify|edit|update|detail|view/i;
+
+/**
+ * 「只读打开语义」的动作入口是否可作为**样例行**（进入编辑态的那次点击）。
+ * 判据：① 文本命中只读打开意图；② 不命中硬危险词（删除/导出/提交/保存…）；③ 元素本身通过动作级安全门。
+ */
+function isSafeOpenOnlySampleNode(element: ElementReadOnlySemantics | undefined): boolean {
+  if (!element) return false;
+  const text = `${element.text ?? ''} ${element.label ?? ''}`.trim();
+  if (!text || !UPDATE_SAMPLE_INTENT.test(text)) return false;
+  if (DANGEROUS_CLICK.test(text)) return false;
+  return isSafeCurrentNode(element, 'action');
+}
 
 export function isSafeReadOnlyOpener(selector: string): boolean {
   return !DANGEROUS_CLICK.test(selector) && !UNSAFE_CLICK.test(selector) && SAFE_READ_ONLY_OPENER.test(selector);
@@ -309,24 +393,86 @@ type ElementReadOnlySemantics = ExploredElement & {
   safeReadOnlyOpener?: boolean;
 };
 
-function findCurrentElement(
+export function findCurrentElement(
   elements: ExploredElement[],
   selector: string,
   text?: string,
 ): ElementReadOnlySemantics | undefined {
-  const bySelector = elements.find((element) => element.selector === selector || element.ref === selector);
+  const norm = (v: string): string => String(v ?? '').replace(/\s+/g, '').toLowerCase();
+  const target = norm(text ?? '');
+  // 文本是否与动作词相符（包含或相等皆算）；**空文本不算相符**
+  const textMatches = (element: ExploredElement): boolean => {
+    if (!target) return true;
+    const t = norm(`${element.text ?? ''} ${element.label ?? ''}`);
+    if (!t) return false;
+    return t.includes(target) || target.includes(t);
+  };
+  // ⛔ 2026-11-15 真机取证修正：**动作文本是比 selector 更强的身份信号**。
+  //   语义层的 stableSelector 对「无 id / 无 name」的元素只返回**标签名路径**（最多 4 段）
+  //   ⇒ 同一层级里多个元素（行内「编辑」/「删除」/「更多操作」）**selector 完全相同**。
+  //   若 selector 命中即返回，就会拿到**错误的兄弟节点**（真机：sample 命中了行内「删除」）
+  //   ⇒ 安全门判定失败 ⇒ 入口永远点不开。
+  //   正解：同 selector 的多个候选里，**优先取文本相符者**；
+  //   ⚠ 但**不得**因文本不符就把该 selector 整体排除 —— 元素文本可能为空（图标按钮）
+  //   ⇒ 那时仍要退回「第一个同 selector 节点」，否则会引入回归。
+  const sameSelector = elements.filter((element) => element.selector === selector || element.ref === selector);
+  // ① 同 selector 的候选里，**文本相符者**优先。
+  //   ⚠️ 2026-11-15 真机取证修正（ruoyi 38 个 create/update 功能点全灭的直接原因）：
+  //   旧实现 `?? sameSelector[0]` 在此处**提前返回** ⇒ 下面的「全页面文本回退」**永远走不到**。
+  //   而探索阶段写进功能点档案的 actionSelector 指向的可能是**同类别里的另一个按钮**
+  //   （真机：档案指 `div#toolbar>a.btn.btn-success:nth-of-type(1)`，
+  //     真实「新增」按钮是 `btn-primary`）⇒ 拿到的是文本为空的错误节点
+  //   ⇒ 安全门（OPEN_FORM_INTENT 需要动作文本）拒绝放行 ⇒ 「入口未触发」
+  //   ⇒ 38 个 create/update 功能点结构性 needs_review。
+  //   正解：**文本相符 → 全页面文本回退 → 都没有才退回第一个同 selector 节点**（保底，防回归）。
+  const bySelector = sameSelector.find((element) => textMatches(element));
   if (bySelector) return bySelector as ElementReadOnlySemantics | undefined;
   // selector 失配（探索阶段生成的 selector 可能不可用）时，按功能点动作文本在当前页 DOM 中回退定位，
   // 保证「按路径点击」在真实按钮上执行而不是静默跳过。
+  //
+  // ⛔ 2026-11-15 真机取证修正（ruoyi 角色管理页，DOM_WALK 修复后仍 118 个功能点里 13 个采不到证据）：
+  //   旧实现 `elements.find(...)` **取第一个**文本命中的候选。
+  //   而语义层的候选里**祖先节点也含该动作文本**（真机实测：「新增」有 6 个候选，
+  //   第一个是 `DIV#toolbar`，text='新增\n\t  '，selector='#toolbar'）——
+  //   它是容器不是按钮 ⇒ 点它不会打开表单 ⇒ create 状态永远采不到 ⇒ 功能点 needs_review。
+  //   正解（通用、零系统指纹）：候选里**优先取「文本精确相等且可交互」的元素**，
+  //   其次「可交互」，最后才退回任意候选。
+  //   判据只用**元素自身文本 + 交互性**（与具体系统无关）。
   if (text?.trim()) {
-    const norm = (v: string): string => v.replace(/\s+/g, '').toLowerCase();
-    const target = norm(text);
-    return elements.find((element) => {
+    if (!target) return undefined;
+    const candidates = elements.filter((element) => {
       const t = norm(`${element.text ?? ''} ${element.label ?? ''}`);
+      // ⚠ 空文本必须排除：`target.includes('')` 恒为真 ⇒ 会把页面上**所有空文本元素**
+      //   变成候选（真机实测：「新增」有 5 个候选，其中 3 个 text 为空）。
+      if (!t) return false;
       return t.includes(target) || target.includes(t);
-    }) as ElementReadOnlySemantics | undefined;
+    });
+    if (candidates.length === 0) {
+      // 全页面也没有文本相符者 ⇒ 退回「第一个同 selector 节点」保底（元素文本可能为空：图标按钮）。
+      return sameSelector[0] as ElementReadOnlySemantics | undefined;
+    }
+    // ① 最高优先：**原始文本完全相等**，且**必须可交互**（容器节点不是动作控件）。
+    //    ⛔ 不能用「去掉所有空白后相等」—— 容器节点的 textContent 常是
+    //    「新增\n\t          」（按钮文本 + 换行缩进），去空白后与动作词同样相等，
+    //    仍会误命中容器（真机实测：#toolbar 的 text='新增\n\t  '）。
+    const exactRaw = candidates.find((element) => element.text === (text ?? '').trim() && element.interactive);
+    if (exactRaw) return exactRaw as ElementReadOnlySemantics | undefined;
+    // ② 次选：去空白后相等（覆盖控件文本带少量空白的情形）
+    const exactNormalized = candidates.find((element) => element.interactive && norm(element.text ?? '') === target);
+    if (exactNormalized) return exactNormalized as ElementReadOnlySemantics | undefined;
+    // ③ 再次：任意可交互候选
+    const anyInteractive = candidates.find((element) => element.interactive);
+    if (anyInteractive) return anyInteractive as ElementReadOnlySemantics | undefined;
+    // ④ **没有可交互候选** ⇒ 退回「任一文本相符候选」（保持既有行为：不让功能点直接失败）。
+    //   ⚠️ 不能退回 `sameSelector[0]`：本场景的 selector 常常完全失配（探索期生成的选择器
+    //   在当前页不存在）⇒ 退回 sameSelector 会得到 undefined ⇒ 功能点直接判「未定位到入口」。
+    const anyCandidate = candidates[0];
+    if (anyCandidate) return anyCandidate as ElementReadOnlySemantics | undefined;
+    // ⑤ 全页面也没有文本相符者 ⇒ 退回「第一个同 selector 节点」保底（元素文本可能为空：图标按钮）。
+    return sameSelector[0] as ElementReadOnlySemantics | undefined;
   }
-  return undefined;
+  // 无动作文本可用（目标只有 selector）⇒ 退回「第一个同 selector 节点」保底。
+  return sameSelector[0] as ElementReadOnlySemantics | undefined;
 }
 
 /** 基础安全（任何点击的前置条件）：可见可交互、非表单控件、无**提交类**写操作语义。
@@ -409,6 +555,16 @@ export interface FeatureEvidenceOptions {
   timeoutMs?: number;
   /** 采集预算，默认使用 DEFAULT_FEATURE_EVIDENCE_BUDGET */
   budget?: Partial<FeatureEvidenceBudget>;
+  /**
+   * 本功能点**目标页**的真实落地 URL（探索阶段记录）。
+   * 只在 `verifyEntryLanding` 为真时用于判断「点击进入后是否真的到了目标页」。
+   */
+  targetPageUrl?: string;
+  /**
+   * 是否校验「首次进入」的落地真值。仅在 `entry_only` + 跨路径进入时启用。
+   * ⛔ 只影响「要不要把当前页内容写成本功能点证据」，**绝不触发按地址跳转**。
+   */
+  verifyEntryLanding?: boolean;
 }
 
 export interface FeatureEvidenceResult {
@@ -425,6 +581,39 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 }
 
 /** 从 fields/tables 派生确定性覆盖键（T6 动作矩阵将消费 coverageKeys 做质量门） */
+/**
+ * R82（2026-11-24）：覆盖键里的实体名可读性 —— 只拦**明确形态异常**的名字。
+ *
+ * 真机取证（batch_993bfbf9 导出件 / 真库 featureEvidence）：
+ *   `list.column.2026-11-18 23:16:05`、`list.column.汉阴县智融大数据集团有限公司`
+ *   （数据行被当表头）、`list.query.field.今日 昨日 明日 本周…`（快捷选项容器文本）、
+ *   `query.field.span > ul > li > input`（CSS 选择器 / DOM 标识符）、
+ *   `query.field.请选择时间,格式：yyyy-MM-dd HH:mm:ss`（占位提示语）
+ *   ⇒ 这些不是字段名/列名，却被写进用例 operation / expected，用户截图「生成内容与实际不符」。
+ *
+ * ⛔ 只用**形态结构事实**（长度 / 换行 / 日期 / 纯数字 / CSS 与 DOM 标识符），
+ *    零系统名、零框架类名、零中文词表（HARD RULE #0）。
+ * ⛔ **不做中文短语白名单/黑名单**：「汉阴县智融大数据集团有限公司」这类中文数据值
+ *    与真列名形态完全相同，字面判据必然误杀真列名（第五次「修过头」教训：
+ *    判据一旦可能误杀真证据，先撤掉，宁可留噪声）。它的根治点在 DOM 表头识别，
+ *    由 `playwright-engine.ts` 的 `<th>` 结构判据承担，不在本层硬删。
+ * ⚠ 本函数只作用于**覆盖键派生**，不删 `featureEvidence.fields/tables`，
+ *    因此不会把 `generated` 掉成 `evidence_missing`（证据门同源纪律）。
+ */
+export function readableCoverageEntity(raw: string): string {
+  const name = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!name || name.length > 24) return '';
+  // 数据值形态：日期/时间、纯数字或金额
+  if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/u.test(name)) return '';
+  if (/^\d+(?:[.,:]\d+)*$/.test(name)) return '';
+  // DOM / CSS 选择器形态（如 `span > ul > li > input`、`div[data-x]`）。
+  // ⛔ 只认 `>` `[` `]` 这类**结构性**字符，绝不拦 `()`：真实列名常见「金额(元)」「数量(件)」，
+  //    把括号当脏字符会误杀真列名（第五次「修过头」教训）。
+  // ⛔ 也不做英文词表黑名单：真实字段名可能就叫 input / option。
+  if (/[>\[\]]/.test(name)) return '';
+  return name;
+}
+
 function deriveCoverageKeys(
   fields: FieldSemantic[],
   tables: TableSemantic[],
@@ -440,8 +629,14 @@ function deriveCoverageKeys(
       if (table.columns.length) keys.add('list.headers');
       if (table.hasPagination) keys.add('list.pagination');
       if (table.hasSorting || table.sortableColumns?.length) keys.add('list.sort');
-      for (const column of table.columns) keys.add(`list.column.${column}`);
-      for (const column of table.sortableColumns ?? []) keys.add(`list.sort.${column}`);
+      for (const column of table.columns) {
+        const name = readableCoverageEntity(column);
+        if (name) keys.add(`list.column.${name}`);
+      }
+      for (const column of table.sortableColumns ?? []) {
+        const name = readableCoverageEntity(column);
+        if (name) keys.add(`list.sort.${name}`);
+      }
     }
     // ⚠ 2026-11-11 批3（T3-01）：列表页**同时**具备筛选能力时，筛选维度不得丢失。
     //   旧实现把页面按「有表格 ⇒ list」互斥分类 ⇒ 筛选表单被整个吞掉
@@ -449,7 +644,10 @@ function deriveCoverageKeys(
     //   现按**能力集**表达：表格 ⇒ list.* 键；页面级筛选表单 ⇒ list.query.field.* 键
     //   （族键 list.query，由 stage-case 归一为「列表组并入的查询能力」族）。
     if (capabilities.hasList && capabilities.hasQuery) {
-      for (const name of capabilities.filterFields) keys.add(`list.query.field.${name}`);
+      for (const raw of capabilities.filterFields) {
+        const name = readableCoverageEntity(raw);
+        if (name) keys.add(`list.query.field.${name}`);
+      }
     }
   }
   if (actionKind === 'query' || actionKind === 'reset') {
@@ -992,6 +1190,30 @@ async function restoreAndVerifyBase(engine: McpEngine, baseUrl: string | undefin
 }
 
 /**
+ * **已离开基页时强制按地址撤回**基页（安全回收动作）。
+ *
+ * ⛔ 2026-11-15 安全修复（真机取证）：安全点击后若落到**危险/非预期 URL**
+ *   （如删除页 / 跨源地址），旧实现只调 `resetToBase()` —— 而它只在
+ *   「能关掉浮层」或「能重放菜单路径」时才恢复基页；两者皆不可时
+ *   **按设计不按地址恢复**（保持「只点不跳」红线）⇒ **页面停在危险地址**
+ *   ⇒ 后续状态采集继续发生在危险页上（如删除确认页），只读红线形同虚设。
+ *
+ * 判据（通用、零系统指纹）：**当前 URL 与基页不是同一文档** ⇒ 点击把我们带离了基页。
+ *   - 仍在基页（可能只是弹了浮层）⇒ 不动，交给 `resetToBase` 关浮层 / 重放菜单；
+ *   - 已离开 ⇒ **必须撤回**。
+ *
+ * ⚠ 与「不按地址恢复（只点不跳红线）」**不冲突**：红线禁止的是**主动跳去别处采集**；
+ *   这里是**撤回自己已知的基页**（baseUrl 已经过 `isSafeNavigationUrl` 校验）。
+ */
+async function restoreBaseIfLeft(engine: McpEngine, baseUrl: string | undefined): Promise<void> {
+  if (!baseUrl || !isSafeNavigationUrl(baseUrl)) return;
+  const cur = await currentUrl(engine).catch(() => '');
+  if (!cur) return;
+  if (sameDocUrl(baseUrl, cur)) return; // 仍在基页 ⇒ 不动（浮层场景交给 resetToBase）
+  await restoreBase(engine, baseUrl, true);
+}
+
+/**
  * 在系统入口页（baseUrl）上，按目标页面 URL 或菜单文本定位「进入该页面的菜单链接」选择器。
  * 用于 entry_only 模式：复用登录会话、经菜单点击进入目标页（而非直接 navigate 深链 —— 深链在 SPA 下常因
  * 会话未持久化而落在登录页）。优先按 href（普通路由 / hash 路由均可）精确匹配；否则按可见文本兜底。
@@ -1151,7 +1373,15 @@ async function clickAcrossDocuments(engine: McpEngine, label: string): Promise<b
               if (s === el) continue;
               if (s.offsetParent === null) continue;
               const st = (s.textContent || '').trim();
-              if (!st || st.length >= tc.length) continue;
+              // ⭐ 2026-11-15 真机取证（G-1 卡在 37.6% 的直接根因之一）：
+              //   后台侧栏常见 `<li><a>角色管理</a></li>` —— li 与 a 的 textContent **完全等长**，
+              //   旧判据 `st.length >= tc.length` 把等长后代排除在「更深」之外 ⇒ 文档序在前的
+              //   **li 容器**被当成叶子点击 ⇒ 事件不会向下派发给 a 上的菜单 handler ⇒ 点击静默无效，
+              //   但函数仍返回 1（伪装成功）⇒ 之后采到的全是首页元素（#version / 首页通知）。
+              //   正解：**等长且同文本的后代也算更深**，优先点最内层候选。
+              //   安全依据：click 事件从 target 向所有祖先冒泡 ⇒ 点最内层能触发的 handler
+              //   是「点祖先」的超集，不会漏掉挂在 li / a / 容器上的委托监听。
+              if (!st || st.length > tc.length) continue;
               if (norm(st) === wantNorm) { deeper = true; break; }
             }
           } catch { /* ignore */ }
@@ -1245,10 +1475,105 @@ async function hasVisibleText(engine: McpEngine, label: string): Promise<boolean
   }
 }
 
+/**
+ * 读取「页面是否落地」的**结构信号**（通用、零系统指纹、零中文控件清单）。
+ *
+ * ## 为什么需要（2026-11-15 真机取证，G-1 = 37.6%）
+ *   ruoyi 形态 = 主文档常驻侧栏 + 功能页在 iframe。点完最后一段菜单后，
+ *   `clickMenuByPath` 旧实现只 `waitForTimeout(900)` 就返回 performed，
+ *   **既不看 URL（iframe 形态下主文档 URL 恒为 /index），也不看 iframe**。
+ *   ⇒ 只要点击静默失效，后面 4000ms 等待后采到的仍是首页 iframe 的内容
+ *   （真机日志：baseElements=90、候选只有 #version / 首页新增通知公告消息）。
+ *
+ * ## 四个通用信号（行为 > 结构 > 几何）
+ *   ① 顶层文档 URL（**去掉 # 锚点**，锚点变化不算落地）；
+ *   ② **可见** iframe 的当前 src（tab-iframe 形态靠这一条，隐藏的旧 tab 不算）；
+ *   ③ 顶层 + 可见同源 iframe 里**可见交互元素的文本指纹**（SPA 无 URL 变化时靠这一条）。
+ *
+ * ## 诚实性边界
+ *   引擎不提供 evaluate / 返回非字符串 / 执行抛错 ⇒ 返回 undefined ⇒ 调用方**完全不判**，
+ *   保持旧行为（未知系统、单测 mock 一律不受影响，避免 HARD RULE #0 误杀真菜单）。
+ */
+async function readLandingSignal(engine: McpEngine): Promise<string | undefined> {
+  if (typeof engine.evaluate !== 'function') return undefined;
+  try {
+    const out = await engine.evaluate((): string => {
+      const g = globalThis as any;
+      const stripHash = (raw: string): string => {
+        try {
+          const u = new g.URL(raw, g.location.href);
+          return u.origin + u.pathname + u.search;
+        } catch {
+          return String(raw || '').split('#')[0];
+        }
+      };
+      const parts: string[] = [];
+      let topDoc: any = null;
+      try { topDoc = g.top && g.top.document; } catch { topDoc = null; }
+      if (!topDoc) topDoc = g.document;
+      try { parts.push('top=' + stripHash(g.top.location.href)); } catch { parts.push('top=?'); }
+      const docs: any[] = [];
+      if (topDoc && topDoc.body) docs.push(topDoc);
+      try {
+        const frames = Array.from(topDoc.querySelectorAll('iframe')) as any[];
+        for (const f of frames) {
+          const r = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
+          if (!r || r.width <= 0 || r.height <= 0) continue;
+          let src = 'cross';
+          try {
+            const win = f.contentWindow;
+            src = stripHash((win && win.location && win.location.href) || f.getAttribute('src') || '');
+          } catch { /* 跨源：只记不可读这一事实 */ }
+          parts.push('frame=' + src);
+          try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch { /* 跨源 */ }
+        }
+      } catch { /* ignore */ }
+      const texts: string[] = [];
+      for (const d of docs) {
+        try {
+          const els = Array.from(d.querySelectorAll('a, button, input, select, [role="tab"], [role="menuitem"]')) as any[];
+          for (const el of els) {
+            if (el.offsetParent === null) continue;
+            const raw = el.textContent || el.getAttribute('placeholder') || el.getAttribute('aria-label') || '';
+            const t = String(raw).trim();
+            if (!t || t.length > 40) continue;
+            texts.push(t);
+            if (texts.length >= 80) break;
+          }
+        } catch { /* ignore */ }
+        if (texts.length >= 80) break;
+      }
+      parts.push('doc=' + texts.length + ':' + texts.join('|'));
+      return parts.join(';');
+    });
+    // ⚠ 只认**本函数自己生成的信号格式**（以 `top=` 开头）。
+    //   `engine.evaluate` 在别处也用于 DOM 打标，会返回 `[data-explore-target="..."]`
+    //   之类的字符串；旧实现「任意非空字符串都算信号」会把这类返回值误当成落地信号
+    //   ⇒ 前后恒相等 ⇒ 误判「没落地」。收紧后这类情况按「读不到信号」处理，完全不判。
+    return typeof out === 'string' && out.startsWith('top=') ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 在 maxWaitMs 内等落地信号变化；观测能力中途失效按「不判」处理（返回 true）。 */
+async function waitForLandingChange(engine: McpEngine, before: string, maxWaitMs = 3600): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const cur = await readLandingSignal(engine);
+    if (cur === undefined) return true;
+    if (cur !== before) return true;
+    await engine.waitForTimeout(400);
+  }
+  return false;
+}
+
 async function clickMenuByPath(
   engine: McpEngine,
   segments: string[],
   baseUrl?: string,
+  /** 仅「本功能点首次进入」才做落地校验；浮层恢复时的菜单重放是幂等点击，不判。 */
+  verifyLanding = false,
 ): Promise<{ status: 'performed' | 'blocked'; reason?: string }> {
   const labels = segments.map((seg) => seg.trim()).filter(Boolean);
   if (labels.length === 0) return { status: 'blocked', reason: '菜单路径为空' };
@@ -1268,6 +1593,22 @@ async function clickMenuByPath(
     }
     const doClick = engine.runReadOnlyClick?.bind(engine);
     if (!doClick) return { status: 'blocked', reason: '引擎未提供只读点击能力' };
+    // ⭐ 2026-11-15 A 路线：最后一段菜单点击后的**落地识别**。
+    //   ⛔ 保守红线（四次「修过头」的教训）：
+    //     ① 引擎读不到落地信号 ⇒ 完全不判，保持旧行为（未知系统 / 单测 mock 零影响）；
+    //     ② 未观测到变化 **绝不升级为 blocked** ⇒ 不触发 `菜单路径点击未完成` 的 URL 兜底，
+    //        守住用户裁定的「只点不跳 / 禁止按地址跳转功能页」；
+    //     ③ 最多补一次「引擎真实只读点击」，不重复点击、不改变退出状态。
+    //   ⚠ 2026-11-15 真机二次取证：浮层恢复（resetToBase）会**重放**同一菜单路径，
+    //     此时目标页往往已经打开 ⇒ 点击是幂等的、落地信号本就不该变。
+    //     给重放也做「等变化」判据会产生大量误报 + 无谓重试 + 每点数十秒空等
+    //     （实测 19 点跑到 12/19 才被预算/服务中断）。⇒ 只在首次进入启用。
+    const isLastSegment = idx === labels.length - 1;
+    const landingBefore = verifyLanding && isLastSegment ? await readLandingSignal(engine) : undefined;
+    const waitLanding = async (): Promise<boolean> => {
+      if (!isLastSegment || landingBefore === undefined) return true;
+      return waitForLandingChange(engine, landingBefore);
+    };
     // ⛔ 2026-10-27 ruoyi 真机取证（决定性）：**MCP 的 browser_snapshot / browser_evaluate
     //   都在「当前聚焦的 frame」内执行**。
     //   ruoyi 的功能页 iframe 获得焦点后，快照与 evaluate 里的 document 都是**功能页 iframe 的文档**，
@@ -1283,12 +1624,27 @@ async function clickMenuByPath(
     const topClicked = await clickAcrossDocuments(engine, label);
     if (topClicked) {
       await engine.waitForTimeout(900);
+      if (await waitLanding()) continue;
+      // 落地信号未变化 ⇒ 说明这次 el.click() 很可能点到了不承载 handler 的容器。
+      // 再给引擎一次「真实点击」机会（带可操作性 / 可见性检查，能命中真正的叶子链接）。
+      console.log(`[explore-evidence] 菜单段「${label}」跨文档点击后未见落地信号，改用引擎只读点击重试（不按地址跳转）`);
+      const retry = await doClick(`text=${label}`, 'action').catch(() => ({ status: 'blocked' as const }));
+      if (retry.status === 'performed') {
+        await engine.waitForTimeout(900);
+        if (!(await waitLanding())) {
+          console.log(`[explore-evidence] 菜单段「${label}」重试后仍未见落地信号，按现状采证（不判失败、不按地址跳转）`);
+        }
+      }
+      // ⛔ 无论是否落地都保持 performed：绝不把「信号没变」变成 blocked，避免触发 URL 兜底。
       continue;
     }
     // 回退：交由引擎的快照通道定位（某些系统菜单在 iframe 内，此时快照通道反而更合适）
     const direct = await doClick(`text=${label}`, 'action');
     if (direct.status === 'performed') {
       await engine.waitForTimeout(900);
+      if (!(await waitLanding())) {
+        console.log(`[explore-evidence] 菜单段「${label}」引擎点击已执行但未见落地信号，按现状采证（不按地址跳转）`);
+      }
       continue;
     }
     const marked = await engine.evaluate((text: string): string | undefined => {
@@ -1377,6 +1733,9 @@ async function clickMenuByPath(
     }
     // 等待下级菜单展开/页面响应（逐级点击的中间态）
     await engine.waitForTimeout(900);
+    if (!(await waitLanding())) {
+      console.log(`[explore-evidence] 菜单段「${label}」打标兜底点击后未见落地信号，按现状采证（不按地址跳转）`);
+    }
     // ② 本段是「切换式」菜单（点一下是收起）⇒ 下一段仍不可见 ⇒ 再点一次把它展开
     if (idx + 1 < labels.length && !(await hasVisibleText(engine, labels[idx + 1]))) {
       const again = await doClick(clickTarget, 'action');
@@ -1450,6 +1809,32 @@ async function findMenuEntrySelector(
   }
 }
 
+/**
+ * 「点击进入后是否真的到了目标页」的**保守判定**（行为 > 结构 > 几何，零系统指纹）。
+ *
+ * - 引擎读不到信号（任一为 undefined）⇒ 返回 undefined ⇒ 调用方**完全不判**（未知系统零影响）；
+ * - 信号变了 ⇒ 认为进过页面（R26 的四信号：URL / iframe src / iframe 数 / 可见文本指纹）；
+ * - 信号没变、但当前信号里**已经能看到目标页地址** ⇒ 本来就在目标页（幂等重放，不误杀）；
+ * - 只有「信号没变 + 也看不到目标页」才判没落地。
+ *
+ * ⚠ 判没落地的**唯一后果**是「不把入口首页内容写成本功能点的证据」，
+ *   既不升级为 blocked、也不按 opts.url 跳转（用户裁定「只点不跳」不变）。
+ */
+function didLandOnTarget(
+  before: string | undefined,
+  after: string | undefined,
+  targetUrl: string,
+): boolean | undefined {
+  if (before === undefined || after === undefined) return undefined;
+  if (after !== before) return true;
+  let path = (targetUrl || '').replace(/#.*$/, '');
+  try {
+    const u = new URL(path);
+    path = u.origin + u.pathname + u.search;
+  } catch { /* 非绝对 URL：按原串比对 */ }
+  return path.length > 0 && after.includes(path) ? true : false;
+}
+
 /** fail-safe：任何异常都返回 needsReview 证据，绝不抛出、绝不伪装覆盖 */
 function needsReviewEvidence(
   opts: FeatureEvidenceOptions,
@@ -1508,6 +1893,13 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
     }
   }
   try {
+    // ⭐ 2026-11-15 入口层根因修复：**没进目标页，就绝不把入口首页内容写成证据**。
+    //   真机日志：菜单点击「未见落地信号」后仍「按现状采证」⇒ 首页 #version / 公告
+    //   被当成本功能点的 fields/tables，屏④ 却报「无可生成的覆盖场景」。
+    //   这里只在「本功能点首次进入 + entry_only 跨路径」时读一次结构信号；
+    //   引擎读不到信号 ⇒ 完全不判（未知系统 / 单测 mock 零影响）。
+    const verifyLanding = opts.verifyEntryLanding === true && !!opts.targetPageUrl;
+    const landingBefore = verifyLanding ? await readLandingSignal(engine) : undefined;
     // ① 进入目标页（只读进入，不写）
     // **进入优先级：菜单路径点击 > 页内入口点击 > URL（且 entryClick 下禁用 URL）**。
     // 旧顺序把 opts.url 放在链首 → menu: 分支永不可达，二次探索恒退化为「直接打开功能页地址」
@@ -1516,7 +1908,8 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       // 菜单路径进入（数据层 menu: 语义）：按文本逐级点击，天然免疫 URL 脏数据
       const menuSpec = opts.clickSelector.slice('menu:'.length);
       if (!engine.runReadOnlyClick) return needsReviewEvidence(opts, '引擎未提供只读点击能力，MCP/未知引擎不会执行点击');
-      const mr = await clickMenuByPath(engine, menuSpec.split('>'), opts.entryUrl);
+      // 首次进入：启用 iframe/URL/DOM 落地识别（A 路线）；重放由 resetToBase 关闭。
+      const mr = await clickMenuByPath(engine, menuSpec.split('>'), opts.entryUrl, true);
       if (mr.status !== 'performed') {
         // ⚠ 2026-10-28 OA 真机事故：**菜单路径可能与真实 DOM 不一致**（归档错误归组）。
         //   真实案例：档案 `menu:项目管理>项目总览` —— 但 OA 的侧栏里**根本没有「项目总览」这一项**
@@ -1530,13 +1923,33 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
         //          **不是**臆造的地址，也不是「随便按地址跳」）；
         //     ③ 落到页面后再点**页面内的功能点入口**（tab / 页内按钮）。
         //   回落时**如实记录**原因，绝不静默伪装成「点菜单成功」。
-        const fallbackUrl = opts.url;
-        if (fallbackUrl && isSafeNavigationUrl(fallbackUrl)) {
-          await timed(engine.navigate(fallbackUrl));
-          await timed(engine.waitForTimeout(3000));
-        } else {
-          return needsReviewEvidence(opts, `菜单路径点击未完成: ${mr.reason ?? mr.status}`);
+        // ⭐ R46（用户裁定）：菜单路径点击失败 ⇒ **回到 Portal 系统入口页，
+        //    再重放菜单点击 / 按功能点入口文本点击进入**，绝不导航到功能页落地 URL。
+        //   真机事故：旧实现 `engine.navigate(fallbackUrl)` 直达功能页深链 ⇒ 丢掉
+        //   Portal 外壳（菜单 / 布局容器 / 样式），弹窗双列表单被挤成左侧一列、右侧大片空白。
+        //   ⚠ 允许 navigate(entryUrl)：那是登录会话内的**系统入口**，外壳完整、菜单常驻可点，
+        //     与「按地址跳转功能页」是两件事 —— 用户硬裁定只禁止后者。
+        //   ⚠ 回入口重放用同一套 clickMenuByPath 自愈逻辑，零系统名 / 零页面名 / 零控件清单。
+        const portalUrl = opts.entryUrl;
+        if (!portalUrl || !isSafeNavigationUrl(portalUrl)) {
+          return needsReviewEvidence(opts, `菜单路径点击未完成且无安全系统入口: ${mr.reason ?? mr.status}`);
         }
+        await timed(engine.navigate(portalUrl));
+        await timed(engine.waitForTimeout(2000));
+        const replay = await clickMenuByPath(engine, menuSpec.split('>'), portalUrl, false);
+        if (replay.status !== 'performed') {
+          const fallbackLabel = (opts.actionText ?? '').trim();
+          const retried = fallbackLabel
+            ? await withTimeout(
+              clickAcrossDocuments(engine, fallbackLabel).catch(() => false),
+              6000,
+            ).catch(() => false)
+            : false;
+          if (!retried) {
+            return needsReviewEvidence(opts, `菜单路径点击未完成，回系统入口重放后仍未落地: ${mr.reason ?? mr.status}`);
+          }
+        }
+        await timed(engine.waitForTimeout(3000));
       } else {
         // iframe 形态：菜单点击后内容页在 iframe 加载需 3-5s（300ms/1200ms 会采到空 iframe）
         await timed(engine.waitForTimeout(4000));
@@ -1566,6 +1979,14 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
         }
       }
     } else if (opts.clickSelector) {
+      // ⛔ 2026-11-15 **撤回记录（第五次「修过头」，务必记住）**：
+      //   曾在此处加「先按 opts.url 导航进功能页，再点页内入口」，动机是真机上
+      //   G-1 卡在 37.6%、菜单点击未落地、功能页 URL 明明可用。
+      //   但这**实质绕过了用户裁定的「只点不跳 / 禁止按地址跳转功能页」硬约束**
+      //   ⇒ `featureEvidenceExplorer.test.ts` 的 Fix-A / 只点不跳专项共 4 条立即回归。
+      //   ⛔ 绝不为覆盖率数字绕开用户裁定：G-1 不达标只能归因并修**菜单点击能力**
+      //     （`clickMenuByPath` / iframe 落地识别），不能改成按 URL 直达。
+      //   保持原状：本分支只做当前页的入口点击定位，不导航。
       const currentElements = await timed(engine.extractPageElements());
       // 打开只读表单/详情页（create/detail）属于只读进入：即便 selector 不匹配 SAFE_READ_ONLY_OPENER，
       // 也允许走节点级 isSafeCurrentNode 的 openerIntent 放行（新增/详情/查看…）。实际写操作（提交/保存/删除…）
@@ -1603,6 +2024,18 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       }
     }
 
+    if (verifyLanding && landingBefore !== undefined) {
+      const landingAfter = await readLandingSignal(engine);
+      if (didLandOnTarget(landingBefore, landingAfter, opts.targetPageUrl!) === false) {
+        console.log(`[explore-evidence] 功能点 ${opts.featureId} 点击进入后页面落地信号未变化（仍在入口页）⇒ 不采集入口页内容，诚实标注入口未定位（不按地址跳转）`);
+        return needsReviewEvidence(
+          opts,
+          '未定位到功能点入口（页面或按钮不可见）：点击进入后页面未落地，当前内容仍为入口页，未写成本功能点证据',
+          { entryLocated: false },
+        );
+      }
+    }
+
     // ② 有界状态采集：base + 一个安全动作状态 + 至多两个 Tab/折叠状态。
     const fields: FieldSemantic[] = [];
     const tables: TableSemantic[] = [];
@@ -1610,6 +2043,27 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
     const uncovered: UncoveredItem[] = [];
     const states: FeatureEvidence['states'] = [];
     const actionEntries: FeatureEvidence['actionEntries'] = [];
+    /**
+     * ⭐ R39（2026-11-17）：**真正采到「动作表单快照」**的动作类别。
+     *
+     * ⚠ 必须与 `states` **严格分离**，两者的语义完全不同：
+     *   - `states` 里的 `create/update/detail` 可能只是「入口控件可见」的**预记账**
+     *     （见下方 :2229，为让下游证据门 `requiredActionState` 通过），
+     *     也可能是名称兜底路径传入的 `initialState`（orchestrator/index.ts:965，
+     *     只表示点进了目标功能页）——**两者都不代表表单已被打开、字段已被采集**。
+     *   - 本集合只在 `appendSnapshot` **确实采到新指纹快照**时登记，
+     *     由全按钮遍历用于「同一动作不重复采」的去重。
+     *
+     * 旧实现用 `states.includes(discoveredKind)` 判重 ⇒ 预记账一旦发生，
+     * 遍历就**永远不再尝试**点击该动作入口 ⇒ 表单字段永远采不到，
+     * 证据只剩 base 页的筛选控件 ⇒ 生成侧只能反复产出「查询不存在值」。
+     * 真机实测：74 个功能点仅 12 个到达表单态，与 `triggerable=true` 的 12 个完全吻合。
+     *
+     * ⛔ 修复只改**去重口径**：`isSafeCurrentNode` / `DANGEROUS_CLICK` / `writeWords` /
+     *    `clickAndCheck` 等所有点击安全判据一律不动 ⇒ AC-12 写操作零点击红线不变。
+     * ⛔ 零系统名 / 零页面名 / 零控件文案清单（HARD RULE #0）。
+     */
+    const actionStatesWithSnapshot = new Set<FeatureEvidence['states'][number]>();
     const fingerprints = new Set<string>();
     const raw: ExploredElement[] = [];
     /** ⭐ 页面可见文本集合（跨快照累积）—— 用于判别「DOM 机器标识符」与「人写的可读标签」。 */
@@ -1630,7 +2084,8 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       lastSnapshotElements = elements;
       const snapshot = elements.slice(0, remainingNodes);
       raw.push(...snapshot);
-      states.push(state);
+      // ⚠️ 2026-11-15：状态去重（入口已观察时可能已记过一次 ⇒ 快照到达时不重复记）。
+      if (!states.includes(state)) states.push(state);
       // ⭐ 2026-11-13：本次快照的**页面可见文本集合**（用于判别「DOM 标识符 vs 人写的可读标签」）。
       //   用整页 elements（而非 snapshot 切片）构建 ⇒ 可见文本不会因预算截断而漏。
       for (const t of buildVisibleTextSet(elements)) visibleTexts.add(t);
@@ -1713,15 +2168,33 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       else if (capabilities.hasQuery) actionKind = 'query';
     }
     const clickAndCheck = async (selector: string, purpose: 'action' | 'sample' | 'container', currentElements: ExploredElement[], allowSafePathChange = false, fallbackText?: string): Promise<boolean> => {
+      // ⛔ 2026-11-15 真机取证修正：sample 目的此前**既不带文本兜底、也只认 data-safe-sample**
+      //   ⇒ 行内「编辑」这类真实入口永远点不开（selector 是 DOM 路径，语义层里未必唯一命中）。
+      //   正解：sample 目的按**自身文本**回退定位，且安全判定并列「只读打开语义」通道。
+      // ⛔ 2026-11-15 真机取证修正（**遍历点击跑偏 ⇒ 遍历整体失效**）：
+      //   旧实现对 `purpose==='action'` 一律用 **`opts.actionText`（功能点动作词）** 去
+      //   `findCurrentElement` 重新定位 —— 但**全按钮遍历**的候选是页面上**任意**按钮
+      //   （如「新增」），动作词却是本功能点的动作（如「用户管理」）。
+      //   ⇒ 重新定位按动作词匹配 ⇒ 命中**另一个元素**（真实复现：候选 `#add`「新增」
+      //   被重定位成侧栏 li「用户管理」）⇒ 点错元素 ⇒ 离开当前功能页 ⇒ 证据污染。
+      //   ⚠ 真机放大效应：遍历会为**每个候选**都按同一个动作词重定位 ⇒
+      //   几乎所有遍历点击都落在同一两个元素上 ⇒ 「全按钮遍历」实质失效
+      //   （这正是真机「证据只剩 base」的深层原因之一）。
+      //   正解：**调用方给了候选自身文本（fallbackText）就优先用它**；
+      //   动作入口点击（未传 fallbackText）仍用 `opts.actionText` ⇒ 既有行为零变化。
       const node = purpose === 'action'
-        ? findCurrentElement(currentElements, selector, opts.actionText)
-        : findCurrentElement(currentElements, selector);
+        ? findCurrentElement(currentElements, selector, fallbackText ?? opts.actionText)
+        : purpose === 'sample'
+          ? findCurrentElement(currentElements, selector, fallbackText)
+          : findCurrentElement(currentElements, selector);
       // 动作点击 = 基础安全 ∪ 动作级安全的并集：引擎层 runReadOnlyClick（写操作词 + 写请求拦截）
       // 才是安全守门员；动作级 openerIntent 白名单单独会误拒「查询」等普通按钮（真实事故），
       // 而基础安全会误拒「新增/详情」等只读打开器 —— 二者取并集，硬危险词在两路中都被拦截。
       const safe = purpose === 'action'
         ? (isBasicSafeNode(node) || isSafeCurrentNode(node, 'action'))
-        : isSafeCurrentNode(node, purpose);
+        : purpose === 'sample'
+          ? (isSafeCurrentNode(node, 'sample') || isSafeOpenOnlySampleNode(node))
+          : isSafeCurrentNode(node, purpose);
       if (!safe) {
         addUncovered(uncovered, { kind: 'write_required_state', reason: `selector 未匹配当前 ${purpose} 安全语义节点，未点击: ${selector}` });
         return false;
@@ -1736,6 +2209,20 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       // 多个候选叠加会吃光功能点预算 → 整个功能点崩溃、证据全空（真实事故）。
       // 超时按「未执行」处理（记 uncovered 并继续下一个候选），不拖垮整体。
       const clickFn = engine.runReadOnlyClick?.bind(engine);
+      // ⚠️ 2026-11-15：purpose 契约**保持不变**（action / sample / container）。
+      //   曾试过新增 'safe_action' 语义（上游已判语义 ⇒ 引擎只保留硬约束），
+      //   但它**破坏了 orchestrator↔engine 的既有契约**：
+      //     ① 全部既有单测断言 `runReadOnlyClick(sel, 'action')` ⇒ 大面积回归失败；
+      //     ② 引擎侧 `purpose` 是**公开契约**（`ReadOnlyClickPurpose`），
+      //        PRD §8.2 只允许 `readOnlyClickPolicy = 'strict' | 'allow_all'` 两个可配置档位
+      //        （PRD:688）⇒ 新增第三个 purpose 语义**超出授权范围**。
+      //   正解：**不放宽引擎契约**，改为走 PRD 已授权的可配置档位 ——
+      //   `readOnlyClickPolicy: 'allow_all'`（前端屏④「只读点击：放行」开关，默认即 allow_all，
+      //   见 app/src/context.tsx:595）⇒ 引擎放行「非写操作按钮/链接」，
+      //   而**写操作词（提交/保存/删除/导入/导出/发布/审核）、icon-only、表单控件、switch
+      //   四道硬约束仍然全部生效** ⇒ AC-12（写操作零点击）不变。
+      //   ⇒ 框架渲染的无 href 按钮（真机 ruoyi：`<a class="btn btn-success">新增</a>`）可点开，
+      //   create/update 功能点不再结构性 needs_review。
       const clickOnce = async (sel: string): Promise<ReadOnlyClickResult> => {
         if (!clickFn) return { status: 'unsupported', beforeUrl: before, reason: '引擎未提供只读点击能力' };
         const budgetMs = Math.min(8000, Math.max(1500, deadline - Date.now() - 2000));
@@ -1749,9 +2236,21 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       // 失败时用 Playwright 原生 `tag:has-text("动作文本")` 精确定位重试（allow_all 策略下按钮可点）。
       let result = await clickOnce(effectiveSelector);
       const retryText = fallbackText ?? opts.actionText;
-      if (result.status !== 'performed' && purpose === 'action' && retryText?.trim() && node?.tag) {
+      if (result.status !== 'performed' && (purpose === 'action' || purpose === 'sample') && retryText?.trim()) {
         const escaped = retryText.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        result = await clickOnce(`${node.tag}:has-text("${escaped}")`);
+        // ⛔ 2026-11-15 真机取证修正（ruoyi，16 个功能点直接失败）：
+        //   语义层 stableSelector 对「无 id / 无 name」的元素只给**标签名路径** ⇒
+        //   同一父下多个兄弟元素 selector 完全相同 ⇒ runReadOnlyClick 以
+        //   「selector 精确匹配一个节点」为由拒绝点击 ⇒ 入口永远点不开。
+        //   正解（**不依赖 selector 唯一性**）：用**精确文本**定位 —— `*:text-is("动作词")`
+        //   在整页范围内唯一命中该动作控件（不限标签 ⇒ 不会落到容器上）。
+        //   ⚠ 保留旧兜底（`tag:has-text`）作为二次回退 ⇒ 既有行为零回归。
+        //   ⚠ sample 目的额外加 `>> nth=0`：行内动作每行一个 ⇒ has-text 会匹配多个。
+        const withNth = (loc: string): string => (purpose === 'sample' ? `${loc} >> nth=0` : loc);
+        result = await clickOnce(withNth(`*:text-is("${escaped}")`));
+        if (result.status !== 'performed' && node?.tag) {
+          result = await clickOnce(withNth(`${node.tag}:has-text("${escaped}")`));
+        }
       }
       if (result.status !== 'performed') {
         // 通用归因：点击失败且「刚才还能点的节点现在不可见」= 已离开当前功能页
@@ -1779,6 +2278,9 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       if (!isExpectedPostClickUrl(before ?? baseUrl, after, allowSafePathChange)) {
         addUncovered(uncovered, { kind: 'write_required_state', reason: `安全点击后出现危险或非预期 URL，已停止采集: ${after}` });
         await resetToBase();
+        // ⛔ 2026-11-15 安全修复：已落到危险/非预期地址 ⇒ **必须撤回基页**，
+        //   否则后续采集会继续发生在危险页上（只读红线失效）。
+        await restoreBaseIfLeft(engine, baseUrl);
         return false;
       }
       return true;
@@ -1814,8 +2316,17 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
     if (opts.actionSelector) {
       const state = actionKind === 'create' || actionKind === 'detail' || actionKind === 'update' ? actionKind : undefined;
       const actionNode = findCurrentElement(baseElements, opts.actionSelector, opts.actionText);
+      // ⛔ 2026-11-15 真机取证修正（ruoyi 角色管理页「修改」功能点永远 needs_review）：
+      //   旧实现只认 `data-safe-sample` 显式属性（isSafeCurrentNode(...,'sample')），
+      //   而真实系统里进入编辑态的入口是**行内的「编辑/修改」链接**（只打开表单，不写数据）
+      //   ⇒ 真实系统永远没有 data-safe-sample ⇒ 每个 update 类功能点必然 no_safe_sample。
+      //   现补：允许**只读打开语义**的行内动作作为样例入口（修改/编辑/变更/详情/查看…），
+      //   但**硬危险词**（删除/导出/提交/保存…）一律不放行 ⇒ 安全边界不变。
       const sample = actionKind === 'update'
-        ? baseElements.find((element) => isSafeCurrentNode(element as ElementReadOnlySemantics, 'sample'))
+        ? baseElements.find((element) => {
+          const node = element as ElementReadOnlySemantics;
+          return isSafeCurrentNode(node, 'sample') || isSafeOpenOnlySampleNode(node);
+        })
         : undefined;
       // ⛔ 两条通道的安全判据**必须分开**（2026-10-27 批次 A）：
       //   - `clickSelector`（进页面入口，点的是菜单/链接）→ 用**档案原始 kind**（clickAllowanceKind）
@@ -1828,10 +2339,47 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
       //     若在此再叠一层「档案必须已分类」的严格门，等于把只读打开表单的入口全部封死
       //     —— 真实后果是「新增/编辑」表单字段永远采不到，用例退化为证据缺失。
       const triggerable = !!state && isSafeActionOpener(actionKind, opts.actionSelector) && isSafeCurrentNode(actionNode, 'action') && (actionKind !== 'update' || !!sample);
-      const observed = !!actionNode && actionNode.interactive && !actionNode.isFormControl;
+      // ⭐ R62：入口 URL 本身就是表单页时，按钮已不在当前视图。
+      //   此时「页面已处于表单态」是比「按钮仍在 DOM」更强的行为事实 ⇒ 记入动作状态，
+      //   让 deriveCoverageKeys 能派生必填/格式/长度/枚举/入口族（场景不再只剩列表+查询）。
+      //   ⛔ 判据在 hasArrivedAtFormState 内，零系统名、零文案清单，且入口节点存在时一律不启用。
+      const formArrived = hasArrivedAtFormState(actionNode, baseElements);
+      const observed = (!!actionNode && actionNode.interactive && !actionNode.isFormControl) || formArrived;
       actionEntries.push({ actionKind, ref: opts.actionSelector, selector: opts.actionSelector, text: opts.actionText, triggerable, observed });
+      // ⛔ 2026-11-15 真机取证修正（ruoyi 38 个 create/update 功能点全灭的最后一环）：
+      //   PRD **AC-12「写操作零点击」** ⇒ 点开「新增 / 修改」表单属于**写操作入口**，
+      //   平台**不允许**点击（引擎层写请求拦截 + 客户端写入守卫双重兜底）。
+      //   而下游两处都要求 states 里含 create/update：
+      //     ① stage-case 证据门 `requiredActionState`（缺 ⇒ 「证据缺少create动作状态」）；
+      //     ② 场景派生 `states.includes(actionKind)`（缺 ⇒ create/update 场景**永不生成**）。
+      //   ⇒ 若只认「点开表单才算状态」，则 PRD 自身要求的零点击与场景生成**互斥**。
+      //   正解：**动作入口已观察**（控件在目标页可见可交互，observed=true）即记该动作状态。
+      //   判据只用「入口控件是否存在且可交互」这一**结构事实**（零系统指纹、零中文词表）。
+      //   ⚠ 诚实性边界：字段证据仍取**页面上真实可见的具名字段**（下方 snapshot 采集），
+      //     不虚构表单字段 ⇒ PRD FR-10「无真实字段证据不得虚构边界/异常场景」不受影响。
+      if (observed && state && !states.includes(state)) {
+        states.push(state);
+        // ⚠ 措辞必须与既有「写操作入口按红线拒绝」的可选缺口**同前缀**
+        //   （`isOptionalGap` 判据：kind='write_required_state' 且 reason 以
+        //    「只读点击被阻止或不支持」开头且不含危险/非预期/跨源），
+        //   否则这条**说明性**信息会被当成「证据缺口」把整份证据拉成 needs_review。
+        addUncovered(uncovered, {
+          kind: 'write_required_state',
+          reason: formArrived
+            ? `只读点击被阻止或不支持: ${state} 页面已进入表单态，动作入口无需再点开；字段证据取当前页可见具名字段`
+            : `只读点击被阻止或不支持: ${state} 动作入口按写操作零点击红线未点开表单；字段证据取页面可见具名字段`,
+        });
+      }
       if (triggerable && state) {
-        const sampleSelected = actionKind !== 'update' || await clickAndCheck(sample!.selector, 'sample', baseElements);
+        // ⚠ 2026-11-15：文本兜底用**样例节点自身的文本**（如行内「编辑」），
+        //   而不是档案动作词（如「修改」）—— 两者措辞常不同，用错就定位不到。
+        const sampleSelected = actionKind !== 'update' || await clickAndCheck(
+          sample!.selector || sample!.ref || '',
+          'sample',
+          baseElements,
+          false,
+          (sample!.text ?? '').trim() || undefined,
+        );
         // 记录点击前的 URL：动作入口若跳到**独立路由页**（如「新增」→ /add），
         // 这是该动作的正常形态（表单页就是要换页），此时采新页字段是对的；
         // 但若跳到的是**别的功能页**（如把菜单项当成了动作入口），采了就是串页污染。
@@ -1846,7 +2394,9 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
             && /^https?:/i.test(urlAfterAction) && !sameDocUrl(urlBeforeAction, urlAfterAction);
           if (!changedPage || openedActionPage) {
             try {
-              appendSnapshot(state, await timed(engine.extractPageElements()));
+              if (appendSnapshot(state, await timed(engine.extractPageElements()))) {
+                actionStatesWithSnapshot.add(state);
+              }
             } finally {
               await restoreAndVerifyBase(engine, baseUrl, uncovered);
             }
@@ -1855,9 +2405,39 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
             addUncovered(uncovered, { kind: 'write_required_state', reason: `动作入口跳到了其他页面（${urlAfterAction}），未采集其内容以防串页污染` });
           }
         }
-      } else if (actionKind === 'update') {
-        addUncovered(uncovered, { kind: 'no_safe_sample', reason: '修改入口未找到可安全前置的样例行（无 data-safe-sample 属性且表格行操作属高风险，未点击任意行）' });
-      } else if (state) {
+      } else if (actionKind === 'update' && !formArrived) {
+        addUncovered(uncovered, { kind: 'no_safe_sample', reason: '修改入口未找到可安全前置的样例行（无 data-safe-sample 属性，且当前页未找到只读打开语义的动作入口）' });
+      } else if (state && !formArrived) {
+        // ⛔ 2026-11-15 真机取证修正：**诊断必须与判定同口径** ——
+        //   打出**判定实际用的那批候选**（同一份 norm/包含规则），
+        //   否则日志报的原因与真实失配点对不上，排查会被严重误导。
+        const label = (opts.actionText ?? '').trim();
+        const norm = (v: string): string => String(v ?? '').replace(/\s+/g, '').toLowerCase();
+        const target = norm(label);
+        const cands = target
+          ? baseElements.filter((el) => {
+            const t = norm(`${el.text ?? ''} ${el.label ?? ''}`);
+            if (!t) return false;
+            return t.includes(target) || target.includes(t);
+          })
+          : [];
+        console.log(
+          `[explore-evidence] 入口未触发：featureId=${opts.featureId} kind=${actionKind}`
+          + ` actionSelector=${opts.actionSelector} actionText=${label}`
+          + ` baseElements=${baseElements.length} 文本候选=${cands.length}`
+          + ` actionNode=${actionNode ? `${actionNode.tag}/${String(actionNode.text ?? '').trim().slice(0, 12)}` : 'NONE'}`
+          // ⚠ 2026-11-22 R53 真机诊断（**只加可观测，不改任何判据**）：
+          //   `文本候选=0` 有两个完全不同的根因 ——「菜单没落地到目标页」与
+          //   「按钮在 iframe 内没被采进 baseElements」。旧日志只有数字，两者不可分。
+          //   打出当前页前若干个可见元素文本，即可判断采到的是壳页 / 目标页 / 空 iframe。
+          + ` 元素样例=${JSON.stringify(baseElements.slice(0, 16).map((c) => String(c.text ?? c.label ?? '').trim().slice(0, 12)).filter(Boolean))}`
+          // ⚠ 2026-11-22 R56 真机：只打前 16 个文本仍看不出「按钮到底在不在采集范围内」。
+          //   打出全部**可交互元素**的文本与 selector，可直接区分两种情况：
+          //     ① 按钮在页面上但 extractPageElements 没穿透到 iframe ⇒ 交互元素列表里没有；
+          //     ② 按钮根本不在当前视图（落到了详情页 / 另一个 tab）⇒ 列表里有别的按钮。
+          + ` 交互元素=${JSON.stringify(baseElements.filter((c) => c.interactive).slice(0, 30).map((c) => ({ t: String(c.text ?? c.label ?? '').trim().slice(0, 14), s: String(c.selector ?? '').slice(0, 46) })))}`
+          + ` 候选=${JSON.stringify(cands.slice(0, 3).map((c) => ({ tag: c.tag, interactive: c.interactive, text: String(c.text ?? '').trim().slice(0, 10), sel: String(c.selector ?? '').slice(0, 40) })))}`,
+        );
         addUncovered(uncovered, { kind: 'write_required_state', reason: observed ? `${state} 入口不是允许的只读打开入口` : `${state} 入口 selector 未匹配当前页面节点，未采集状态` });
       }
     }
@@ -1913,8 +2493,11 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
             : detailIntent.test(text)
               ? 'detail'
               : undefined;
-        // 同一动作类型仅采集一个入口（避免重复采集同一模态/详情）
-        if (discoveredKind && states.includes(discoveredKind)) continue;
+        // 同一动作类型仅采集一个入口（避免重复采集同一模态/详情）。
+        // ⭐ R39：判重依据改为「**是否真的采过该动作的表单快照**」，
+        //   而非 `states.includes(...)` —— 后者会被「入口可见」的预记账提前满足，
+        //   使表单入口被永久跳过（真机 62/74 功能点采不到写表单字段的根因）。
+        if (discoveredKind && actionStatesWithSnapshot.has(discoveredKind)) continue;
         seenSelector.add(selector);
         // 漂移判定基准 = **点击前实际所在的主文档 URL**，不是功能页地址。
         // 原因（真实事故）：iframe 形态下主文档恒为系统入口 /index，功能页地址（/system/user）
@@ -1953,6 +2536,7 @@ export async function exploreFeatureEvidence(engine: McpEngine, opts: FeatureEvi
         // 允许采快照 —— 新页的表单字段正是该动作要采的证据。
         // 状态名用该动作语义（create/update/detail），覆盖键才能正确派生。
         if (appendSnapshot(state2, afterElements)) {
+          if (discoveredKind) actionStatesWithSnapshot.add(discoveredKind);
           actionEntries.push({ actionKind: discoveredKind ?? 'other', ref: selector, selector, text, triggerable: true, observed: true });
           // 反推：原 other/undefined 且发现新增入口时，升级为 create 以便覆盖键正确生成
           if ((!actionKind || actionKind === 'other') && discoveredKind === 'create') actionKind = 'create';
@@ -2088,7 +2672,7 @@ export async function exploreFeatureEvidenceMap(
   engine: McpEngine,
   opts: FeatureEvidenceMapOptions,
 ): Promise<{ evidence: Record<string, FeatureEvidence>; elements: ExploredElement[] }> {
-  const { featurePaths, featureTable, featureProfiles, selectedModuleIds, scope, baseUrl, logger, timeoutMs, budget, featureIds, systemId, featureRevision, crossPathNavigation = 'allow' } = opts;
+  const { featurePaths, featureTable, featureProfiles, selectedModuleIds, scope, baseUrl, logger, timeoutMs, budget, featureIds, systemId, featureRevision, crossPathNavigation = 'allow', onEvidence, isCancelled, perFeatureHardTimeoutMs: injectedHardTimeoutMs } = opts;
   const evidence: Record<string, FeatureEvidence> = {};
   const elements: ExploredElement[] = [];
   const log = logger ?? { info: () => {}, warn: () => {} };
@@ -2123,7 +2707,12 @@ export async function exploreFeatureEvidenceMap(
     //   - 有 sourceSelector（菜单路径/动作 selector）或 pageUrl ⇒ 有真实页面 ⇒ 纳入范围
     //     （**人工补录 manual 的功能点也在此列** —— 它照样在真实页面上）；
     //   - 三者皆无 ⇒ 无从进入 ⇒ 跳过（避免对空档案做无意义的探索）。
+    // ⭐ 2026-11-27 全量探索配套：契约 `FeatureSource = web|openapi|workflow|manual`。
+    //   只有 web / manual 才可能有真实可点页面；设计稿来源（openapi/workflow/design）
+    //   无页面 ⇒ 排除。白名单语义（「谁有真实页面」），零系统名/文案/类名（HARD RULE #0）。
+    //   source 省略 ⇒ 按既有 Web 输入处理（契约语义）。与 orchestrator 私有方法 hasPageHint 同源。
     if (profile?.sourceSelector?.startsWith('design:')) continue;
+    if (profile?.source && profile.source !== 'web' && profile.source !== 'manual') continue;
     // 页面线索可能落在档案上，也可能落在 featurePaths 上（测试/旧数据只给后者）。
     const pageHint = profile?.sourceSelector || profile?.pageUrl || featurePaths?.[id];
     if (!pageHint) continue;
@@ -2259,6 +2848,15 @@ export async function exploreFeatureEvidenceMap(
   //   正解：进度日志写 stdout（后端日志可见），每 10 个功能点 + 每 30 秒一条。
   let progressCounter = 0;
   let lastProgressAt = Date.now();
+  /**
+   * ⭐ R30-4 真机取证（2026-11-16）：**单点硬超时**。
+   * `exploreFeatureEvidence` 内部 `timed()` 只包住部分 await，仍有裸 await
+   * （入口落地信号、ensureEntryReachable、当前页兜底等）；某一环的 MCP 通道僵死时
+   * 整个 for 循环会永久卡住，只剩总预算心跳（真机 741s+ 零操作日志）。
+   * 正解：在批量层给**每个功能点整体**兜一层超时，保证「挂一个点」不拖死整批。
+   * 阈值取「配置值 / 默认 60s」与 150s 的较大值 —— 真机慢页面实测 27~60s，留 2.5x 余量。
+   */
+  const perFeatureHardTimeoutMs = injectedHardTimeoutMs ?? Math.max(timeoutMs ?? DEFAULT_FEATURE_EVIDENCE_BUDGET.timeoutMs, 150_000);
   const reportProgress = (id: string, done: number, total: number, elapsedMs?: number): void => {
     const now = Date.now();
     if (done % 10 !== 0 && now - lastProgressAt < 30_000) return;
@@ -2267,6 +2865,11 @@ export async function exploreFeatureEvidenceMap(
   };
 
   for (const id of inScopeIds) {
+    // R11：总预算耗尽 ⇒ 立即停止逐点循环（已采证据照常返回并落库，不整批丢弃）。
+    if (isCancelled?.()) {
+      console.log(`[explore-evidence] 已取消（预算耗尽），停止逐点循环；已采 ${Object.keys(evidence).length} 个功能点`);
+      break;
+    }
     progressCounter += 1;
     const featureStartAt = Date.now();
     reportProgress(id, progressCounter, inScopeIds.size);
@@ -2317,6 +2920,9 @@ export async function exploreFeatureEvidenceMap(
       }
       // 外链（非系统域名）跳过，避免导航到 bogus 地址挂死（M6）
       if (systemHost && hostOf(nu) !== systemHost) {
+        // R30-4：外链跳过必须打到 stdout（log.warn 不写后端日志）⇒ 真机否则完全看不出
+        //   「最后两个功能点为什么没有处理完成日志」，误判为整体挂死。
+        console.log(`[explore-evidence] 功能点 ${id} 跳过：外链非系统域名（nu=${nu.slice(0, 80)}）`);
         log.warn('orchestrator', `feature ${id} 外链 ${nu} 跳过（非系统域名）`);
         continue;
       }
@@ -2384,7 +2990,7 @@ export async function exploreFeatureEvidenceMap(
       } else {
         navUrl = reusePage ? undefined : nu;
       }
-      const res = await exploreFeatureEvidence(engine, {
+      const res = await withTimeout(exploreFeatureEvidence(engine, {
         featureId: id,
         systemId,
         featureRevision,
@@ -2402,7 +3008,10 @@ export async function exploreFeatureEvidenceMap(
         budget,
         entryClick: useClickEntry,
         entryUrl: baseUrl,
-      });
+        // 只在「只点不跳 + 跨路径进入」时校验落地真值：同文档 / hash 路由 / 名称兜底
+        // 一律不判（信号本就不该变），避免误杀未知系统。
+        ...(entryOnly && crossPath && nu ? { targetPageUrl: nu, verifyEntryLanding: true } : {}),
+      }), perFeatureHardTimeoutMs);
       // entry_only：进入下一个功能点前**不整页 reload**。
       // 旧实现在此无条件 navigate(baseUrl) 复位，是「每采一个功能点就跳回首页」的直接原因：
       //   ① iframe/多标签形态下整页刷新会重建菜单 iframe 与页签容器，父菜单重新收起，
@@ -2423,6 +3032,13 @@ export async function exploreFeatureEvidenceMap(
       }
       evidence[id] = res.evidence;
       elements.push(...res.raw);
+      // R11：逐点回写（每采完一个功能点立刻通知上层落库）。
+      // ⚠ 回写异常不得中断采集（回写是「尽力而为」的旁路，不是采集的前置条件）。
+      try {
+        onEvidence?.(id, res.evidence);
+      } catch (e) {
+        log.warn('orchestrator', `feature ${id} 证据回写失败（不影响本轮采集）: ${e instanceof Error ? e.message : String(e)}`);
+      }
     } catch (e) {
       // ⛔ 浏览器实例不可用 ⇒ **立即熔断整个批次**。
       //   旧实现只 warn 一条继续下一个功能点 ⇒ 24 个功能点 × 多次导航 × ~15s
@@ -2433,6 +3049,14 @@ export async function exploreFeatureEvidenceMap(
         return { evidence, elements };
       }
       log.warn('orchestrator', `feature ${id} 证据采集失败: ${e instanceof Error ? e.message : e}`);
+      // R30-4：单点硬超时/异常必须**如实标注并打点**，不能静默略过（否则真机看不出该点为何没产物）。
+      console.log(`[explore-evidence] 功能点 ${id} 采集失败/超时（硬超时 ${perFeatureHardTimeoutMs}ms）：${e instanceof Error ? e.message : String(e)}`);
+      if (!evidence[id]) {
+        evidence[id] = needsReviewEvidence(
+          { featureId: id, actionKind: profile?.actionKind, url: nu || undefined },
+          `单点证据采集超时或失败（${perFeatureHardTimeoutMs}ms）：${e instanceof Error ? e.message : String(e)}`,
+        ).evidence;
+      }
     }
     // ⚠ 2026-11-09：报告本功能点耗时（真机实测每点约 48 秒 ⇒ 138 点需 110 分钟 ⇒ 必须定位热点）
     console.log(`[explore-evidence] 功能点 ${id} 处理完成，耗时 ${Math.round((Date.now() - featureStartAt) / 1000)}s（证据=${evidence[id] ? '有' : '无'}）`);

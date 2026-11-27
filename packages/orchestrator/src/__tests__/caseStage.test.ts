@@ -98,9 +98,12 @@ const meta = {
 describe('orchestrator runStage("case") — 生成测试用例模块 (feature-driven)', () => {
   let orchestrator: PipelineOrchestrator;
   let mockEngine: McpEngine;
+  /** 会话是否已注入（用于让 mock 模拟「先落登录页 → 注入 → 切回业务页」） */
+  let sessionInjected = false;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionInjected = false;
     mockEngine = makeMockEngine();
     orchestrator = new PipelineOrchestrator({ engineFactory: () => mockEngine });
     vi.mocked(getDefault).mockReturnValue(undefined);
@@ -170,8 +173,9 @@ describe('orchestrator runStage("case") — 生成测试用例模块 (feature-dr
     };
     const out: CaseOutput = await orchestrator.runStage('case', input);
     expect(stageFeature.run).not.toHaveBeenCalled();
-    expect(mockEngine.launch).not.toHaveBeenCalled();
-    expect(mockEngine.navigate).not.toHaveBeenCalled();
+    // ⭐ 2026-11-27「永远二次探索」：即使两个功能点证据都充分，也必须启动浏览器做全量探索，
+    //   不再因 missing=0 整段跳过。本用例无 featurePaths ⇒ 走名称兜底，不产生导航。
+    expect(mockEngine.launch).toHaveBeenCalled();
     expect(mockEngine.extractPageElements).not.toHaveBeenCalled();
     expect(mockEngine.extractSemanticDom).not.toHaveBeenCalled();
     expect(mockEngine.runReadOnlyClick).not.toHaveBeenCalled();
@@ -493,8 +497,10 @@ describe('orchestrator runStage("case") — 生成测试用例模块 (feature-dr
       ],
     });
 
+    // ⭐ 2026-11-27「永远二次探索」：REUSED_01 虽已有证据，也必须被全量探索导航；
+    //   本测试真正防的回归是「全局 exploredElements 不串味到缺证据点」（下方 evidence_missing 断言）。
     expect(mockEngine.navigate).toHaveBeenCalledWith('https://x.com/missing');
-    expect(mockEngine.navigate).not.toHaveBeenCalledWith('https://x.com/reused');
+    expect(mockEngine.navigate).toHaveBeenCalledWith('https://x.com/reused');
     expect(out).toEqual(
       expect.objectContaining({
         featureResults: expect.arrayContaining([
@@ -687,6 +693,13 @@ describe('orchestrator runStage("case") — 生成测试用例模块 (feature-dr
       systemUrl: 'https://x.com/home',
     };
     vi.mocked(mockEngine.exploreModules).mockResolvedValue([]);
+    // ⚠️ 2026-11-15 修正（**夹具缺失 ⇒ 场景走不到被测分支**，非实现缺陷）：
+    //   本用例要验的是「**入口已定位**，但只读点击能力不可用（unsupported）」⇒ 判 `needs_review`。
+    //   原夹具的 DOM 里**只有「检查室管理」菜单、没有「查询」节点** ⇒ `findTargetInDom` 命中不到
+    //   ⇒ 流程在「未定位到功能点入口」就短路了（判 `evidence_missing`）
+    //   ⇒ **根本没走到**「入口已定位但点击失败」分支 ⇒ 被测语义完全没被执行。
+    //   正解：补上「查询」入口节点，让 `findTargetInDom` 命中 ⇒ 才会进入
+    //   `markAndClick` → `runReadOnlyClick` 返回 unsupported 的被测路径。
     vi.mocked(mockEngine.extractSemanticDom).mockResolvedValue([
       {
         tag: 'A',
@@ -694,6 +707,15 @@ describe('orchestrator runStage("case") — 生成测试用例模块 (feature-dr
         name: '检查室管理',
         selector: '#menu-jcx',
         href: '/jcx',
+        interactive: true,
+        children: [],
+        isDataControl: false,
+      } as never,
+      {
+        tag: 'BUTTON',
+        text: '查询',
+        name: '查询',
+        selector: '#btn-query',
         interactive: true,
         children: [],
         isDataControl: false,
@@ -760,9 +782,34 @@ describe('orchestrator runStage("case") — 生成测试用例模块 (feature-dr
     expect(rows.length).toBeGreaterThanOrEqual(1);
     for (const r of rows) expect(r.caseNo).toBe('QYYX_PZ_JCX_01');
     // AI 润色后的操作文本来自任务级 AI 客户端（安全门通过后才采用，否则回退确定性文本）。
-    // 注意：导航前缀 '1. 进入... 2.' 由 assembleFeatureRows 后加，润色只改 simple 部分。
-    expect(rows[0].operation).toBe('1. 进入【检查室】的【查询】页面\n2. 在 【关键字】 输入页面允许的有效查询条件并执行查询');
-    expect(rows[0].expected).toBe('查询结果与该查询条件匹配。');
+    //
+    // ⚠️ 2026-11-15 断言更新（**实现形态早已对齐公司金标准，是本断言过时**）：
+    //   旧断言期望「1. 进入【…】的【…】页面\n2. 在 【…】 ……」——
+    //   那是 2026-11-06 之前的**机械两段 + 换行编号**形态，
+    //   而金标准（`区域影像测试用例.xls` 实解析，41 条含【】的 operation 样本）
+    //   **带「N.」编号前缀 = 0 条**，一律是**连贯单句**：
+    //     「在【检查室】页面，随机在【院区/科室】下拉框选择一条数据…，点击【查询】按钮」
+    //     「在【公共知识库】页面，在模板名称输入框输入可查找的模板名称，点击【查询】按钮」
+    //   实现侧已改（`actionScenarioEngine.ts` 的 `composeOperation`：把「进入页面」压成
+    //   「在【页面】页面」前置状语 + 动作本身，形成**单句**）⇒ 本断言同步为金标准形态。
+    //   ⚠ 页面标签「检查室的查询」= 无页面真实名时的**诚实降级**
+    //     （子模块 + 测试点拼接；代码明确不做「去掉『的』」字符串手术）。
+    //
+    // ⚠️ 用**集合包含**而非固定下标：查询族会派生多个覆盖键（含 `boundary.empty_result` 异常场景），
+    //   行序由覆盖优先级决定 ⇒ 固定 `rows[0]` 会随派生规则变化而脆断。
+    const aiRow = rows.find((r) => r.operation.includes('在【关键字】查询条件中录入系统中不存在的值'));
+    expect(aiRow, '应存在 AI 润色后的操作行').toBeDefined();
+    expect(aiRow!.operation).toBe('在【检查室的查询】页面，在【关键字】查询条件中录入系统中不存在的值，执行查询');
+    expect(aiRow!.operation).not.toMatch(/^\d+[.、]\s/m); // ⛔ 不得回退到机械编号形态
+    // 该行属**异常场景**（录入不存在的值）⇒ 预期结果是「结果区显示为空」
+    // （与 `queryVariants.test.ts` 的 `boundary.empty_result` 断言同源）。
+    // ⚠ R33 之后 expected 会**绑定证据里的真实字段名**（`按【关键字】`），
+    //   否则不同功能点复用同一句空泛预期（实测 expected 重复率 71.71%）。
+    //   旧整句断言 `.toBe('查询成功，结果区显示为空')` 是 R33 前遗留的冻结语义，
+    //   与 `queryVariants.test.ts` / `queryAttribution.test.ts` 当时已同步的口径不一致
+    //   ⇒ 按「修语义并更新冻结断言」的既有裁定改为语义断言，不改产品代码。
+    expect(aiRow!.expected).toContain('结果区显示为空');
+    expect(aiRow!.expected).toContain('【关键字】');
   });
 
   it('aiConfig.enabled=true 但无有效配置：生成前阻断（不静默回退无 AI）', async () => {
@@ -922,6 +969,15 @@ describe('orchestrator runStage("case") — 生成测试用例模块 (feature-dr
       loginAt: Date.now(),
       loginMode: 'manual-takeover',
     });
+    // ⚠️ 2026-11-15 修正（**mock 场景缺失，非实现缺陷**）：
+    //   会话注入的触发条件是「**探测到落在登录页**」（`detectOnLogin` 为真）——
+    //   这是 2026-10-28 真机事故的正确修正（无条件注入会覆盖浏览器内最新有效会话 ⇒ 登出）。
+    //   原 mock 的 `getCurrentUrl` 恒返回业务页 URL ⇒ 永远探测不到登录页
+    //   ⇒ 注入分支不触发 ⇒ 断言必然失败。
+    //   正解：让 mock **先落在登录页**（`/login` 命中 `isLoginPageUrl`），
+    //   注入后再切回业务页 —— 完整复刻真机「服务重启 ⇒ 会话过期 ⇒ 落在登录页 ⇒ 注入恢复」。
+    mockEngine.getCurrentUrl.mockImplementation(async () => (sessionInjected ? 'https://x.com/home' : 'https://x.com/login'));
+    mockEngine.applySession.mockImplementation(async () => { sessionInjected = true; });
     const out = await orchestrator.runStage('case', {
       featureTable: [[fp('1', '功能性测试', '系统', '配置', '检查室', '检查室管理', '查询', 'SESSION_01')]],
       scope: 'all',

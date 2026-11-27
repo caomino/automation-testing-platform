@@ -1,6 +1,29 @@
+// ⛔ 本文件所有 URL 均为 **RFC 2606 保留域 `.invalid`** 的测试夹具占位，
+//    永远不可解析、绝不发起网络请求。禁止把本文件里的任何 URL 拿去真实导航。
+//    历史事故：曾有人把单元测试里的假域名当真实入口反复打开（2026-11-13 记为任务偏移），
+//    该地址已彻底删除；真实验收一律走项目流程：登录 → 探索 → 功能点 → 用例。
 import { describe, expect, it, vi } from 'vitest';
 import { PipelineOrchestrator } from '../index.js';
 import type { FeatureArtifactV2, FeatureEvidence, FeatureRow } from '@test-platform/contracts';
+import type { McpEngine } from '@test-platform/engine-mcp';
+
+/**
+ * 纯内存引擎夹具：让「证据门判不一致 ⇒ 触发二次探索」这条路径在单测里
+ * **不启动真实浏览器**就能走完（默认 5s 超时下真实浏览器必挂）。
+ * 它不产出任何元素 ⇒ 探索结果为空 ⇒ 该用例原有的 evidence_missing 断言仍成立。
+ */
+function inertEngine(): McpEngine {
+  return {
+    launch: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+    navigate: vi.fn().mockResolvedValue(undefined),
+    getCurrentUrl: vi.fn().mockResolvedValue('https://feature-path.invalid/users'),
+    extractPageElements: vi.fn().mockResolvedValue([]),
+    extractSemanticDom: vi.fn().mockResolvedValue([]),
+    runReadOnlyClick: vi.fn().mockResolvedValue({ status: 'performed' }),
+    waitForTimeout: vi.fn().mockResolvedValue(undefined),
+  } as unknown as McpEngine;
+}
 
 const table: FeatureRow[][] = [
   [['1', '功能', '3.1', '系统', '主模块', '子模块', '用户', '用户列表', 'F_01']],
@@ -16,7 +39,7 @@ function evidence(featureId: string, identity?: { systemId?: string; featureRevi
     ...(identity?.featureRevision ? { featureRevision: identity.featureRevision } : {}),
     ...(identity?.pageEntry ? { pageEntry: identity.pageEntry } : {}),
     actionKind: 'list',
-    pageUrl: 'https://x.test/users',
+    pageUrl: 'https://evidence.invalid/users',
     states: ['base'],
     fields: [],
     tables: [
@@ -45,7 +68,7 @@ describe('runStage(case) evidence persistence', () => {
     const existing: FeatureArtifactV2 = {
       version: 2,
       table: apiTable,
-      featurePaths: { API_01: 'https://x.test/api' },
+      featurePaths: { API_01: 'https://api-patient.invalid/api' },
       featureEvidence: { API_01: evidence('API_01') },
       designSources: ['openapi.json'],
     };
@@ -59,6 +82,8 @@ describe('runStage(case) evidence persistence', () => {
     const orchestrator = new PipelineOrchestrator({
       store: store as never,
       logger: logger as never,
+      // ⭐ 2026-11-27「永远二次探索」：全量探索会启动引擎；用内存引擎夹具保持单测不碰真实浏览器。
+      engineFactory: () => inertEngine(),
     });
 
     await orchestrator.runStage('case', {
@@ -86,7 +111,7 @@ describe('runStage(case) evidence persistence', () => {
           suggestedAction: 'navigate',
         },
       ],
-      featureEvidence: { F_01: evidence('F_01', { systemId: 'sys-evidence', pageEntry: 'https://x.test/users' }) },
+      featureEvidence: { F_01: evidence('F_01', { systemId: 'sys-evidence', pageEntry: 'https://evidence.invalid/users' }) },
     });
 
     expect(store.saveFeatureArtifact).toHaveBeenCalledWith('sys-evidence', expect.anything());
@@ -109,7 +134,7 @@ describe('runStage(case) evidence persistence', () => {
     const existing: FeatureArtifactV2 = {
       version: 2,
       table: existingTable,
-      featurePaths: { F_01: 'https://api.test/users' },
+      featurePaths: { F_01: 'https://api-users.invalid/users' },
       featureEvidence: {
         F_01: {
           ...evidence('F_01'),
@@ -133,6 +158,7 @@ describe('runStage(case) evidence persistence', () => {
     const orchestrator = new PipelineOrchestrator({
       store: store as never,
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never,
+      engineFactory: () => inertEngine(),
     });
 
     const output = await orchestrator.runStage('case', {
@@ -163,20 +189,20 @@ describe('runStage(case) evidence persistence', () => {
       featureProfiles: [
         { featureId: 'F_01', testPoint: '用户列表', actionKind: 'list', source: 'web' },
       ],
-      featurePaths: { F_01: 'https://web.test/users' },
-      featureEvidence: { F_01: evidence('F_01', { systemId: 'sys-evidence', pageEntry: 'https://x.test/users' }) },
+      featurePaths: { F_01: 'https://feature-path.invalid/users' },
+      featureEvidence: { F_01: evidence('F_01', { systemId: 'sys-evidence', pageEntry: 'https://evidence.invalid/users' }) },
     });
 
     const saved = vi.mocked(store.saveFeatureArtifact).mock.calls[0][1]!;
     expect(saved.table).toEqual(incomingWebTable);
-    expect(saved.featurePaths?.F_01).toBe('https://web.test/users');
+    expect(saved.featurePaths?.F_01).toBe('https://feature-path.invalid/users');
     expect(saved.featureProfiles?.find((profile) => profile.featureId === 'F_01')).toMatchObject({
       actionKind: 'list',
       source: 'web',
     });
     expect(saved.featureEvidence?.F_01).toMatchObject({
       featureId: 'F_01',
-      pageUrl: 'https://x.test/users',
+      pageUrl: 'https://evidence.invalid/users',
       coverageKeys: ['list.display'],
     });
     expect(saved.featureEvidence?.F_01.structuredDesign).toBeUndefined();
@@ -194,7 +220,7 @@ describe('runStage(case) evidence persistence', () => {
     const existing: FeatureArtifactV2 = {
       version: 2,
       table,
-      featurePaths: { F_01: 'https://x.test/old' },
+      featurePaths: { F_01: 'https://old.invalid/old' },
       featureProfiles: [
         { featureId: 'F_01', testPoint: '旧列表', actionKind: 'list', source: 'web' },
       ],
@@ -209,10 +235,12 @@ describe('runStage(case) evidence persistence', () => {
     const orchestrator = new PipelineOrchestrator({
       store: store as never,
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never,
+      // ⭐ 2026-11-27「永远二次探索」：全量探索会启动引擎；用内存引擎夹具保持单测不碰真实浏览器。
+      engineFactory: () => inertEngine(),
     });
     const currentEvidence = {
       ...evidence('F_01'),
-      pageUrl: 'https://x.test/current',
+      pageUrl: 'https://current.invalid/current',
       coverageKeys: ['list.display'],
     };
 
@@ -241,15 +269,15 @@ describe('runStage(case) evidence persistence', () => {
           suggestedAction: 'navigate',
         },
       ],
-      featurePaths: { F_01: 'https://x.test/current' },
+      featurePaths: { F_01: 'https://current.invalid/current' },
       featureProfiles: [
         { featureId: 'F_01', testPoint: '当前列表', actionKind: 'list', source: 'web' },
       ],
-      featureEvidence: { F_01: { ...currentEvidence, systemId: 'sys-evidence', pageEntry: 'https://x.test/current' } },
+      featureEvidence: { F_01: { ...currentEvidence, systemId: 'sys-evidence', pageEntry: 'https://current.invalid/current' } },
     });
 
     const saved = vi.mocked(store.saveFeatureArtifact).mock.calls[0][1]!;
-    expect(saved.featurePaths?.F_01).toBe('https://x.test/current');
+    expect(saved.featurePaths?.F_01).toBe('https://current.invalid/current');
     expect(saved.featureProfiles?.find((profile) => profile.featureId === 'F_01')?.testPoint).toBe(
       '当前列表',
     );
@@ -267,6 +295,8 @@ describe('runStage(case) evidence persistence', () => {
     const orchestrator = new PipelineOrchestrator({
       store: store as never,
       logger: logger as never,
+      // ⭐ 2026-11-27「永远二次探索」：全量探索会启动引擎；用内存引擎夹具保持单测不碰真实浏览器。
+      engineFactory: () => inertEngine(),
     });
 
     await expect(
@@ -310,6 +340,8 @@ describe('runStage(case) evidence persistence', () => {
     const orchestrator = new PipelineOrchestrator({
       store: store as never,
       logger: logger as never,
+      // ⭐ 2026-11-27「永远二次探索」：全量探索会启动引擎；用内存引擎夹具保持单测不碰真实浏览器。
+      engineFactory: () => inertEngine(),
     });
 
     await expect(
