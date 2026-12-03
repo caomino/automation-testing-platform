@@ -128,10 +128,32 @@ export function aggregateBlockingReasons(messages: string[]): BlockingReasonGrou
 /**
  * 首屏摘要文案：一行说清「多少条失败、归为几类」。
  * 例：`90 个功能点未生成用例，归为 3 类原因`
+ *
+ * ⛔ 2026-11-22 R53 真机取证修正（口径矛盾）：
+ *   `groups[].count` 是**原因明细条数**，一个功能点常有多条 reasons，且
+ *   `blockingMessages` 还混入质量门 / 覆盖清单提示 ⇒ 旧实现把明细条数直接说成
+ *   「功能点数」（真机：真库 4 个 needs_review，页面显示「12 个功能点未生成用例」）。
+ *   正解：由调用方传入**落库批次明细里的功能点数**（`uncoveredSummary.count`，
+ *   单一真源），明细仍按原因族归类展示；不传时保持既有离线口径以保护冻结断言。
+ *
+ * ⛔ 2026-11-23 R74 真机取证修正：
+ *   全部功能点已 generated 时，调用方传入 `uncoveredFeatureCount=0`，但质量明细仍可能
+ *   有 1 条 ⇒ 旧实现会输出「0 个功能点未生成用例，归为 1 类原因」，制造零失败报错。
+ *   正解：功能点数为 0 时改说「N 条生成质量明细待复核」，不再谎称有功能点没生成；
+ *   真实质量明细仍可见，不隐藏、不静默降级。
+ *
+ * ⚠ 文案格式（PRD:956）与 `verify-platform-live.mjs` 的取数正则保持不变。
  */
-export function summarizeBlockingReasons(groups: BlockingReasonGroup[]): string {
-  const total = groups.reduce((sum, g) => sum + g.count, 0);
-  if (total === 0) return '';
+export function summarizeBlockingReasons(
+  groups: BlockingReasonGroup[],
+  uncoveredFeatureCount?: number,
+): string {
+  const detailCount = groups.reduce((sum, g) => sum + g.count, 0);
+  if (detailCount === 0) return '';
+  const total = typeof uncoveredFeatureCount === 'number' && Number.isFinite(uncoveredFeatureCount)
+    ? Math.max(0, Math.min(Math.floor(uncoveredFeatureCount), detailCount))
+    : detailCount;
   const kindCount = groups.length;
+  if (total === 0) return `${detailCount} 条生成质量明细待复核，归为 ${kindCount} 类原因`;
   return `${total} 个功能点未生成用例，归为 ${kindCount} 类原因`;
 }

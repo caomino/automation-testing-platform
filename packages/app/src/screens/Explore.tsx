@@ -7,6 +7,7 @@ import * as dataApi from "../services/dataApi";
 import { fromModuleView } from "../services/pipeline";
 import { derivePendingHierarchy, orderForPromote } from "../services/pendingHierarchy";
 import { normalizeDisplayLabel } from "../services/abbr";
+import { toModuleViewTree } from "./exploreTreeMapping";
 
 function statusTone(s?: string) {
   if (s === "已覆盖") return "ok" as const;
@@ -34,26 +35,9 @@ function removeNodesByIds(nodes: ModuleNodeView[], ids: Set<string>): ModuleNode
     .map((n) => ({ ...n, children: n.children ? removeNodesByIds(n.children, ids) : undefined }));
 }
 
-/** 契约 ModuleNode 树 → 前端 ModuleNodeView 树（字段映射；url/actionKind/actionSelector 一并带过来，避免 UI 丢数据） */
-function toModuleViewTree(nodes: any[]): ModuleNodeView[] {
-  return (nodes || []).map((n) => ({
-    id: String(n.id),
-    // ⚠ action 节点显示「按钮原文」（actionText），不是词表归一化后的类别名。
-    //   历史落库树 label 仍是类别名、actionText 保存原文 ⇒ 无需重新探索即可纠正显示。
-    name: String(n.type === "action" ? (n.actionText || n.label || n.name || "") : (n.label || n.name || "")),
-    actionText: n.actionText ? String(n.actionText) : undefined,
-    type: n.type,
-    status: n.status === "covered" ? "已覆盖" : n.status === "needs_review" ? "needs_review" : "未探索",
-    url: n.url,
-    pageTitle: n.pageTitle,
-    actionKind: n.actionKind,
-    // ⚠ 2026-11-12 真机取证：actionSelector 同样必须带过来。
-    //   漏拷 ⇒ 功能点档案 clickSelector 恒空 ⇒ 用例阶段点不进「新增」表单 ⇒
-    //   采不到表单态 ⇒ 「取消/放弃」分支（create.cancel / update.cancel）永远派生不出来。
-    actionSelector: n.actionSelector,
-    children: toModuleViewTree(n.children || []),
-  }));
-}
+// 注：契约 ModuleNode 树 → 前端 ModuleNodeView 树的映射已抽到
+//     `./exploreTreeMapping.ts`（⛔ 2026-11-14 真机取证：加载与写回必须同口径，
+//     否则人工补录会把整棵树的 url / 动作证据清空 ⇒ 功能点表无 path ⇒ 屏④ 全量 needs_review）。
 
 /**
  * 判断录制/补录条目是否已存在于模块树 —— **同父 + 同名 才算重**（用户拍板 Q2）。
@@ -237,16 +221,14 @@ export function Explore() {
   const [recordingId, setRecordingId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
 
-  const treeToViews = (nodes: any[]): ModuleNodeView[] =>
-    nodes.map((n) => ({
-      id: n.id,
-      // 与 toModuleViewTree 同口径：action 节点优先显示页面里真实可见的按钮文字。
-      name: n.type === 'action' ? (n.actionText || n.label || n.name || n.id) : (n.label || n.name || n.id),
-      actionText: n.actionText,
-      type: n.type,
-      status: n.status === 'covered' ? '已覆盖' : n.status === 'needs_review' ? 'needs_review' : '未探索',
-      children: n.children ? treeToViews(n.children) : undefined,
-    }));
+  // ⛔ 2026-11-14 真机取证修正：**加载与写回必须同口径**。
+  //   旧实现这里另写了一份 `treeToViews`（只带 id/label/type/status/children），
+  //   与写回用的 `moduleTreeToContract`（带 url/actionKind/actionSelector/…）**不对称**
+  //   ⇒ 前端内存树丢掉探索采到的 URL ⇒ 用户做任何人工补录都会把整树 url 清空
+  //   ⇒ ruoyi 实测：删除 10 个噪声节点后，库里 18 个节点 url 全空
+  //   ⇒ 功能点表 22/26 行没有 path ⇒ 屏④ 全量 needs_review。
+  //   现在统一复用 `./exploreTreeMapping.ts`（与写回口径对称，见该文件注释）。
+  const treeToViews = (nodes: any[]): ModuleNodeView[] => toModuleViewTree(nodes) as ModuleNodeView[];
 
   const reloadModuleTree = async () => {
     if (!system.id || !project.id) return;

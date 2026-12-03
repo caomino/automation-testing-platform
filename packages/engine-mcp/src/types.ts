@@ -28,6 +28,14 @@ export interface SemanticNode {
   labelByFor?: string;
   /** aria-labelledby 引用元素的文本（无障碍标准关联，同样仅作兜底） */
   labelByAria?: string;
+  /**
+   * 表格布局表单的相邻单元格标签文本（`<td>字段名：</td><td><input></td>`）。
+   * ⭐ 2026-11-23 真机（OA 借款表单）：这类后台表单既无 `<label for>` 也无 aria-label，
+   * 标签只写在**前一个兄弟单元格**里 ⇒ 旧链兜底到 DOM `name`（`loadNo` 等机器标识符）
+   * ⇒ 被 `isLeakedToken` 整条丢弃 ⇒ 表单字段证据为 0 ⇒ 用例只剩列表/查询。
+   * 判据只看 DOM 结构（相邻单元格 + 不含交互控件 + 文本长度），零系统名/零中文词表。
+   */
+  labelByCell?: string;
   /** 是否为表格行选择类复选框（btSelectAll/btSelectItem 等），应排除出表单字段采集 */
   isSelectionControl?: boolean;
   /** input/select/button 类型 */
@@ -107,6 +115,18 @@ export interface ReadOnlyClickResult {
   download?: boolean;
 }
 
+/**
+ * 只读点击的**目的语义**（公开契约，orchestrator ↔ engine 双方共用）。
+ *
+ * ⚠️ 2026-11-15 **不新增** `safe_action`：曾试过用它表达「上层已按只读打开语义判定过」，
+ *   但它**破坏了既有契约**（全部 orchestrator 单测断言 `runReadOnlyClick(sel, 'action')`）
+ *   且超出 PRD 授权范围（PRD §8.2 只允许 `readOnlyClickPolicy = 'strict' | 'allow_all'`
+ *   两个可配置档位，PRD:688）。
+ *   正解：**走 PRD 已授权的可配置档位** —— `readOnlyClickPolicy: 'allow_all'`
+ *   （屏④「只读点击：放行」开关，默认即 allow_all，见 app/src/context.tsx:595）
+ *   ⇒ 引擎放行「非写操作按钮/链接」，而**写操作词 / icon-only / 表单控件 / switch
+ *   四道硬约束仍然全部生效** ⇒ AC-12（写操作零点击）不变。
+ */
 export type ReadOnlyClickPurpose = 'action' | 'sample' | 'container';
 
 /** 浏览器原子命令 */
@@ -208,6 +228,25 @@ export interface McpEngine {
    * 缺省代表该引擎不具备可证明的只读点击能力，采集器必须不点击。
    */
   runReadOnlyClick?(selector: string, purpose: ReadOnlyClickPurpose): Promise<ReadOnlyClickResult>;
+  /**
+   * **运行时**下发只读点击档位（`strict` / `allow_all`）。
+   *
+   * ## 为什么需要它（2026-11-15 真机取证）
+   * `readOnlyClickPolicy` 是**引擎配置**（构造时注入），但真实链路里：
+   *   登录阶段创建的**接管浏览器**会被 explore / case 阶段**长期复用** ⇒ 策略在登录那一刻就固化了。
+   * 而前端屏④「只读点击：放行」开关是在**生成用例时**才确定（PRD:688 明确该档位可配置）。
+   * ⇒ 策略永远送不到复用中的引擎 ⇒ 真机恒为 `strict`
+   * ⇒ 真实系统的「新增/修改/详情」多为**框架渲染的无 href 按钮**
+   *    （真机 ruoyi：`<a class="btn btn-success">新增</a>`）⇒ 恒被拒
+   * ⇒ create/update 功能点 100% 结构性 needs_review。
+   *
+   * ## 边界（不变）
+   * · 只切换**既有**档位，**不新增任何点击语义**；`ReadOnlyClickPurpose` 契约完全不变。
+   * · 引擎侧四道硬约束（写操作词 / icon-only / 表单控件 / switch）在两个档位下**全部生效**
+   *   ⇒ AC-12（写操作零点击）不受影响。
+   * · **可选方法**：未实现时调用方应静默跳过（保持既有行为）。
+   */
+  setReadOnlyClickPolicy?(policy: 'strict' | 'allow_all'): void;
   /** 执行一条用例（解析步骤/操作，供 stage-execute 消费） */
   runCase(row: CaseRow): Promise<ExecutionStepResult[]>;
   /** 截图 */
@@ -327,6 +366,7 @@ export type McpToolName =
   | 'browser_take_screenshot'
   | 'browser_cookies'
   | 'browser_cookies_set'
+  | 'browser_run_code_unsafe'
   | 'browser_localstorage_get_all'
   | 'browser_localstorage_set'
   | 'browser_storage_state'

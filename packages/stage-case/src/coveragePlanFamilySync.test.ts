@@ -13,7 +13,7 @@ import { buildCoverageManifest, generateActionScenarios } from './actionScenario
 
 const COLUMNS = ['列一', '列二', '列三'];
 
-function listEvidence(featureId = 'LIST_FAMILY'): FeatureEvidence {
+function listEvidence(featureId = 'LIST_FAMILY', columns: string[] = COLUMNS): FeatureEvidence {
   return {
     featureId,
     actionKind: 'list',
@@ -22,7 +22,7 @@ function listEvidence(featureId = 'LIST_FAMILY'): FeatureEvidence {
     tables: [{
       ref: 't1',
       selector: 'table',
-      columns: COLUMNS,
+      columns,
       rowCount: 2,
       hasPagination: false,
       hasSorting: false,
@@ -114,7 +114,7 @@ describe('T2-03：用例行与族键真源同源', () => {
       [[caseRow(['list.column.列一'])]],
       [[featureRow]],
       [listProfile()],
-      { LIST_FAMILY: listEvidence() },
+      { LIST_FAMILY: listEvidence('LIST_FAMILY', COLUMNS.slice(0, 2)) },
     );
     expect(issues.filter((issue) => issue.message.includes('缺少 coverageKey'))).toEqual([]);
   });
@@ -124,7 +124,7 @@ describe('T2-03：用例行与族键真源同源', () => {
       [[caseRow(['list.display'])]],
       [[featureRow]],
       [listProfile()],
-      { LIST_FAMILY: listEvidence() },
+      { LIST_FAMILY: listEvidence('LIST_FAMILY', COLUMNS.slice(0, 2)) },
     );
     expect(issues.filter((issue) => issue.message.includes('缺少 coverageKey'))).toEqual([]);
   });

@@ -33,16 +33,18 @@ import { generateActionScenarios, buildCoverageManifest } from './actionScenario
 import { QUERY_MERGED_REASON, buildQueryLandingIndex, hasListQueryKeys, resolveQueryLanding, stripListQueryKeys } from './queryAttribution';
 import type { ScenarioContext } from './scenarioContext';
 import { planCoverage } from './coveragePlanner';
-import { polishCandidates, AiPolishFailure, type AiFormatRejection } from './aiGenerator';
+import { polishCandidates, AiPolishFailure, createAiPolishBudget, AI_FEATURE_CONCURRENCY, type AiFormatRejection } from './aiGenerator';
 import { mergeCaseProducts, extractCaseRows } from './merge';
 import { strongValidate } from './strongValidation';
+import { bindReusedScenariosToTestPoint, bindReusedExpectedToTestPoint } from './reusedScenarioBinding';
 import { buildUncoveredFeatureIssues, partitionCandidates, renumberSteps } from './deliveryPolicy';
 // ⚠ 批7（T7-04）：失败原因入库前清洗不可读字符（U+FFFD 等）。
-import { sanitizeText, sanitizeTexts } from './textSanitizer';
+import { hasUnreadableChars, sanitizeText, sanitizeTexts, stripUnreadableChars } from './textSanitizer';
 import { AI_FAILURE_CATEGORY_LABEL, type CaseAIClient } from './aiCaseRows';
 import { createEvidenceDigest } from './evidenceDigest';
 
 export { gateFeatureEvidence } from './evidenceGate';
+export { hasDeliverableCandidates } from './evidenceDeliverability';
 
 // ⚠ 批3（T3-05）：公共 API 导出面 —— **覆盖键族归一** + **查询维度落位**。
 //   这两组能力被 stage-case 内部多处消费（覆盖规划器 / 用例产出 / 覆盖清单核对），
@@ -158,9 +160,18 @@ export function mergeAiText(
   candidate: Pick<ScenarioCandidate, 'operation' | 'expected'>,
   refined: { operation: string; expected: string } | null | undefined,
 ): { operation: string; expected: string } {
+  // ⭐ R84（用户真机「用例存在乱码」）：交付文案**零编码损坏字符**硬闸。
+  //   · AI 文案含不可读字符 ⇒ 回退平台自己的确定性候选（语义完整、离线实测干净）；
+  //   · 候选也损坏 ⇒ 删除损坏码元，绝不把 U+FFFD 交给页面 / 导出件；
+  //   · 判据只认字符形态，零系统名 / 零中文文案清单（HARD RULE #0）。
+  //   ⚠ 不改变 T6-02 冻结契约：仍只取 operation / expected 两个字段，结构字段一律来自候选。
+  const deliveryText = (aiText: string | undefined, fallback: string): string => {
+    const base = aiText != null && !hasUnreadableChars(aiText) ? aiText : fallback;
+    return stripUnreadableChars(base);
+  };
   return {
-    operation: refined?.operation ?? candidate.operation,
-    expected: refined?.expected ?? candidate.expected,
+    operation: deliveryText(refined?.operation, candidate.operation),
+    expected: deliveryText(refined?.expected, candidate.expected),
   };
 }
 
@@ -269,6 +280,12 @@ function detectComplexity(featureTable: CaseInput['featureTable']): { detected: 
 export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<CaseOutput> => {
   const logger = opts?.logger;
   const meta = input.metaConfig;
+  // T3：交付件「系统名称」取功能点表第 4 列（数据驱动，零系统名硬编码）。
+  // 全局 metaConfig 里该字段常为空 ⇒ 真机 R33 导出件的系统名称行是空白。
+  const systemNameFallback = input.featureTable
+    .flat()
+    .map((row) => String(row[3] ?? '').trim())
+    .find((name) => name.length > 0) ?? '';
   const stableSystemId = input.systemId?.trim() || meta.systemName;
   const inputFeatureRevision = input.featureRevision?.trim();
   const stableStyleVersion = input.styleVersion ?? STYLE_VERSION;
@@ -285,6 +302,11 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
   if (mode === 'ai' && (!opts?.aiClient || !aiConfigId)) {
     throw new CaseGenerationBlockedError('AI 模式已启用但缺少有效 AI 配置/客户端，生成前阻断');
   }
+
+  // ⭐ R49：任务级 AI 润色预算（**跨功能点共享**）。连续失败达阈值即熔断，
+  //   避免「每个功能点白跑一次 LLM」把整批拖成前端长时间「生成中」。
+  //   ⚠ 只影响调用次数，不改变状态语义（失败仍是 ai_failed，不静默降级）。
+  const aiPolishBudget = mode === 'ai' ? createAiPolishBudget() : undefined;
 
   // 1. 功能点快照（冻结顺序、拒绝缺失/重复、scope 过滤、普通选中跳过已存在）
   const currentFeatureIds = new Set(extractCaseRows(input.currentCaseWorkbook).map((r) => r.featureId));
@@ -322,17 +344,34 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     featureProfiles: input.featureProfiles,
   });
 
-  for (let idx = 0; idx < snapshot.toGenerate.length; idx++) {
-    const item = snapshot.toGenerate[idx];
+  // ⭐ R70（2026-11-23 真机）：AI ON 全量 74 点实测约 23 分钟，页面长期停在「生成中」。
+  //   候选级并发（aiGenerator.AI_POLISH_CONCURRENCY）只解决「单个功能点内多候选串行空等」，
+  //   主循环仍逐功能点 `await` LLM ⇒ 整批 ≈ 74 × 单次 LLM 往返。
+  //   ⇒ 功能点级分批并发：每个功能点只写自己的 slot，全部完成后**按原 idx 顺序**
+  //     合并回共享状态 ⇒ 产物顺序 / caseNo / 批次追溯 / 覆盖决策逐字不变。
+  //   ⚠ 只在 AI 路径启用；无 AI 路径仍逐点顺序执行（零行为变化）。
+  //   ⚠ 任务级熔断预算仍共享（JS 单线程读写原子）；与候选级并发同口径：
+  //     唯一差异是「同批内已发出的 LLM 调用」多几次，不改变 generated / ai_failed 判定。
+  type PerFeatureSlot = {
+    rows: CaseRow[];
+    results: CaseFeatureResult[];
+    scope?: { featureId: string; name: string };
+  };
+  const slots: PerFeatureSlot[] = snapshot.toGenerate.map(() => ({ rows: [], results: [] }));
+
+  const processOne = async (item: FeatureSnapshotItem, idx: number): Promise<void> => {
     const resultIndex = snapshotIndex.get(item.featureId) ?? idx;
     // 分组块名 = 页面身份（用户口径：功能点 → 子模块 → 主模块 → 系统名称 逐级回退）。
     // 金标准用例表以**页面为块**：一块 = 该页面下各测试点（添加/修改/删除…）各一条用例。
-    featureIdModuleMap[item.featureId] = resolveFeatureScope({
-      feature: item.featureName,
-      subModule: item.subModule,
-      mainModule: item.mainModule,
-      systemName: stableSystemId,
-    }) || 'DEFAULT';
+    slots[idx].scope = {
+      featureId: item.featureId,
+      name: resolveFeatureScope({
+        feature: item.featureName,
+        subModule: item.subModule,
+        mainModule: item.mainModule,
+        systemName: stableSystemId,
+      }) || 'DEFAULT',
+    };
     const evidence = input.featureEvidence?.[item.featureId];
     // ⚠ 2026-11-11 批3（T3-04）：**查询维度的落位**。
     //   同 base（同一页面）下若有独立查询测试点 ⇒ 查询归那个查询用例组，
@@ -373,25 +412,45 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     //   **不注入 gate.reasons** —— 既有契约（verify/case.verify.ts）对 reasons 做精确断言，
     //   在此追加会破坏契约。stage-case 的 status 语义保持不变（evidence_missing / needs_review）。
     if (!gate.hasEvidence) {
-      featureResults.push(makeResult(item, resultIndex, 'evidence_missing', gate.reasons, emptyDecision()));
+      slots[idx].results.push(makeResult(item, resultIndex, 'evidence_missing', gate.reasons, emptyDecision()));
       logger?.warn?.(`case: 功能点 ${item.featureId} 证据缺失，标记 evidence_missing`);
-      continue;
+      return;
     }
-    const hardConflictReasons = gate.reasons.filter((reason) =>
-      reason.includes('版本')
-      || reason.includes('系统')
-      || reason.includes('证据 featureId 与当前功能点不一致')
-      || reason.includes('缺少功能点页面入口身份')
-      || reason.includes('入口不一致')
-      || reason.includes('路径不一致'),
-    );
-    if (!gate.consistent && hardConflictReasons.length > 0) {
-      const status: CaseFeatureResult['status'] = hardConflictReasons.some((reason) => reason.includes('版本'))
+    // ⚠️ 2026-11-15（PRD §8.2 第 4 条 / §6.6 状态表）：
+    //   **入口未定位** ⇒ `evidence_missing`（「未定位当前功能点入口 / 页面，或证据包为空」）；
+    //   **入口已定位但证据不全** ⇒ `needs_review`（「有部分证据，但存在无法安全确认的场景」）。
+    //   判据 = 证据包上的显式标记 `entryLocated`（生产侧在「未定位到功能点入口」时置 false）。
+    //   ⚠ 缺省（undefined）⇒ **不改变既有判定**（旧产物零行为变化）。
+    //   ⚠ 这不是「放宽证据门」：判定依据是**入口是否定位**这一客观事实，
+    //     且 `evidence_missing` 同样**不产出用例行**（质量不受影响）。
+    if (effectiveEvidence?.entryLocated === false) {
+      slots[idx].results.push(makeResult(
+        item,
+        resultIndex,
+        'evidence_missing',
+        [
+          ...gate.reasons,
+          ...(effectiveEvidence.reviewReason ? [effectiveEvidence.reviewReason] : []),
+        ],
+        emptyDecision(),
+      ));
+      logger?.warn?.(`case: 功能点 ${item.featureId} 入口未定位，标记 evidence_missing`);
+      return;
+    }
+    // ⭐ 2026-11-17：与二次探索侧（orchestrator）**同源**使用结构化 `identityConsistent`。
+    //   ⛔ 旧实现用中文原因文案子串清单（'版本' / '系统' / '入口不一致' …）筛「硬冲突」，
+    //      两处危害：① 判据靠文案 ⇒ 新增/改写原因文案就静默漏判（真机实测：
+    //      「证据动作入口与功能点档案不一致」是 `identityReason` 却不在清单里 ⇒ 身份冲突
+    //      证据被放行生成用例）；② 违反 HARD RULE #0（中文文案清单做放行/阻断判据）。
+    //   ✅ 语义边界不变：`consistent=false` 但 `identityConsistent=true` 只是质量瑕疵，
+    //      **绝不删证据**（2026-11-15 裁定，OA 85 点真机事故）；只有身份串味才阻断。
+    if (!gate.identityConsistent) {
+      const status: CaseFeatureResult['status'] = gate.revisionConflict
         ? 'revision_conflict'
         : 'evidence_missing';
-      featureResults.push(makeResult(item, resultIndex, status, gate.reasons, emptyDecision()));
+      slots[idx].results.push(makeResult(item, resultIndex, status, gate.reasons, emptyDecision()));
       logger?.warn?.(`case: 功能点 ${item.featureId} 证据身份冲突，标记 ${status}`);
-      continue;
+      return;
     }
 
     // 动作档案：缺失时关键词兜底（仅在无明确动作语义时）。
@@ -445,7 +504,7 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     const deliverableCandidates = partition.deliverable;
     const pendingCandidates = partition.pending;
     if (deliverableCandidates.length === 0) {
-      featureResults.push(makeResult(
+      slots[idx].results.push(makeResult(
         item,
         resultIndex,
         'needs_review',
@@ -457,7 +516,7 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
         ],
         emptyDecision(),
       ));
-      continue;
+      return;
     }
 
     // ⚠ 2026-11-11 批5（T5-02）：**覆盖清单在 stage-case 侧生产**。
@@ -480,11 +539,16 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
     // ⚠ 批6（T6-01）：被**形态闸门**拒绝的候选（只拒该条润色 ⇒ 回退确定性文案）。
     //   这里先记日志；T6-04 起会同时写进 featureResults.reasons（可观测）。
     const aiFormatRejections: AiFormatRejection[] = [];
+    // ⭐ R59：熔断后未调用 LLM 的功能点按确定性文案生成，但必须可观测（不静默跳过 AI）。
+    const aiCircuitReasons: string[] = [];
     if (mode === 'ai' && opts?.aiClient) {
       try {
-        const outcome = await polishCandidates(deliverableCandidates, ctx, effectiveEvidence, opts.aiClient);
+        const outcome = await polishCandidates(
+          deliverableCandidates, ctx, effectiveEvidence, opts.aiClient, aiPolishBudget,
+        );
         polished = outcome.polished;
         aiFormatRejections.push(...outcome.formatRejections);
+        if (outcome.circuitSkipped) aiCircuitReasons.push(outcome.circuitSkipped);
         for (const rejection of aiFormatRejections) {
           logger?.warn?.(
             `case: 功能点 ${item.featureId} 候选 ${rejection.scenarioId} 的 AI 润色未通过形态校验，`
@@ -498,11 +562,19 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
         const category = failure?.category ?? 'transport';
         const scenarioId = failure?.scenarioId ?? '-';
         const detail = e instanceof Error ? e.message : String(e);
-        featureResults.push(makeResult(item, resultIndex, 'ai_failed', [
-          `AI 调用失败（类别=${AI_FAILURE_CATEGORY_LABEL[category]}；候选=${scenarioId}）：${detail}`,
-        ], emptyDecision()));
-        logger?.warn?.(`case: 功能点 ${item.featureId} AI 调用失败（类别=${category}，候选=${scenarioId}）`);
-        continue;
+        // ⭐ R49：熔断是**任务级**状态，不能写成「某候选调用失败」误导排查；
+        //   同时必须可观测（featureResults.reasons + 后端日志都带「熔断」字样）。
+        const circuitOpen = failure?.circuitOpen === true;
+        const reason = circuitOpen
+          ? `AI 润色已熔断：${detail}；连续失败 ${aiPolishBudget?.consecutiveFailures ?? 0} 次，本批后续功能点不再调用 LLM`
+          : `AI 调用失败（类别=${AI_FAILURE_CATEGORY_LABEL[category]}；候选=${scenarioId}）：${detail}`;
+        slots[idx].results.push(makeResult(item, resultIndex, 'ai_failed', [reason], emptyDecision()));
+        logger?.warn?.(
+          circuitOpen
+            ? `case: 功能点 ${item.featureId} AI 润色已熔断（连续失败 ${aiPolishBudget?.consecutiveFailures ?? 0} 次）`
+            : `case: 功能点 ${item.featureId} AI 调用失败（类别=${category}，候选=${scenarioId}）`,
+        );
+        return;
       }
     }
 
@@ -525,14 +597,43 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       row.generationMode = mode;
       if (aiConfigId) row.aiConfigId = aiConfigId;
     }
-    batchRows.push(...rows);
+    slots[idx].rows.push(...rows);
 
     // ⚠ 批7（T7-01）：**部分覆盖**也要落账 —— 哪些覆盖点证据不足、已以待复核步骤交付。
     const pendingReasons = pendingCandidates.length > 0
       ? [`待人工复核的覆盖点（证据不足，已作为待复核步骤交付）：${pendingCandidates.map((candidate) => candidate.coverageKey).join('、')}`]
       : [];
-    featureResults.push(makeResult(item, resultIndex, 'generated', [...coverageReasons, ...pendingReasons, ...aiFormatReasons], coverage.decisions));
+    slots[idx].results.push(makeResult(item, resultIndex, 'generated', [...coverageReasons, ...pendingReasons, ...aiFormatReasons, ...aiCircuitReasons], coverage.decisions));
+  };
+
+  // ⭐ R70：AI 路径分批并发（LLM 是纯 IO），无 AI 路径保持逐点顺序执行。
+  //   chunk 按 offset 递增 ⇒ slots 天然按原输入顺序；合并点再顺序写回共享状态。
+  if (mode === 'ai' && opts?.aiClient) {
+    for (let offset = 0; offset < snapshot.toGenerate.length; offset += AI_FEATURE_CONCURRENCY) {
+      const chunk = snapshot.toGenerate.slice(offset, offset + AI_FEATURE_CONCURRENCY);
+      await Promise.all(chunk.map((featureItem, i) => processOne(featureItem, offset + i)));
+    }
+  } else {
+    for (let idx = 0; idx < snapshot.toGenerate.length; idx += 1) {
+      await processOne(snapshot.toGenerate[idx], idx);
+    }
   }
+  // ⚠ 合并点：按原 idx 顺序写回 ⇒ featureResults / batchRows / featureIdModuleMap
+  //   与串行实现逐字一致（featureResults 末尾还会按 inputIndex 重排）。
+  for (const slot of slots) {
+    if (slot.scope) featureIdModuleMap[slot.scope.featureId] = slot.scope.name;
+    featureResults.push(...slot.results);
+    batchRows.push(...slot.rows);
+  }
+
+  // ⚠ 2026-11-16 根因 B 保守修：同页多个功能点复用同一套 coverageKeys 时，
+  //   把重复场景的文案绑定到**该功能点自身的测试点名**（数据，非文案清单）。
+  //   ⛔ 只改文案、**不删场景、不改步数** ⇒ 覆盖率与 AC-42 语义完全不变。
+  const scenarioBoundRows = bindReusedScenariosToTestPoint(batchRows, input.featurePaths ?? {});
+  // ⭐ 2026-11-17 第二步：expected 侧的复用泛化同样绑定到功能点自身身份。
+  //   与上一行同口径（只改文案、不删场景、不改步数/覆盖键），两侧对称后
+  //   expected 重复率才可能贴近金标准（R33 实测 55.1% vs 9.7%）。
+  const boundBatchRows = bindReusedExpectedToTestPoint(scenarioBoundRows, input.featurePaths ?? {});
 
   // 普通选中生成跳过的已存在功能点 → skipped_existing（不覆盖、不重复）
   snapshot.skippedExisting.forEach((item) => {
@@ -543,13 +644,14 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
   // 7. scope 合并
   const mergedWorkbook = mergeCaseProducts({
     current: input.currentCaseWorkbook ?? [],
-    batchGenerated: batchRows,
+    batchGenerated: boundBatchRows,
     scope,
     regenerateSelected,
     featureIdModuleMap,
     meta,
     colWidths: CASE_COLUMN_WIDTHS,
     allowedFeatureIds: new Set(input.featureTable.flat().map((row) => row[8] ?? '').filter(Boolean)),
+    systemNameFallback,
   });
 
   const generationBase = {
@@ -603,9 +705,12 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
   ];
   outputBase.complexLogicDetected = complexLogicDetected;
 
-  // 全量生成若强校验存在阻断问题 → 不替换当前完整产物（spec §12）。
-  // 但若当前无产物且本批存在成功组，返回成功组作为本次可见成果（失败明细仍在 featureResults/qualityGateIssues 展示），
-  // 避免用户看到「空结果」而误以为功能无效。
+  // 全量生成**本批零成功组**且强校验存在阻断问题 → 不替换当前完整产物（spec §12）。
+  // ⚠ 2026-11-16 真机事故修正：旧判据是「只要有一个功能点不是 generated」就整批回退，
+  //   ruoyi 全量 142 点里 78 个 generated 的用例组因此**全部被丢弃**，屏④ 只剩上一代 8 个用例。
+  //   正解：回退仅用于「本批什么都没产出」时保护用户既有成果；
+  //   只要本批有可交付用例，就必须让它们可见，失败点仍由 featureResults / qualityGateIssues 诚实标注。
+  //   ⛔ 不放宽证据门、不伪造证据、不输出泛化占位用例（PRD 硬规则 1）。
   //
   // ⛔ 2026-10-30 真机取证修正：**保留历史产物前必须校验代际**。
   //   真实事故：功能点表换代（86 行新 ID）后，本批 86 个功能点全 needs_review ⇒ 命中此分支 ⇒
@@ -634,7 +739,8 @@ export const run = async (input: CaseInput, opts?: CaseRunOptions): Promise<Case
       }))
       .filter((sheet) => sheet.rows.length > 0)
     : preserved;
-  if (scope === 'all' && (!allFeaturesGenerated || strongIssues.some((i) => i.blocking))) {
+  const batchHasGeneratedRows = batchRows.length > 0;
+  if (scope === 'all' && !batchHasGeneratedRows && (!allFeaturesGenerated || strongIssues.some((i) => i.blocking))) {
     const hasPreserved = preservedUsable.some((sheet) => sheet.rows.length > 0);
     const visible = hasPreserved
       ? preservedUsable

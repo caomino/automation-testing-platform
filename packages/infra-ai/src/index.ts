@@ -75,6 +75,37 @@ interface JsonResponse {
 
 const DEFAULT_TEMPERATURE = 0.7;
 
+/**
+ * ⭐ R80/S2（2026-11-24 真机 AI ON `batch_30f587f3…`）：外部 AI 服务**网络瞬断**
+ * 让 3 个功能点 `ai_failed`，响应 reason 全是「类别=传输；AI 调用异常：fetch failed」。
+ *
+ * ✅ 只对 **`fetch()` 自身抛出的网络层异常**做有界重试（最多 3 次尝试、短退避）：
+ *    · 重试成功 ⇒ 是**真实** AI 调用成功，不是伪装；
+ *    · 重试耗尽 ⇒ 原错误照抛 ⇒ 上层仍分类 `transport` 并把功能点标 `ai_failed`
+ *      ⇒ **PRD §16 第 7 条「AI 调用失败必须可见、不得自动回退无 AI」完全不受影响**。
+ *
+ * ⛔ 不重试 HTTP 4xx/5xx 响应（402 余额不足 / 401 鉴权 / 429 限流重试无意义，
+ *    且 R71 要求错误体详情可读）；不重试 `response.json()` 解析失败。
+ * ⛔ 判据零系统名 / 零厂商名 / 零状态码白名单（HARD RULE #0）。
+ * ⚠ 重试在 `complete()` **内部**，不改变 `AIClient.complete` 的调用次数
+ *    ⇒ `AI_CIRCUIT_THRESHOLD` 熔断冻结断言（`complete.mock.calls.length <= 3`）不变。
+ */
+const NETWORK_RETRY_DELAYS_MS = [80, 200] as const;
+
+async function fetchWithNetworkRetry(
+  url: string,
+  init: Parameters<typeof fetch>[1],
+): Promise<JsonResponse> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return (await fetch(url, init)) as unknown as JsonResponse;
+    } catch (error) {
+      if (attempt >= NETWORK_RETRY_DELAYS_MS.length) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, NETWORK_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 export function buildChatUrl(baseUrl: string): string {
   const url = (baseUrl || '').trim().replace(/\/+$/, '');
   if (!url) return '/chat/completions';
@@ -142,18 +173,28 @@ export function createAIClient(config: AIProviderConfig): AIClient {
         messages,
       };
 
-      const response = (await fetch(url, {
+      // ⭐ R80/S2：网络瞬断有界重试（仅 fetch 抛错；HTTP 响应照旧不重试、失败照旧可见）。
+      const response = await fetchWithNetworkRetry(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${config.apiKeyRef}`,
         },
         body: JSON.stringify(body),
-      })) as unknown as JsonResponse;
+      });
 
       if (!response.ok) {
-        const errorText = (await response.json().catch(() => null)) as string | null;
-        throw new Error(`AI request failed (${response.status}): ${errorText ?? ''}`);
+        // ⭐ R71 真机（AI ON 批次 batch_fb8683a3…）：3 个点 ai_failed 的原因写成了
+        //   `AI request failed (402): [object Object]` —— `response.json()` 返回的是对象，
+        //   直接塞进模板串 ⇒ 真实错误体被吞掉，运维无法判断「余额不足 / 限流 / 鉴权失效」。
+        //   ⇒ 按类型安全序列化（字符串原样、对象转 JSON、解析失败留空），截断 500 字。
+        //   ⚠ 只改善**可观测性**，不重试、不放行、不改写失败状态：
+        //     PRD §16 第 7 条要求 AI 调用失败必须可见，不得伪装成 AI 成功。
+        const errorPayload: unknown = await response.json().catch(() => null);
+        const errorText = errorPayload === null || errorPayload === undefined
+          ? ''
+          : typeof errorPayload === 'string' ? errorPayload : JSON.stringify(errorPayload);
+        throw new Error(`AI request failed (${response.status}): ${errorText.slice(0, 500)}`);
       }
 
       const parsed = (await response.json()) as ChatCompletionResponse;

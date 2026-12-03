@@ -45,7 +45,8 @@ export function sanitizeCaseRowsAgainstFeatureRows(
       if (!row.scenarioId?.trim()) issues.push({ caseRowId: row.id, type: '缺证据', message: `功能点 ${row.featureId} 的用例缺少 scenarioId`, blocking: true });
       if (!row.coverageKeys?.length) issues.push({ caseRowId: row.id, type: '缺证据', message: `功能点 ${row.featureId} 的用例缺少 coverageKeys`, blocking: true });
       if (row.featureId) counts.set(row.featureId, (counts.get(row.featureId) ?? 0) + 1);
-      if (row.caseNo && row.featureId && !row.caseNo.startsWith(row.featureId)) badBinding.push(row.caseNo);
+      // 与 CaseRowSchema 的 refine(caseNo === featureId) 同口径：逐字相等，不用前缀。
+      if (row.caseNo && row.featureId && row.caseNo !== row.featureId) badBinding.push(row.caseNo);
       const fr = row.featureId ? featureMap.get(row.featureId) : undefined;
       if (fr && row.content !== fr[FC.testPoint]) badContent.push(row.caseNo);
       if (row.content !== row.targetTestPoint) badContent.push(row.caseNo);

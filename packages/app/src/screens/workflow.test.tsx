@@ -196,6 +196,11 @@ const setupDefaultMock = (overrides: Partial<AppState> = {}) => {
     logCleanupExpired: vi.fn(),
     logClearAll: vi.fn(),
     logRemoveFile: vi.fn(),
+    // 见 App.test.tsx 同处说明：Logs / AIConfig 挂载即调用，必须返回 Promise。
+    aiListVendors: vi.fn().mockResolvedValue([]),
+    aiGetVendorModels: vi.fn().mockResolvedValue({ models: [], baseUrl: '' }),
+    logGetDir: vi.fn().mockResolvedValue(''),
+    logListFiles: vi.fn().mockResolvedValue([]),
     knowledgeUpdate: vi.fn(),
     setProject: vi.fn(),
     addProject: vi.fn(),

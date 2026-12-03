@@ -14,6 +14,7 @@ import {
   classifyCoverageDimension,
   extractStructuralEvidence,
   fieldNameOfCoverageKey,
+  hasFormAbandonPath,
   judgeCoverageApplicability,
   natureOfCoverageKey,
   polarityOfCoverageKey,
@@ -101,7 +102,7 @@ describe('T5-01：五类覆盖维度的适用性矩阵', () => {
     expect(byWritableAction.exception.basis).toBe('writable_action');
   });
 
-  it('process 维度默认不适用（保留多步流程推导扩展点，本批未实现）', () => {
+  it('process 维度无结构线索时不适用（金标准零覆盖，且未观测到选项组列轴）', () => {
     const plan = judgeCoverageApplicability(
       evidenceOf({
         structuredDesign: {
@@ -117,7 +118,7 @@ describe('T5-01：五类覆盖维度的适用性矩阵', () => {
     );
     expect(plan.process.applicable).toBe(false);
     expect(plan.process.basis).toBe('gold_standard_zero');
-    expect(plan.process.reason).toContain('扩展点');
+    expect(plan.process.reason).toContain('未观测到');
   });
 
   it('permission 维度默认不适用（金标准 0/887 完全不覆盖）', () => {
@@ -231,5 +232,85 @@ describe('T5-01：结构支持判定（能否由结构推导放行）', () => {
     expect(structure.hasDialogContainer).toBe(true);
     expect(structure.reachedFormState).toBe(true);
     expect(structure.hasWritableAction).toBe(false);
+  });
+});
+
+/**
+ * R80（2026-11-24 用户真机截图「无反向用例，测试场景不全」）：编辑 / 新增点反向场景为 0 的结构根因。
+ *
+ * 真库 batch_e995e223… `OA_WDBG_FKSQ_03`：
+ *   states=['base']（二次探索在 iframe 承载形态下只读点击被「selector 精确匹配一个当前 DOM 节点」
+ *   拒绝 ⇒ 表单态没采到），但 actionEntries 里**本功能点自己的编辑入口真实存在**
+ *   （text='编辑'、selector 指向行内按钮）。
+ *   ⇒ 旧 `hasFormAbandonPath` 只认 states ⇒ `update.cancel` 永不派生 ⇒ 反向场景 0 条。
+ *
+ * ✅ 通用正解（零系统名 / 零中文控件词表）：**动作入口是探索阶段真实观察到的结构事实**
+ *    （功能点表「测试点(按钮名)」列即由此而来）；「不提交地离开表单」是任何 Web 表单动作
+ *    共有的交互性质，场景断言的是**结果**、不点名任何控件 ⇒ 无需等表单态被采到即可派生。
+ *    ⚠ 派生级别是 `derived`（结构推导），绝不伪装成 `observed`（实测）。
+ *
+ * ⛔ 不得由此派生任何**字段级**场景（必填 / 格式 / 长度 / 边界）：真库该点的 fields 是
+ *    隐藏弹窗的脏 DOM 名（`"*撤回原因：\n 必填"` / `"必填"`），R50 已证明按字段派生会
+ *    造成跨功能点字段泄漏 ⇒ 本修复只放开「不引用任何字段」的放弃分支。
+ */
+describe('R80 动作入口已观察 ⇒ 表单放弃分支可派生（无反向用例根治）', () => {
+  const ownEntryEvidence = (overrides: Partial<FeatureEvidence> = {}): FeatureEvidence => evidenceOf({
+    actionKind: 'update',
+    states: ['base'],
+    actionEntries: [
+      {
+        actionKind: 'update',
+        ref: 'table>tbody>tr:nth-of-type(1)>td>a',
+        selector: 'table>tbody>tr:nth-of-type(1)>td>a',
+        text: '编辑',
+        triggerable: false,
+        observed: false,
+      },
+    ],
+    // 真库同款：探索器已明确落账「动作状态没采到」
+    uncovered: [
+      { kind: 'no_safe_sample', reason: '修改入口未找到可安全前置的样例行' },
+      { kind: 'write_required_state', reason: '只读点击要求 selector 精确匹配一个当前 DOM 节点' },
+    ],
+    ...overrides,
+  } as Partial<FeatureEvidence>);
+
+  it('states 只有 base 但本功能点动作入口真实存在 ⇒ 放弃路径成立', () => {
+    expect(hasFormAbandonPath('update', 'web', ownEntryEvidence())).toBe(true);
+    expect(hasFormAbandonPath('create', 'web', ownEntryEvidence({ actionKind: 'create' }))).toBe(false);
+  });
+
+  it('派生侧与支撑侧同口径：update.cancel 可判 derived', () => {
+    expect(supportsDerivedOutcome('update.cancel', extractStructuralEvidence(ownEntryEvidence()))).toBe(true);
+    expect(supportsDerivedOutcome('exception.abandon', extractStructuralEvidence(ownEntryEvidence()))).toBe(true);
+  });
+
+  it('误杀防线①：无动作入口 / 无采集缺口 ⇒ 放弃路径不成立（T6-02 冻结契约不破）', () => {
+    const empty = evidenceOf({ actionKind: 'update', states: ['base'] });
+    expect(hasFormAbandonPath('update', 'web', empty)).toBe(false);
+    expect(supportsDerivedOutcome('update.cancel', extractStructuralEvidence(empty))).toBe(false);
+    // 有入口但探索器没记录任何缺口 ⇒ 采集正常完成，仍不额外派生（诚实降级）
+    const noGap = ownEntryEvidence({ uncovered: [] });
+    expect(hasFormAbandonPath('update', 'web', noGap)).toBe(false);
+    expect(supportsDerivedOutcome('update.cancel', extractStructuralEvidence(noGap))).toBe(false);
+  });
+
+  it('误杀防线②：结构化设计来源无 Web 表单 ⇒ 仍不成立', () => {
+    expect(hasFormAbandonPath('update', 'openapi', ownEntryEvidence())).toBe(false);
+    expect(hasFormAbandonPath('update', 'workflow', ownEntryEvidence())).toBe(false);
+    expect(hasFormAbandonPath('delete', 'web', ownEntryEvidence({ actionKind: 'delete' }))).toBe(false);
+  });
+
+  it('误杀防线③：判定与诊断同源，exception 依据显式写明「动作入口」', () => {
+    const decision = judgeCoverageApplicability(ownEntryEvidence()).exception;
+    expect(decision.applicable).toBe(true);
+    expect(decision.reason).toContain('动作入口');
+  });
+
+  it('字段级场景不受影响：动作入口存在但无字段证据 ⇒ 必填 / 格式 / 长度仍不可推导（R50 防线）', () => {
+    const structure = extractStructuralEvidence(ownEntryEvidence());
+    expect(supportsDerivedOutcome('exception.required', structure)).toBe(false);
+    expect(supportsDerivedOutcome('boundary.format', structure)).toBe(false);
+    expect(supportsDerivedOutcome('boundary.length', structure)).toBe(false);
   });
 });

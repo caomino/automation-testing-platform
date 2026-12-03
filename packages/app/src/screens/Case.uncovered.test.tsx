@@ -141,4 +141,18 @@ describe('批7（T7-02）：未产出用例的功能点提示', () => {
     expect(screen.queryByText('未产出用例 1')).not.toBeInTheDocument();
     expect(screen.queryByText(/个功能点未产出用例/)).not.toBeInTheDocument();
   });
+
+  it('⛔ R74 回归锁：全部生成但存在一条质量明细时，不得显示「0 个功能点未生成用例」', () => {
+    setupCase({
+      caseGenerations: [
+        generation('b1', [{ featureId: 'F_01', status: 'generated', reasons: [] }]),
+      ],
+      caseQualityGateIssues: [
+        { caseRowId: 'F_01', type: '泛化', message: '存在空白的八列用例字段', blocking: true },
+      ],
+    });
+    render(<Case />);
+    expect(screen.queryByText(/0 个功能点未生成用例/)).not.toBeInTheDocument();
+    expect(screen.getByText(/1 条生成质量明细待复核/)).toBeInTheDocument();
+  });
 });

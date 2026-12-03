@@ -97,6 +97,46 @@ export function sanitizeText(text: string): string {
 }
 
 /**
+ * **删除**不可读字符（交付文案兜底，R84）。
+ *
+ * 与 `sanitizeText` 的区别：`sanitizeText` 用于**失败原因**，要把损坏位置显式标记出来
+ * （`〔不可读字符〕`）；而用例正文是**给测试执行人读的操作说明**，放平台记号同样不可执行，
+ * 因此这里只删损坏码元、保留其余可读文本。
+ *
+ * ⭐ 2026-11-24 真机：AI 响应日志里 `…共 9 列，列表区域内容完整呈现…` 完全干净，
+ *   但交付用例里同一个字变成了 2 个 U+FFFD ⇒ 说明编码损坏可能发生在**生成之后的任何一环**
+ *   （序列化 / 传输 / 合并 / 写库），只靠「拦 AI 输出」无法保证交付零乱码。
+ *   ⇒ 在交付出口用同一把「字符形态」尺子兜底，零系统指纹（HARD RULE #0）。
+ *
+ * ⚠ 优先策略仍是**回退干净的确定性候选**（见 index.ts mergeAiText）；
+ *   本函数只在候选也损坏时兜底，避免语义损失。
+ */
+export function stripUnreadableChars(text: string): string {
+  if (!text || !hasUnreadableChars(text)) return text;
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    // 合法代理项对（emoji / 扩展汉字）原样保留
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += text[i] + text[i + 1];
+        i += 2;
+        continue;
+      }
+    }
+    if ((code >= 0xd800 && code <= 0xdfff) || code === 0xfffd || isNonPrintableControl(code)) {
+      i += 1;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
+/**
  * 清洗一组文本（逐条清洗，空串剔除）。
  *
  * ⚠ 清洗后**不得**变成空串 —— 若整条原因都被清空了，则替换成占位说明，

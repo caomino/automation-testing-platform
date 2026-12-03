@@ -713,6 +713,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       const output = await orchestrator.runStage(stage, processedInput);
+      if (stage === 'case') {
+        console.log('[server] stage=case runStage 已返回，准备序列化响应');
+        res.once('finish', () => console.log('[server] stage=case 响应 finish 已触发'));
+        res.once('close', () => console.log('[server] stage=case 连接 close 已触发'));
+      }
       return jsonResponse(res, 200, true, output);
     } catch (err: any) {
       console.error(`[server] ERROR:`, err.message);

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button, Card, Modal, StatCard, Tag } from "../components";
 import { loginModeLabel, systemTypeLabel, useApp, getCredentialSecret } from "../context";
 import { fromModuleView, fromFeatureView, fromCaseView, fromExecView } from "../services/pipeline";
+import { currentCaseStats } from "../services/caseStats";
 
 function LoginModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { project, system, systems, setActiveScreen, toast, setLoginStatus, runPipelineLogin } = useApp();
@@ -255,6 +256,10 @@ export function Workbench() {
     return system.loginStatus === 'logged_in';
   };
   const hasFeature = featureConfirmed;
+  // ⛔ 用例数只能来自当前系统当前代产物（caseGroups），不能从执行模块反推：
+  //    未执行过的系统 execModules 恒为空 ⇒ 工作台显示 0 而屏④ 有 19 组。
+  const caseStats = currentCaseStats(caseGroups);
+  const execPass = execModules.reduce((sum, m) => sum + (m.pass ?? 0), 0);
   const execDone = execModules.length > 0 && execModules.every((m) => !m.pending && m.pass !== undefined);
 
   const stageLabels = [
@@ -380,15 +385,19 @@ export function Workbench() {
           }
           detail={stageLabels.map((s) => s.label).join(" → ")}
         />
-        <StatCard label="用例数（本系统）" value={execModules.reduce((sum, m) => sum + m.cases, 0)} detail="本系统已生成" />
+        <StatCard
+          label="用例数（本系统）"
+          value={caseStats.groups}
+          detail={`本系统已生成 ${caseStats.groups} 组 · ${caseStats.steps} 步`}
+        />
         <StatCard
           label="执行情况（本系统）"
           value={
             <span style={{ fontSize: 16 }}>
-              {execModules.reduce((sum, m) => sum + (m.pass ?? 0), 0)} / {execModules.reduce((sum, m) => sum + m.cases, 0)} ✓
+              {execPass} / {caseStats.groups} ✓
             </span>
           }
-          detail={`通过 ${execModules.reduce((sum, m) => sum + (m.pass ?? 0), 0)} · 待执行 ${execModules.reduce((sum, m) => sum + (m.pending ? m.cases : (m.cases - (m.pass ?? 0))), 0)}`}
+          detail={`通过 ${execPass} · 待执行 ${Math.max(0, caseStats.groups - execPass)}`}
         />
       </div>
 

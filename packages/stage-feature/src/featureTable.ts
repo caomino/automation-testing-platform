@@ -177,10 +177,34 @@ export function buildFeatureTable(
   // confirmedOnly：丢弃未确认（ai_generated）行，合并后过滤
   const kept = confirmedOnly ? resolved.filter((r) => r.prov.confirmed) : resolved;
 
+  /**
+   * 同页同测试点重复归组合并（2026-11-16 真机根因 A）。
+   *
+   * 现象：同一功能页被**两条不同菜单路径**重复归组（一级菜单 A/B 各挂一份指向
+   * 同一 URL 的页面节点）⇒ 功能点表出现「同页面 + 同测试点 + 同动作语义、
+   * 但两套 testPointId」的重复行 ⇒ 用例阶段把同一套页面证据渲染成两组逐字相同的用例。
+   * 真机实测：20 组重复对 / 40 个 ID，贡献 48.9% 的 Step。
+   *
+   * ⛔ 判据只用**结构事实**：可导航页面 URL（URL 结构）+ actionKind（枚举）
+   *    + 叶子标签同一性。零系统名 / 零域名 / 零中文文案清单（HARD RULE #0）。
+   * ⚠ 页面 URL 缺失或为伪地址时**一律不去重** —— 没有可靠的页面身份就不做合并，
+   *   宁可留噪声，不误杀未知系统的合法同名测试点（历次「修过头」教训）。
+   * ⚠ 只按「首次出现」保留，保持 DFS 顺序与既有编号稳定性。
+   */
+  const seenTestPoints = new Set<string>();
+  const deduped = kept.filter((r) => {
+    const pageUrl = (resolvePageUrl(r.node, parentOf) ?? '').trim();
+    if (!pageUrl || /^(javascript|mailto|tel|data|about):/i.test(pageUrl)) return true;
+    const identity = `${pageUrl}|${r.node.actionKind ?? ''}|${(r.node.label ?? '').trim()}`;
+    if (seenTestPoints.has(identity)) return false;
+    seenTestPoints.add(identity);
+    return true;
+  });
+
   // 按子系统分组（保持 DFS 顺序）；无子模块时按主模块分组（首页/AI对话 各自独立递增）
   const groupOrder: string[] = [];
   const groups = new Map<string, Resolved[]>();
-  for (const r of kept) {
+  for (const r of deduped) {
     const key = r.subModuleNode?.id ?? r.mainModuleNode?.id ?? `__root_${systemName}`;
     if (!groups.has(key)) {
       groups.set(key, []);

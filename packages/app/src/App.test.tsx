@@ -93,6 +93,13 @@ const setup = (overrides: any = {}) => {
     logCleanupExpired: vi.fn(),
     logClearAll: vi.fn(),
     logRemoveFile: vi.fn(),
+    // ⭐ 2026-11-15：context 新增的三个异步 action 必须返回 Promise。
+    //   App 挂载时 Logs / AIConfig 的 useEffect 会立刻调用；缺失会让整份测试文件
+    //   抛 60+ 个 unhandled TypeError（"xxx is not a function"），与被测逻辑无关。
+    aiListVendors: vi.fn().mockResolvedValue([]),
+    aiGetVendorModels: vi.fn().mockResolvedValue({ models: [], baseUrl: '' }),
+    logGetDir: vi.fn().mockResolvedValue(''),
+    logListFiles: vi.fn().mockResolvedValue([]),
     knowledgeUpdate: vi.fn(),
     setProject: vi.fn(),
     addProject: vi.fn(),

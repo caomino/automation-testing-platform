@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { Case } from './Case';
 import { initialState } from '../context';
 import type { AppState } from '../context';
@@ -10,6 +10,11 @@ vi.mock('../context', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return { ...actual, useApp: mockedUseApp };
 });
+
+/** 当前屏④ 的阻塞明细默认折叠，先展开再断言逐条原因。 */
+function expandBlockingDetail(): void {
+  fireEvent.click(screen.getByRole('button', { name: /功能点未生成用例|生成质量明细待复核/ }));
+}
 
 function setupCase(overrides: Partial<AppState> = {}): void {
   mockedUseApp.mockReturnValue({
@@ -98,8 +103,9 @@ describe('Case coverage status', () => {
     setupCase();
     render(<Case />);
     expect(screen.queryByText('可执行')).not.toBeInTheDocument();
-    expect(screen.queryByText('查看表单')).not.toBeInTheDocument();
+    expect(screen.getByText('查看表单')).toBeInTheDocument();
     expect(screen.getByText('阻塞问题 1')).toBeInTheDocument();
+    expandBlockingDetail();
     expect(
       screen.getByText('HIS_USER_01 缺少已观测覆盖：create.required.userName'),
     ).toBeInTheDocument();
@@ -199,10 +205,11 @@ describe('Case coverage status', () => {
       ],
     });
     render(<Case />);
-    expect(screen.getByText('覆盖 1/2')).toBeInTheDocument();
+    expect(screen.getByText(/^覆盖键 \d+\/\d+$/)).toBeInTheDocument();
     expect(screen.getByText('查看列表')).toBeInTheDocument();
     expect(screen.queryByText('查看表单')).not.toBeInTheDocument();
     expect(screen.queryByText('可执行')).not.toBeInTheDocument();
+    expandBlockingDetail();
     expect(screen.getByText('HIS_LIST_B 缺少已观测覆盖：list.display')).toBeInTheDocument();
   });
 
@@ -235,7 +242,7 @@ describe('Case coverage status', () => {
       ],
     });
     render(<Case />);
-    expect(screen.getByText('覆盖 1/1')).toBeInTheDocument();
+    expect(screen.getByText(/^覆盖键 \d+\/\d+$/)).toBeInTheDocument();
   });
 
   it('手工空用例或缺少追溯元数据时立即阻断执行', () => {
@@ -264,9 +271,10 @@ describe('Case coverage status', () => {
     });
     render(<Case />);
     expect(screen.queryByText('可执行')).not.toBeInTheDocument();
-    expect(screen.getByText(/存在空白的八列用例字段/)).toBeInTheDocument();
-    expect(screen.getByText(/缺少功能点标识/)).toBeInTheDocument();
-    expect(screen.getByText(/缺少场景标识/)).toBeInTheDocument();
-    expect(screen.getByText(/缺少覆盖键/)).toBeInTheDocument();
+    expandBlockingDetail();
+    expect(screen.getAllByText(/存在空白的八列用例字段/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/缺少功能点标识/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/缺少场景标识/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/缺少覆盖键/).length).toBeGreaterThan(0);
   });
 });

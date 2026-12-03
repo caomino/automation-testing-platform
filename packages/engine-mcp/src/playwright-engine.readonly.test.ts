@@ -220,3 +220,76 @@ describe('PlaywrightEngine.runReadOnlyClick', () => {
     }
   }, 15_000);
 });
+
+/**
+ * R80（2026-11-24 真库取证）：iframe 承载形态下「只读点击要求 selector 精确匹配
+ * 一个当前 DOM 节点」的结构根因。
+ *
+ * 真库 `OA_WDBG_FKSQ_03` / `_04` 的 uncovered 反复记录该拒绝，页面 containers
+ * 同时含「主内容 iframe + 弹层 iframe + 多个 tab」⇒ 同名表格 / 行内按钮在
+ * 多个 frame / 隐藏弹窗模板里重复出现，`total !== 1` ⇒ 旧实现直接 blocked
+ * ⇒ 表单态采不到 ⇒ states 只剩 base ⇒ 反向场景族无法派生。
+ *
+ * ✅ 通用正解（行为 > 结构 > 几何，零系统指纹）：多命中时按**唯一可见节点**收敛。
+ *   隐藏弹窗模板 / 后台 iframe 里的重复节点人点不到，唯一可见节点才是真实可交互入口。
+ * ⛔ 两个及以上可见命中 ⇒ 仍是真歧义，**原样拒绝**（不扩大歧义、不误点）。
+ */
+describe('R80 locateUniqueAcrossFrames：唯一可见节点优先（iframe 承载形态）', () => {
+  type FakeLocator = {
+    count: () => Promise<number>;
+    nth: (index: number) => { isVisible: () => Promise<boolean> };
+  };
+  const locatorOf = (visibilities: boolean[], throwsOnVisible = false): FakeLocator => ({
+    count: async () => visibilities.length,
+    nth: (index: number) => ({
+      isVisible: async () => {
+        if (throwsOnVisible) throw new Error('frame detached');
+        return visibilities[index] ?? false;
+      },
+    }),
+  });
+  const pageOf = (frames: Array<{ locator: (selector: string) => FakeLocator }>) => ({
+    frames: () => frames.map((frame) => ({ locator: frame.locator })),
+  });
+  const call = async (
+    page: ReturnType<typeof pageOf>,
+  ): Promise<{ locator: unknown; frame: unknown } | undefined> => {
+    const engine = new PlaywrightEngine({ headless: true, subsystemId: 'r80-locator' });
+    const probe = engine as unknown as {
+      locateUniqueAcrossFrames: (p: unknown, selector: string) => Promise<{ locator: unknown; frame: unknown } | undefined>;
+    };
+    return probe.locateUniqueAcrossFrames(page, '#edit');
+  };
+
+  it('全局唯一命中 ⇒ 行为不变（原严格语义保留）', async () => {
+    const result = await call(pageOf([{ locator: () => locatorOf([true]) }]));
+    expect(result).toBeDefined();
+  });
+
+  it('多个 frame 重复命中但只有一个可见 ⇒ 选中该可见节点（真机编辑入口场景）', async () => {
+    const result = await call(pageOf([
+      { locator: () => locatorOf([false]) },          // 隐藏弹窗模板
+      { locator: () => locatorOf([true]) },           // 当前显示的功能页 iframe
+      { locator: () => locatorOf([false, false]) },   // 后台 tab
+    ]));
+    expect(result).toBeDefined();
+  });
+
+  it('两个及以上可见命中 ⇒ 仍拒绝，绝不扩大歧义', async () => {
+    const none = await call(pageOf([
+      { locator: () => locatorOf([true]) },
+      { locator: () => locatorOf([true]) },
+    ]));
+    expect(none).toBeUndefined();
+  });
+
+  it('全部命中都不可见 ⇒ 拒绝（不点用户看不到的控件）', async () => {
+    const none = await call(pageOf([{ locator: () => locatorOf([false, false]) }]));
+    expect(none).toBeUndefined();
+  });
+
+  it('可见性探测抛错（frame 已销毁 / 跨域）⇒ 跳过该候选且不崩', async () => {
+    const none = await call(pageOf([{ locator: () => locatorOf([true], true) }]));
+    expect(none).toBeUndefined();
+  });
+});

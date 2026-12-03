@@ -52,6 +52,7 @@ export type FamilyMemberRole =
   | 'confirm'       // 二次确认分支
   | 'decline'       // 确认弹窗上的取消分支
   | 'constrained'   // 字段取值越界分支（格式 / 长度 / 范围）
+  | 'enumerable'    // 枚举字段的候选取值分支（正向事实，非反向场景）
   | 'empty'         // 无匹配结果分支
   | 'reset';        // 清空条件分支
 
@@ -170,6 +171,65 @@ const FAMILY_SPECS: readonly FamilySpec[] = [
     familyKey: 'list.query',
     exactMembers: [{ key: 'list.query', role: 'primary' }],
     suffixMembers: [{ prefix: 'list.query.field.', role: 'queryable' }],
+  },
+
+  {
+    /**
+     * 「只读字段族」（R64 真机 batch_7065b1ef）：`*.readonly` 裸键与
+     * `*.readonly.<字段名>` 逐字段键描述的是**同一个关注点** —— 视图里哪些字段不可编辑。
+     *
+     * 真机事故：OA 编辑点采到 1 个裸 `update.readonly` + 5 个逐字段键，
+     * 本表却只登记了 `required` / `enum` 等族 ⇒ 6 个键各自成「单成员族」= 6 个 Step，
+     * 单条用例被撑到 11 步（违反 PRD D-5「单条 ≤9 步」）；裸键没有字段名 ⇒
+     * 渲染层回落成「查看 页面带该约束的字段 的只读或禁用状态」这类占位文案。
+     *
+     * ⚠ 族键取 `form.readonly`（不含动作前缀）：
+     *   ① create / update / detail 的只读键合并为**同一条**场景；
+     *   ② 不是 `*.readonly.` 后缀前缀的前缀 ⇒ 不会自折叠；
+     *   ③ 与 `coverageApplicability` 的 `\.readonly(\.|$)` 结构规则同维度（boundary）。
+     * ⚠ 判据只有键的结构形态，零系统名 / 页面名 / 中文控件词表（HARD RULE #0）。
+     */
+    familyId: 'form.readonly',
+    familyKey: 'form.readonly',
+    exactMembers: [
+      { key: 'form.readonly', role: 'primary' },
+      { key: 'create.readonly', role: 'constrained' },
+      { key: 'update.readonly', role: 'constrained' },
+      { key: 'detail.readonly', role: 'constrained' },
+    ],
+    suffixMembers: [
+      { prefix: 'create.readonly.', role: 'constrained' },
+      { prefix: 'update.readonly.', role: 'constrained' },
+      { prefix: 'detail.readonly.', role: 'constrained' },
+    ],
+  },
+
+  {
+    /**
+     * 「枚举字段族」（R46）：`create.enum` / `update.enum` 及其逐字段后缀键，
+     * 描述的都是**同一个关注点** —— 表单里带候选取值的控件该怎么测。
+     *
+     * 真机事故：R39 采集侧修好表单快照后采到 26 个字段约束键，其中枚举键
+     * 因本族缺失而**逐字段单独成步**，并被生成侧翻译成「查看…已采集的可选项」
+     * 这类采集元数据 ⇒ 同一页面两个功能点各 8 步几乎逐字重复（用户截图2）。
+     *
+     * ⚠ 族键取 `form.enum`（不含 create/update 前缀）：
+     *   ① 一个功能点里 create 与 update 的枚举键合并为**同一条**场景；
+     *   ② 不以 `create.` 开头 ⇒ 不会被「反向键不得寄生在正向族」的机检误判；
+     *   ③ 与 `create.enum.` / `update.enum.` 后缀前缀互不吞并。
+     * ⚠ 这是**正向功能事实**，不是反向 / 异常场景（FR-10 r6：占比是结果指标）。
+     */
+    familyId: 'form.enum',
+    familyKey: 'form.enum',
+    exactMembers: [
+      { key: 'form.enum', role: 'primary' },
+      { key: 'create.enum', role: 'enumerable' },
+      { key: 'update.enum', role: 'enumerable' },
+    ],
+    suffixMembers: [
+      { prefix: 'create.enum.', role: 'enumerable' },
+      { prefix: 'update.enum.', role: 'enumerable' },
+    ],
   },
 
   // ── 反向 · 异常 / 边界族（2026-11-13）────────────────────────────────

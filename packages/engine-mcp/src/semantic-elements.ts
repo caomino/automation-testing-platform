@@ -33,8 +33,11 @@ export function toExploredElement(node: SemanticNode): ExploredElement {
   //   批次 B 把「显式关联标签（label[for] / aria-labelledby）」与包裹式 label 视为同一档
   //   （可读标签），放在 placeholder 之前 —— 这是**修正既有取名缺陷**，不是引入新行为。
   //   ⛔ 只增不改原则下仍需保证：aria-label 最高优先级不变；DOM name 仍是最后兜底。
+  //   ⭐ 2026-11-23：表格布局后台表单（<td>标签</td><td><input></td>）没有 label[for]，
+  //   标签只在前一个兄弟单元格 ⇒ labelByCell 补在包裹式 label 之后、placeholder 之前。
+  //   ⚠ 只增不改：原有优先级顺序与逐字取值完全不动，仅在原链为空时补这一项。
   const label = node.ariaLabel || node.labelByFor || node.labelByAria || node.labelFor
-    || node.placeholder || node.name;
+    || node.labelByCell || node.placeholder || node.name;
 
   const el: ExploredElement & { role?: string; ariaHasPopup?: string; safeReadOnlyOpener?: boolean } = {
     ref: node.selector,

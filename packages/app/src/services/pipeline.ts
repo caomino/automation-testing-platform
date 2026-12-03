@@ -46,6 +46,7 @@ import {
   tryParseBaseFromId,
 } from './abbr';
 import { normalizeDeliveryValue, resolveDeliveryValue } from './caseDelivery';
+import { normalizeStepLabel } from './caseStepLabel';
 
 // ===== 类型转换函数（contract → 前端 view） =====
 
@@ -203,12 +204,21 @@ export function toCaseView(sheets: CaseSheet[]): { rows: CaseRowView[]; groups: 
         });
       }
       const group = groupsMap.get(r.caseNo)!;
+      // ⭐ 2026-11-17：组级待复核 = **组内任一步**待复核。
+      //   真机事故：某组首行 observed、第 7 步 needs_review ⇒ 旧实现只在建组时取首行，
+      //   屏④「待复核 N」比真库少 1，人工复核入口被隐藏（数据层与页面对不上）。
+      //   ⛔ 只升格为「有待复核」，绝不反向把待复核清成正常。
+      if (r.needsReview && !group.needsReview) {
+        group.needsReview = true;
+        group.reviewReason = r.reviewReason || group.reviewReason;
+        group.evidenceLevel = r.evidenceLevel ?? group.evidenceLevel;
+      }
       const stepId = `step-${group.steps.length}`;
       group.steps.push({
         id: r.id,
         targetTestPoint: r.targetTestPoint,
         stepId,
-        stepNumber: r.step,
+        stepNumber: normalizeStepLabel(r.step, group.steps.length),
         operation: r.operation,
         expected: r.expected,
         // ⛔ 2026-11-10（D-28）：读取侧同样归一 —— 交付三列不得留空，
@@ -614,11 +624,18 @@ const BACKEND_API = '/api';
  * - case（含二次探索，真实浏览器交互）需要较长预算；
  * - 其余阶段是纯数据处理，给较短预算。
  */
-const STAGE_TIMEOUT_MS: Record<string, number> = {
+/**
+ * ⚠ 2026-11-16 真机事故修正：case 阶段超时**必须大于后端二次探索总预算**。
+ *   后端 `adaptiveExplorationBudgetMs()` 按实测 120s/点估算 134 个缺失功能点约需 270 分钟，
+ *   上限 `EXPLORATION_BUDGET_CAP_MS` = 5 小时；旧值 30 分钟 ⇒ 前端先 AbortController 断开请求，
+ *   ⇒ 后端跑完并落库，但 HTTP 响应无人接收 ⇒ 屏④ 永远停在上一代用例（真机等 150 分钟零响应）。
+ *   正解：前端给足「后端最大预算 + 生成内核/落库余量」，不主动放弃仍在服务端执行的任务。
+ */
+export const STAGE_TIMEOUT_MS: Record<string, number> = {
   login: 5 * 60_000,
   explore: 20 * 60_000,
   feature: 10 * 60_000,
-  case: 30 * 60_000,
+  case: 360 * 60_000,
   execute: 30 * 60_000,
   defect: 10 * 60_000,
 };

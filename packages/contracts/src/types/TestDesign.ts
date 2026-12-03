@@ -281,6 +281,21 @@ export interface FeatureEvidence {
   containers: ContainerState[];
   /** 证据级别 */
   evidenceLevel: 'observed' | 'derived' | 'needs_review';
+  /**
+   * **是否已定位到当前功能点的入口**（PRD §8.2 第 4 条 / §6.6 状态表）。
+   *
+   * ⚠️ 2026-11-15 新增（可选字段，旧证据不要求携带）：
+   *   PRD:685「仍无法定位 ⇒ `evidence_missing`」与 PRD:508
+   *   「`evidence_missing` = 未定位当前功能点入口 / 页面，或证据包为空」
+   *   ⇒ 「**入口未定位**」与「**入口已定位但证据不全**」是**两种不同语义**，
+   *   不可都归为 `needs_review`（后者是「有部分证据，但存在无法安全确认的场景」）。
+   *
+   * 语义：
+   *   - `false` ⇒ 入口未定位 ⇒ 消费侧判 `evidence_missing`；
+   *   - `true`  ⇒ 入口已定位（即使证据不全）⇒ 消费侧按 `needs_review` 判定。
+   *   - 缺省（undefined）⇒ **不改变既有行为**（回落到历史判定路径），保证旧产物兼容。
+   */
+  entryLocated?: boolean;
   /** 实际观测覆盖键 */
   coverageKeys: string[];
   /** 是否需人工复核 */

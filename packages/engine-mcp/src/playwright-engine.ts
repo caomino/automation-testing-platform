@@ -3,7 +3,7 @@
  * @description McpEngine 的 Playwright 实现（DOM 语义抽象 + 浏览器控制）
  * @frozen v1.0 — 接口冻结；DOM 提取逻辑可按 70 项矩阵持续增强，接口不变
  */
-import { chromium, type Browser, type BrowserContext, type CDPSession, type Download, type Page, type Route, type WebSocket as PlaywrightWebSocket } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type CDPSession, type Download, type Frame, type Locator, type Page, type Route, type WebSocket as PlaywrightWebSocket } from 'playwright';
 import type { ModuleNode, CaseRow, ExecutionStepResult, ScreenshotRef } from '@test-platform/contracts';
 import type { EngineConfig, SemanticNode, BrowserCommand, CaptureEngine, ExploredElement, PlaywrightStorageState, ReadOnlyClickPurpose, ReadOnlyClickResult } from './types.js';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +11,37 @@ import { basename } from 'node:path';
 import { exploreViaMenus } from './menu-explorer.js';
 import { semanticNodesToElements } from './semantic-elements.js';
 import { toSafeBrowserExpression } from './eval-expr.js';
+
+/**
+ * 有头浏览器通用视口下限（R47）。
+ *
+ * 依据：宽表格最右操作列与双列表单在 <1600px 时会被挤出可视区 / 压成单列，
+ * `page-probe` 的「横向完全出界 ⇒ 不可见」判据会把最右按钮剔除 ⇒ 功能点漏采，
+ * 用户侧则表现为「页面显示不全」。阈值是几何事实，与具体系统无关
+ * （HARD RULE #0：零系统名 / 零页面名 / 零控件清单），
+ * 且与「探索前视口 ≥1600px」的既有几何规范一致。
+ */
+export const VISIBLE_VIEWPORT_MIN = { width: 1600, height: 900 } as const;
+
+/**
+ * 有头模式下确保页面视口不低于通用下限。
+ *
+ * ⭐ R47：R46 只在 CDP 复用分支加了兜底，但人工接管登录窗口走的是 **launch 分支**
+ *   （`--start-maximized` 在该环境 Chrome for Testing 下未真正最大化，实测 929×917），
+ *   双列表单因此挤成单列 = 用户截图「二次探索直接打开地址显示不全」。
+ *   本函数由 launch / CDP 两条有头路径共同调用；`resolveViewport()` 语义保持不变
+ *   （不回归无头基线，也不覆盖本来就够宽的窗口）。
+ */
+export async function ensureVisibleViewport(
+  page: Page,
+  min: { width: number; height: number } = VISIBLE_VIEWPORT_MIN,
+): Promise<void> {
+  const current = page.viewportSize?.();
+  if (current && current.width >= min.width) return;
+  const apply = page.setViewportSize?.bind(page);
+  if (!apply) return;
+  await apply({ width: min.width, height: min.height }).catch(() => {});
+}
 
 /** 浏览器内 DOM 遍历：返回语义节点树（JSON 可序列化）
  *  策略：识别导航容器（NAV/sidebar/menu）提取菜单项作为根模块，
@@ -65,9 +96,27 @@ export const DOM_WALK = `
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
+    if (r.width > 0 && r.height > 0) return true;
+    // ⛔ 2026-11-15 真机取证修正（只增不改）：原判据只看**自身** rect
+    //   ⇒ 浮动/绝对定位子元素导致的「父容器高度塌陷」（自身 rect 高度为 0）
+    //   会让**整棵子树**被剪掉 ⇒ 表单字段、工具栏按钮全部采不到
+    //   （真机实测：角色管理页表单 5 个可见输入框，DOM_WALK 输出 0 个）。
+    //   现补：自身塌陷但**子树内存在真实可见元素**时，仍视为可见（只增不减）。
+    //   ⛔ 硬红线不动：display:none / visibility:hidden 一律仍判不可见。
+    //   ⚠ 本段位于 DOM_WALK 模板字符串内（浏览器内执行），注释中**不可出现反引号**。
+    if (el.children && el.children.length > 0) {
+      const candidates = el.querySelectorAll('input,select,textarea,button,a,table');
+      for (let i = 0; i < candidates.length; i++) {
+        const d = candidates[i];
+        const ds = window.getComputedStyle(d);
+        if (ds.display === 'none' || ds.visibility === 'hidden') continue;
+        const b = d.getBoundingClientRect();
+        if (b.width > 0 && b.height > 0) return true;
+      }
+    }
+    return false;
   }
-  function toNode(el) {
+  function toNode(el, skipEls) {
     const tag = el.tagName; const role = el.getAttribute('aria-role') || el.getAttribute('role');
     const text = (el.textContent || '').trim().slice(0, 200);
     const type = el.getAttribute('type') || el.getAttribute('data-type') || undefined;
@@ -115,6 +164,32 @@ export const DOM_WALK = `
       const t = parts.join(' ').replace(/\s+/g, ' ').slice(0, 60);
       return t || undefined;
     })();
+    // ⭐ 2026-11-23 真机取证（OA 公户借款/现金借款表单）：
+    //   后台表单普遍是「<td>借款单据号：</td><td><input id="loadNo"></td>」，
+    //   既没有 label[for] 也没有 aria-label/aria-labelledby ⇒ 上面三条链全空，
+    //   label 兜底到 DOM name（loadNo / cashNo …）⇒ 下游 isLeakedToken 判为机器标识符
+    //   整条丢弃 ⇒ fields=0 ⇒ create/update 的必填/格式/长度/取消场景全部无法生成。
+    //   正解：取**控件所在单元格的前一个兄弟单元格**的可见文本作为标签。
+    //   ⚠ 纯 DOM 结构判据：要求前一单元格不含任何交互控件（避免把表格数据行当前置标签），
+    //     且文本长度受控（避免把整段单元格内容当字段名）；零系统名 / 零中文文案清单。
+    // cellLabelRaw 保留装饰符（* / 冒号）：下方必填判据要看原始 '*'，不能看清洗后的字段名。
+    const cellLabelRaw = (() => {
+      if (!isInput) return undefined;
+      const cell = el.closest('td, th');
+      if (!cell) return undefined;
+      const prev = cell.previousElementSibling;
+      if (!prev || prev.querySelector('input, select, textarea, button, a')) return undefined;
+      const t = (prev.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+      return (t && t.length <= 26) ? t : undefined;
+    })();
+    const labelByCell = (() => {
+      if (!cellLabelRaw) return undefined;
+      const t = cellLabelRaw
+        .replace(/^[*＊:：,，、.\s]+/, '')
+        .replace(/[*＊:：,，、.\s]+$/, '')
+        .slice(0, 60);
+      return (t && t.length <= 24) ? t : undefined;
+    })();
     // 表格行选择类复选框（bootstrap-table 的 btSelectAll/btSelectItem 等）：不是业务表单字段，排除出字段采集
     const isSelectionControl =
       tag === 'INPUT' && (type === 'checkbox' || type === 'radio') &&
@@ -122,7 +197,7 @@ export const DOM_WALK = `
     // —— @T3 字段约束语义（只读抽取） —— //
     const node = {
       tag: tag, role: role || undefined, text: text || undefined, name: name || undefined,
-      ariaLabel: ariaLabel, labelFor, labelByFor, labelByAria, isSelectionControl,
+      ariaLabel: ariaLabel, labelFor, labelByFor, labelByAria, labelByCell, isSelectionControl,
       type: type || undefined, placeholder: placeholder, selector: stableSelector(el), href: href || undefined,
       children: [], rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
       interactive, isDataControl: isInput || isSubmit,
@@ -130,8 +205,13 @@ export const DOM_WALK = `
       safeReadOnlyOpener: el.hasAttribute('data-safe-opener') || el.hasAttribute('data-readonly-opener') || el.hasAttribute('data-safe-sample') || el.hasAttribute('data-readonly-sample') || undefined,
     };
     // 必填：required / aria-required / 标签含 * 或「必填」
+    // ⭐ 2026-11-23：表格布局表单的标签在前一单元格，同样纳入既有必填判据（只增不改）。
     const reqAttr = el.getAttribute('required') !== null || (el.getAttribute('aria-required') || '').toLowerCase() === 'true';
-    const labelText = (() => { const l = el.closest('label'); return l ? l.textContent || '' : (el.getAttribute('aria-label') || el.getAttribute('title') || ''); })();
+    const labelText = (() => {
+      const l = el.closest('label');
+      const base = l ? l.textContent || '' : (el.getAttribute('aria-label') || el.getAttribute('title') || '');
+      return cellLabelRaw ? base + ' ' + cellLabelRaw : base;
+    })();
     const required = reqAttr || /[*\u2731]/.test(labelText) || /必填|必选/.test(labelText);
     if (required) node.required = true;
     const ro = el.getAttribute('readonly') !== null; if (ro) node.readonly = true;
@@ -212,7 +292,13 @@ export const DOM_WALK = `
         .filter(Boolean);
       if (gridCols.length > 0) {
         node.columns = gridCols;
-      } else {
+      } else if (!el.closest('table')) {
+        // ⭐ R62：结构兜底**只**给「无原生 table 祖先」的 div 自绘网格。
+        //   真机事故（OA 已办任务）：tbody / table 被当行容器时，第一条 tr 是数据行，
+        //   于是 1 / 童琳 / 2026-11-16 10:13:24 / 4小时21分29秒 这类记录值被写成 columns，
+        //   用例 expected 把整表真实数据当表头贴出来。
+        //   原生表格只认 th 标签 / ARIA columnheader 表头语义；没有就诚实留空，
+        //   绝不拿数据行冒充。纯 DOM 结构判据，零系统名 / 零中文词表。
         // 兜底：结构判据 —— 「表」的定义是**多行、每行单元格数一致**。
         // 采集容器内所有「行候选」（自身子元素 ≥2 且同标签的行），
         // 只在存在 **≥2 行且这些行的单元格数相同** 时才认定为表格，
@@ -273,7 +359,10 @@ export const DOM_WALK = `
     if (el.shadowRoot) childElements.push(...Array.from(el.shadowRoot.children));
     for (const child of childElements) {
       if (child.nodeType === 1 && isVisible(child)) {
-        const cn = toNode(child);
+        // ⛔ 只增不改：skipEls 用于「已被别处采集过的子树」不再重复采集
+        //   （导航区 / <main> / <form> / 同源 iframe 已单独采集 ⇒ 这里跳过，避免同一元素出两遍）。
+        if (skipEls && skipEls.has(child)) continue;
+        const cn = toNode(child, skipEls);
         if (cn.interactive || containerTags.has(cn.tag) || cn.children.length || cn.containers?.length || cn.uncovered?.length) node.children.push(cn);
       }
     }
@@ -394,23 +483,94 @@ export const DOM_WALK = `
     }
     return modules;
   }
+  /**
+   * 收集「导航容器」元素集合（用于正文采集时跳过，避免同一元素出两遍）。
+   * 判据与 extractNavModules 完全一致（HTML5 NAV + ARIA navigation/menubar/tree + 几何贴边形态），
+   * ⛔ 零框架/系统类名（AGENTS.md HARD RULE #0）。
+   */
+  function collectNavRoots(rootEl) {
+    const roots = [];
+    const seen = new Set();
+    const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_ELEMENT, {
+      acceptNode: function(node) {
+        if (node.nodeType === 1 && hasNavRole(node) && isVisible(node)) return NodeFilter.FILTER_ACCEPT;
+        return NodeFilter.FILTER_SKIP;
+      }
+    });
+    let n;
+    while ((n = walker.nextNode())) {
+      if (!seen.has(n)) { seen.add(n); roots.push(n); }
+    }
+    return roots;
+  }
+  /**
+   * 采集**正文内容**（工具栏按钮 / 表格 / 表单字段 / 同源 iframe 内内容）。
+   *
+   * ⛔ 2026-11-15 真机取证修正（只增不改）：
+   *   原三条策略**只返回导航项**（策略 1 额外返回 <main> 与 <form>）⇒
+   *   功能页的工具栏按钮、表格、表单字段**全部不可见**；
+   *   「应用壳 + 同源 iframe 承载功能页」形态下更是**一个功能页元素都采不到**
+   *   （真机实测：应用首页 DOM_WALK 只出 15 个导航节点；角色管理页表单 5 个可见输入框输出 0 个）。
+   *   ⇒ 后果：功能点全部「未定位到入口」⇒ needs_review ⇒ 只剩 1 步的最小用例。
+   *   现补：正文内容**额外**并入输出；导航项仍原样保留（只增不减，不改既有菜单语义）。
+   *   ⚠ 本段位于 DOM_WALK 模板字符串内（浏览器内执行），注释中**不可出现反引号**。
+   */
+  function collectPageContent(rootEl, covered) {
+    const out = [];
+    for (const child of Array.from(rootEl.children)) {
+      if (child.nodeType !== 1 || !isVisible(child)) continue;
+      if (covered && covered.has(child)) continue;
+      const cn = toNode(child, covered);
+      if (cn.children.length > 0 || cn.interactive || containerTags.has(cn.tag)
+        || cn.containers?.length || cn.uncovered?.length || cn.isVirtualList) {
+        out.push(cn);
+      }
+    }
+    return out;
+  }
   const rootEl = root || document.body;
   // Strategy 1: Extract navigation menu items as root modules
   const navModules = extractNavModules(rootEl);
   if (navModules.length > 0) {
     const contentModules = [];
+    // covered：已被单独采集过的子树（正文采集时跳过，避免同一元素出两遍）
+    const covered = new Set();
     const mainContent = rootEl.querySelector('main, [role="main"]');
     if (mainContent && isVisible(mainContent)) {
-      const mc = toNode(mainContent);
+      const mc = toNode(mainContent, covered);
+      covered.add(mainContent);
       if (mc.children.length > 0 || mc.interactive) contentModules.push(mc);
     }
     const forms = rootEl.querySelectorAll('form');
     for (const form of forms) {
       if (!isVisible(form)) continue;
-      const fn = toNode(form);
+      const fn = toNode(form, covered);
+      covered.add(form);
       if (fn.children.length > 0 || fn.isDataControl) contentModules.push(fn);
     }
-    return [...navModules, ...contentModules];
+    // ⛔ 2026-11-15 真机取证修正（只增不改）：原策略在「识别到导航」时只返回
+    //   导航项 + <main> + <form> ⇒ **应用壳 + 同源 iframe 承载功能页**的形态下，
+    //   iframe 内的功能页内容（工具栏按钮 / 表格 / 表单字段）**完全不可见**
+    //   （真机实测：应用首页 DOM_WALK 只出 15 个导航节点，功能页一个元素都没有）。
+    //   ⇒ 功能点全部「未定位到入口」⇒ needs_review ⇒ 只剩 1 步的最小用例。
+    //   现补：把**可见的同源 iframe** 也纳入内容（toNode 已把 iframe 的
+    //   contentDocument.body.children 并入 children，跨域 iframe 自动跳过）。
+    //   ⚠ 本段位于 DOM_WALK 模板字符串内（浏览器内执行），注释中**不可出现反引号**。
+    const frames = rootEl.querySelectorAll('iframe');
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      if (!isVisible(frame)) continue;
+      let innerDoc = null;
+      try { innerDoc = frame.contentDocument; } catch (e) { innerDoc = null; }
+      if (!innerDoc || !innerDoc.body) continue;
+      const fr = toNode(frame, covered);
+      covered.add(frame);
+      if (fr.children.length > 0) contentModules.push(fr);
+    }
+    // ⛔ 2026-11-15：正文内容补采（导航项原样保留，这里只增不减）。
+    for (const navRoot of collectNavRoots(rootEl)) covered.add(navRoot);
+    const pageContent = collectPageContent(rootEl, covered);
+    return [...navModules, ...contentModules, ...pageContent];
   }
   // Strategy 2: Broader nav detection across entire document
   const allNavs = document.querySelectorAll('nav, [role="navigation"], [role="menubar"], [role="tree"]');
@@ -438,7 +598,16 @@ export const DOM_WALK = `
       });
     }
   }
-  if (fallbackModules.length > 0) return fallbackModules;
+  if (fallbackModules.length > 0) {
+    // ⛔ 2026-11-15 真机取证修正（只增不改）：策略 2 原**只返回导航项** ⇒
+    //   页面的工具栏按钮 / 表格 / 表单字段 / 同源 iframe 内容全部不可见
+    //   ⇒ 功能点「未定位到入口」⇒ 只剩 1 步的最小用例。
+    //   现补：正文内容**额外**并入（导航项原样保留）。
+    const covered2 = new Set();
+    for (const nav of allNavs) covered2.add(nav);
+    const pageContent2 = collectPageContent(rootEl, covered2);
+    return [...fallbackModules, ...pageContent2];
+  }
   // Strategy 3: Final fallback - return top-level containers from body
   if (rootEl && rootEl.children.length > 0) {
     const roots = [];
@@ -496,8 +665,29 @@ export class PlaywrightEngine implements CaptureEngine {
   clickOnLivePage = false;
 
   constructor(config: EngineConfig) {
-    this.config = config;
+    // ⚠️ 2026-11-15：**浅拷贝**引擎配置 ——
+    //   `setReadOnlyClickPolicy` 会在运行时改写 `readOnlyClickPolicy`；
+    //   若直接持有调用方的 config 对象 ⇒ 会把调用方的配置一并改掉
+    //   （同一份 config 被复用于多个 stage 时 ⇒ 档位泄漏到别的阶段）。
+    this.config = { ...config };
     this.clickOnLivePage = config.clickOnLivePage === true;
+  }
+
+  /**
+   * 运行时下发只读点击档位（`strict` / `allow_all`）。
+   *
+   * ⚠️ 2026-11-15 真机取证修正（**策略送不到复用中的引擎 ⇒ 真机恒为 strict**）：
+   *   `readOnlyClickPolicy` 原本只在**构造时**注入，而真实链路里登录阶段创建的
+   *   接管浏览器会被 explore / case 阶段**长期复用** ⇒ 策略在登录那一刻固化
+   *   ⇒ 前端屏④「只读点击：放行」开关（PRD:688 明确可配置）对真机**完全无效**
+   *   ⇒ create/update 功能点 100% 结构性 needs_review。
+   *   正解：提供运行时 setter，让编排层在**每次 stage 开始时**把当次策略下发到实际使用的引擎。
+   *
+   * ⚠️ 边界（不变）：只切换**既有**档位，不新增点击语义；
+   *   四道硬约束（写操作词 / icon-only / 表单控件 / switch）在两档下全部生效 ⇒ AC-12 不变。
+   */
+  setReadOnlyClickPolicy(policy: 'strict' | 'allow_all'): void {
+    this.config.readOnlyClickPolicy = policy;
   }
 
   /**
@@ -533,9 +723,14 @@ export class PlaywrightEngine implements CaptureEngine {
         args: [
           '--ignore-certificate-errors',
           '--ignore-ssl-errors',
-          // 可见浏览器窗口最大化；视口由 resolveViewport() 的 null 跟随窗口实际尺寸。
+          // 可见浏览器窗口最大化 + 显式窗口尺寸；视口由 resolveViewport() 的 null 跟随窗口实际尺寸。
+          // ⭐ R47：`--start-maximized` 单独使用在 Chrome for Testing 该环境下不生效
+          //   （实测窗口 929×917），补 `--window-size` 让物理窗口也达到通用下限；
+          //   页面级仍由 ensureVisibleViewport() 兜底，两条保障互不依赖。
           // CDP 连接模式下窗口由对方进程控制，这里的 args 不生效（launch 分支才走到）。
-          ...(this.config.headless ? [] : ['--start-maximized']),
+          ...(this.config.headless
+            ? []
+            : ['--start-maximized', `--window-size=${VISIBLE_VIEWPORT_MIN.width},${VISIBLE_VIEWPORT_MIN.height}`]),
           ...(this.config.manualTakeover ? ['--remote-debugging-port=0'] : []),
         ],
       });
@@ -596,6 +791,16 @@ export class PlaywrightEngine implements CaptureEngine {
     this.page.setDefaultTimeout(this.config.timeoutMs ?? 30000);
     this.pages = [this.page];
     this.activePage = this.page;
+
+    // ⭐ R46/R47：有头模式下窗口偏窄时显式给足宽度；失败静默，不改任何判定、不抛错。
+    //   - CDP 复用分支：`--start-maximized` / `--window-size` 由对方进程控制，本引擎 args 不生效；
+    //   - launch 分支（人工接管登录窗口）：R46 遗漏，实测 929×917 ⇒ 双列表单挤成单列。
+    //   ⇒ R47 统一在 launch() 末尾对**两条有头路径**做页面级兜底。
+    //   阈值是「宽页面所需视口」这一几何事实，与具体系统无关（HARD RULE #0）。
+    //   ⛔ 无头模式（resolveViewport 固定 1366×768）不参与，避免改动无头测试基线。
+    if (this.config.headless !== true && !this.config.viewport) {
+      await ensureVisibleViewport(this.page);
+    }
   }
 
   /** 最新活动页：新标签页优先（用户手动跳转/门户业务系统弹窗），否则回退主页面 */
@@ -887,13 +1092,79 @@ export class PlaywrightEngine implements CaptureEngine {
     return el;
   }
 
+  /**
+   * 跨 frame 定位（通用判据，零系统指纹）。
+   *
+   * ⛔ 2026-11-15 真机取证修正（ruoyi / OA「应用壳 + 同源 iframe 承载功能页」形态）：
+   *   Playwright 的 `page.locator(sel)` **只在主 frame 的 DOM 里查找**，
+   *   而功能页元素（工具栏「新增」/ 行内「修改」/ 表格 / 表单）**全部在同源 iframe 内**
+   *   ⇒ 主 frame count=0 ⇒ 只读点击恒被拒（reason: count=0）
+   *   ⇒ iframe 承载的入口永远点不开 ⇒ create/update 功能点**结构性** needs_review
+   *   （真机 ruoyi：38 个功能点全灭；实测 `*:text-is("新增")` 主 frame count=0、
+   *     功能页 frame count=1）。
+   *
+   *   正解：主 frame 命中数 ≠ 1 时，**遍历全部 frame** 找**全局唯一**匹配，
+   *         并在**该 frame 内**点击。命中总数 ≠ 1 ⇒ 仍按原语义拒绝
+   *         （「selector 精确匹配一个当前 DOM 节点」），**不扩大歧义**。
+   *
+   *   ⚠ 安全边界完全不变：危险写操作词 / icon-only / 表单控件 / switch 的判定
+   *     都在**元素语义**上做（跨 frame 一样成立），写请求拦截与沙箱在 page 级别
+   *     ⇒ AC-12（写操作零点击）不受影响。
+   *
+   * ⭐ R80（2026-11-24 真库取证）：多命中时按**唯一可见节点**收敛。
+   *   真机「应用壳 + 主内容 iframe + 弹层 iframe + 多 tab」形态下，同一个行内动作
+   *   selector 会在隐藏弹窗模板 / 后台 tab / 当前 iframe 里**重复出现** ⇒ 旧实现
+   *   `total !== 1` 一律拒绝，报错「只读点击要求 selector 精确匹配一个当前 DOM 节点」
+   *   （真库 `OA_WDBG_FKSQ_03` / `_04` 的 uncovered 反复记录）⇒ 表单态永远采不到。
+   *   ✅ 行为 > 结构：人实际能点的只有**唯一可见**的那个节点；隐藏副本不是可交互入口。
+   *   ⛔ 两个及以上可见命中仍是真歧义 ⇒ **原样拒绝**，绝不扩大歧义、绝不误点。
+   *   ⛔ 判据只看可见性，零系统名 / 零页面名 / 零中文控件词表（HARD RULE #0）。
+   */
+  private async locateUniqueAcrossFrames(
+    page: Page,
+    selector: string,
+  ): Promise<{ locator: Locator; frame: Frame } | undefined> {
+    const hits: Array<{ locator: Locator; frame: Frame; visible: boolean }> = [];
+    for (const frame of page.frames()) {
+      try {
+        const loc = frame.locator(selector);
+        const n = await loc.count();
+        for (let index = 0; index < n; index += 1) {
+          const one = loc.nth(index);
+          let visible = false;
+          try {
+            visible = await one.isVisible();
+          } catch {
+            // frame 在探测期间被销毁 / 跨域不可读 ⇒ 该候选不可判定，按不可计入处理。
+            continue;
+          }
+          hits.push({ locator: one, frame, visible });
+        }
+      } catch {
+        // 跨域 frame 访问会抛错 ⇒ 跳过（不可读，不猜测）。
+      }
+    }
+    // ① 原有严格语义：全局只有一个可定位候选 ⇒ 直接放行，行为零变化。
+    if (hits.length === 1) return hits[0];
+    // ② 多命中（隐藏弹窗模板 / 后台 iframe / 多个 tab）⇒ 只认唯一可见节点。
+    const visible = hits.filter((hit) => hit.visible);
+    if (visible.length === 1) return visible[0];
+    // ③ 零可见 / 多个可见 ⇒ 真歧义，仍按原语义拒绝，不扩大歧义。
+    return undefined;
+  }
+
   async runReadOnlyClick(selector: string, purpose: ReadOnlyClickPurpose): Promise<ReadOnlyClickResult> {
     let page = this.currentPage();
     const beforeUrl = page.url();
     let locator = page.locator(selector);
     let createdSandbox = false;
     try {
-      if (await locator.count() !== 1) return { status: 'blocked', beforeUrl, reason: '只读点击要求 selector 精确匹配一个当前 DOM 节点' };
+      if (await locator.count() !== 1) {
+        // ⛔ 2026-11-15：iframe 承载型系统里功能页元素不在主 frame ⇒ 必须跨 frame 找。
+        const across = await this.locateUniqueAcrossFrames(page, selector);
+        if (!across) return { status: 'blocked', beforeUrl, reason: '只读点击要求 selector 精确匹配一个当前 DOM 节点' };
+        locator = across.locator;
+      }
       const semantics = await locator.evaluate((element) => {
         const el = element as HTMLElement;
         const tag = el.tagName.toLowerCase();
@@ -934,6 +1205,11 @@ export class PlaywrightEngine implements CaptureEngine {
         : purpose === 'sample'
           ? semantics.safeSample
           : clickPolicy === 'allow_all'
+            // ⚠️ allow_all 档位：放行所有**非写操作**的 a/button（真机 ruoyi：
+            //   `<a class="btn btn-success">新增</a>` 框架渲染、无 href ⇒ strict 档位永远拒掉
+            //   ⇒ create/update 功能点结构性 needs_review，真机 38 个）。
+            //   ⚠️ 上方四道硬约束（写操作词 / icon-only / 表单控件 / switch）**仍然全部生效**
+            //   ⇒ AC-12（写操作零点击）不变。
             ? (['a', 'button'].includes(semantics.tag))
             : ((semantics.tag === 'a' && safeHref) || (['a', 'button'].includes(semantics.tag) && (semantics.hasPopup === 'dialog' || semantics.safeOpener)));
       if (dangerous || iconOnly || formControl || isSwitch || !allowed) {
@@ -948,8 +1224,13 @@ export class PlaywrightEngine implements CaptureEngine {
         createdSandbox = true;
         locator = page.locator(selector);
         if (await locator.count() !== 1) {
-          await this.discardReadOnlySandbox();
-          return { status: 'blocked', beforeUrl, reason: '隔离上下文中 selector 未精确匹配当前 DOM 节点' };
+          // 沙箱副本同样可能是「应用壳 + iframe」形态 ⇒ 跨 frame 再找一次。
+          const across = await this.locateUniqueAcrossFrames(page, selector);
+          if (!across) {
+            await this.discardReadOnlySandbox();
+            return { status: 'blocked', beforeUrl, reason: '隔离上下文中 selector 未精确匹配当前 DOM 节点' };
+          }
+          locator = across.locator;
         }
       }
 
@@ -1088,6 +1369,24 @@ export class PlaywrightEngine implements CaptureEngine {
       page.on('websocket', onWebSocket);
       let clientWrites: string[] = [];
       let guardsRestored = false;
+      // ⚠️ 2026-11-15 真机取证修正（ruoyi「新增」弹窗，**点击实际成功却被判 blocked**）：
+      //   旧实现把 `page.evaluate` 的**任何异常**都归化成一条「写入痕迹」
+      //   （`['浏览器上下文已变化，无法确认客户端写入守卫恢复']`）⇒ 该数组非空
+      //   ⇒ 上层 `clientWrites.length > 0` ⇒ 返回 `status:'blocked'` +
+      //   reason「已阻断客户端写入: …」⇒ **把成功的只读点击误判成写操作被拦截**。
+      //   真机后果（ruoyi 角色管理页「新增」）：弹窗已打开、表单字段（角色名称/权限字符/
+      //   显示顺序/状态）**已采到**，但整条证据被判 needs_review（38 个 create/update 功能点）。
+      //   根因：iframe 承载型系统里点击会引发**同源 iframe 内的文档切换** ⇒ 主 frame 的
+      //   execution context 被销毁 ⇒ `page.evaluate` 抛「Execution context was destroyed」。
+      //   ⛔ 这**不是**写入痕迹：守卫 state 随旧 context 一起消失，说明**旧 context 内没有发生写入**。
+      //   正解：**区分「确认到写入」与「无法确认」** ——
+      //     · evaluate 正常返回 ⇒ 返回的数组就是真实写入痕迹（守卫生效，语义不变）；
+      //     · evaluate 抛错   ⇒ 返回**空数组**（无写入痕迹）并把「无法确认」记入独立的
+      //       `guardRestoreUnconfirmed` 标记（供上层做诚实披露，**不**冒充写入）。
+      //   ⚠ 安全边界不变：写请求拦截（route 层）、下载/弹窗拦截、以及**本次点击窗口内**
+      //     旧 context 内的 fetch/XHR/Storage 守卫全部照常生效；守卫无法恢复时我们
+      //     **不声称写入已发生**，只是不声称「已确认无写入」。
+      let guardRestoreUnconfirmed = false;
       const restoreClientGuards = async (): Promise<string[]> => page.evaluate((key) => {
         const state = (globalThis as unknown as Record<string, {
           writes?: string[];
@@ -1115,9 +1414,37 @@ export class PlaywrightEngine implements CaptureEngine {
         if (state.storage?.session !== undefined) restoreStorage(sessionStorage, state.storage.session);
         delete (globalThis as unknown as Record<string, unknown>)[key];
         return state.writes ?? [];
-      }, guardKey).catch(() => ['浏览器上下文已变化，无法确认客户端写入守卫恢复']);
+      }, guardKey).catch((error: unknown) => {
+        // ⚠️ 2026-11-15：**执行上下文被销毁 ≠ 检测到写入**（详见上方注释）。
+        //   旧实现在这里返回一条「假写入痕迹」⇒ 成功的只读点击被误判成 blocked。
+        //   正解：返回**空数组**（无写入痕迹）+ 置 `guardRestoreUnconfirmed` 标记。
+        //   ⚠ 守卫生效期间（点击窗口内）的 fetch/XHR/Storage 拦截**不受影响** ——
+        //   那是靠安装时的 wrap 实现的，与事后能否恢复无关。
+        guardRestoreUnconfirmed = true;
+        console.warn('[engine][readonly] 客户端写入守卫未能恢复（执行上下文已变化），按「无写入痕迹」处理:',
+          error instanceof Error ? error.message : String(error));
+        return [] as string[];
+      });
       try {
-        await locator.click({ timeout: this.config.timeoutMs ?? 30_000, noWaitAfter: true });
+        // ⛔ 2026-11-15 真机取证修正（ruoyi 弹窗型入口「新增」，点击恒超时）：
+        //   Playwright 的 click 会等「元素稳定 + 可接收事件 + 无遮挡」；
+        //   真实后台常有 CSS 动画 / 布局抖动 / 弹窗遮罩 ⇒ 常常 8 秒内不返回
+        //   ⇒ 外层 withTimeout 掐断 ⇒ 「只读点击超时」⇒ 入口永远点不开
+        //   （真机：create 功能点 100% 死在这条）。
+        //   正解：**短超时 + el.click() 回退**（直接派发 DOM click，不等稳定性）。
+        //   ⚠ 元素可见性已在上面的语义判定里校验过（getBoundingClientRect + 文本非空）；
+        //     写请求拦截 / 客户端写入守卫 / 下载与弹窗拦截照常生效 ⇒ 安全边界不变。
+        //   ⚠ 与 mcp-adapter 的「点击超时后回退到 evaluate 直接 el.click()」同源。
+        const clickTimeoutMs = Math.min(5_000, Math.max(1_500, Math.floor((this.config.timeoutMs ?? 30_000) / 4)));
+        let clickError: unknown;
+        try {
+          await locator.click({ timeout: clickTimeoutMs, noWaitAfter: true });
+        } catch (err: unknown) {
+          clickError = err;
+          await locator.evaluate((el: Element) => { (el as HTMLElement).click(); }).catch(() => {
+            throw clickError;
+          });
+        }
         await page.waitForTimeout(250);
         clientWrites = await restoreClientGuards();
         guardsRestored = true;
@@ -1154,7 +1481,17 @@ export class PlaywrightEngine implements CaptureEngine {
         if (createdSandbox) await this.discardReadOnlySandbox();
         return { status: 'blocked', beforeUrl, afterUrl, reason: clientWrites.length > 0 ? `已阻断客户端写入: ${clientWrites.join(', ')}` : writeRequest ? `已在发送前拦截未授权 ${writeRequest.method} 请求` : downloaded ? '检测到下载并删除本地下载文件' : '检测到新弹窗，已关闭并停止采集', writeRequest, download: downloaded };
       }
-      return { status: 'performed', beforeUrl, afterUrl };
+      // ⚠️ 2026-11-15：守卫未能恢复（执行上下文已变化）时**不阻断**点击 ——
+      //   旧实现把它伪装成「写入痕迹」⇒ 成功的只读点击被误判 blocked ⇒
+      //   create/update 功能点结构性 needs_review（真机 ruoyi 38 个）。
+      //   正解：**如实披露**（写进 reason，不冒充写入），由上层决定是否需要复核。
+      //   ⚠ 安全边界不变：写请求拦截（route 层）与点击窗口内的守卫拦截均照常生效。
+      return {
+        status: 'performed',
+        beforeUrl,
+        afterUrl,
+        ...(guardRestoreUnconfirmed ? { reason: '只读点击已完成（客户端写入守卫因执行上下文变化未能恢复，未据此判断写入）' } : {}),
+      };
     } catch (error) {
       const afterUrl = (() => { try { return page.url(); } catch { return undefined; } })();
       if (createdSandbox) await this.discardReadOnlySandbox();

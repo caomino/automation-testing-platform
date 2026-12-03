@@ -75,6 +75,23 @@ function pageEvidence(featureId: string, actionKind: FeatureProfile['actionKind'
 }
 
 /**
+ * 补上**已观测的重置 / 清空控件**证据（金标准 Sheet1 查询用例 Step4 的页面形态）。
+ *
+ * ⚠ R12（PRD FR-10 r4）：`boundary.reset_conditions` 是反向场景，必须由可观察证据背书；
+ *   过去只凭「有具名字段」就生成，真机上造成 37 条无证据的清空步骤。
+ *   本文件只有断言该变体存在的两个用例需要注入，其余用例的精确数组断言保持原样。
+ */
+function withResetControl(ev: FeatureEvidence): FeatureEvidence {
+  return {
+    ...ev,
+    actionEntries: [
+      ...ev.actionEntries,
+      { actionKind: 'reset', ref: 'reset', selector: '#reset', text: '重置', triggerable: false, observed: true },
+    ],
+  } as unknown as FeatureEvidence;
+}
+
+/**
  * 页面证据：**UI 控件文案里带「查询」字样**（筛选控件标签 + 查询按钮）。
  *
  * ⚠ 用来证明归属判定**不被 UI 控件文案驱动**（HARD RULE #0 的层次区分）。
@@ -244,7 +261,7 @@ describe('批3 T3-04：落位对用例产出的影响（端到端）', () => {
       metaConfig: meta,
       featureProfiles: [queryProfile, listProfile],
       featureEvidence: {
-        ROOM_01: pageEvidence('ROOM_01', 'query', ['query.field.院区', 'query.field.名称']),
+        ROOM_01: withResetControl(pageEvidence('ROOM_01', 'query', ['query.field.院区', 'query.field.名称'])),
         ROOM_02: pageEvidence('ROOM_02', 'list', ['list.display', 'list.query.field.院区', 'list.query.field.名称']),
       },
     } as unknown as CaseInput;
@@ -277,7 +294,7 @@ describe('批3 T3-04：落位对用例产出的影响（端到端）', () => {
       metaConfig: meta,
       featureProfiles: [listProfile],
       featureEvidence: {
-        ROOM_02: pageEvidence('ROOM_02', 'list', ['list.display', 'list.query.field.院区', 'list.query.field.名称']),
+        ROOM_02: withResetControl(pageEvidence('ROOM_02', 'list', ['list.display', 'list.query.field.院区', 'list.query.field.名称'])),
       },
     } as unknown as CaseInput;
 
@@ -317,7 +334,9 @@ describe('批3 T3-04：落位对用例产出的影响（端到端）', () => {
 
     expect(randomRow?.operation).toContain('【院区】');
     expect(randomRow?.operation).toContain('【名称】');
-    expect(absentRow?.expected).toBe('查询成功，列表显示为空');
+    // 2026-11-17：expected 绑定证据里的真实查询字段，但结果状态断言不变。
+    expect(absentRow?.expected).toContain('列表显示为空');
+    expect(absentRow?.expected).toContain('【名称】');
   });
 
   it('UI 控件文案写着「查询」但功能点表无查询测试点 ⇒ 查询仍被并入列表组（不被丢弃）', async () => {

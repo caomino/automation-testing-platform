@@ -3,7 +3,8 @@
  * @description 对齐公司金标准的结构回归（2026-11-06）
  *
  * 判据来源：`C:\Users\caomi\Desktop\医改项目资料\区域影像测试用例.xls` 实解析（xlrd）。
- *   ① 每块末尾有「软件截图 / [请在此处粘贴截图]」两行；
+ *   ① 每块末尾有「软件截图」占位行；58 块里 57 块只有 **1 行**，仅 Sheet1 首块是 2 行
+ *      ⇒ 新导出件统一 1 行，旧库里已有的 2 行原样保留；
  *   ② 「输入及操作说明」是**连贯单句**，不是「1. 进入…页面\n2. …」两段拼接；
  *   ③ meta 头仍按 3 段 base 填充（截图行不得破坏既有口径）。
  */
@@ -26,7 +27,7 @@ function row(featureId: string, testPoint: string, operation: string, expected: 
 }
 
 describe('对齐公司金标准：截图占位行与连贯句式（2026-11-06）', () => {
-  it('① 每块末尾写入「软件截图」占位行', () => {
+  it('① 每块末尾写入 1 行「软件截图」占位行（原件 57/58 块形态）', () => {
     const sheets = groupIntoWorkbook(
       [row('F_01', '列表', '查看列表', '列表正常展示')],
       { F_01: '页面A' },
@@ -34,8 +35,7 @@ describe('对齐公司金标准：截图占位行与连贯句式（2026-11-06）
     );
     expect(sheets).toHaveLength(1);
     expect(sheets[0].screenshotRef).toBe(SCREENSHOT_PLACEHOLDER);
-    expect(SCREENSHOT_PLACEHOLDER).toContain('软件截图');
-    expect(SCREENSHOT_PLACEHOLDER).toContain('[请在此处粘贴截图]');
+    expect(SCREENSHOT_PLACEHOLDER).toBe('软件截图');
   });
 
   it('① 多个块各自都有截图占位行', () => {

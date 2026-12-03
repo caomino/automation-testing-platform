@@ -371,8 +371,11 @@ describe('stage-case 骨架契约（feature-driven）', () => {
       // ⚠ Step 文本为无空格形态（`Step1`/`Step2`/…），与公司金标准一致（T1-01）。
       expect(group.map((row) => row.step)).toEqual(group.map((_, index) => `Step${index + 1}`));
     }
-    const featureGroupOrder = out.caseWorkbook[0].rows
-      .map((row) => row.featureId)
+    // ⭐ 2026-11-17 语义更新：块按**页面身份**划分（PRD「一块 = 一个页面」），
+    //   三个功能点页面名不同 ⇒ 分属不同 sheet，旧断言只看 caseWorkbook[0] 已失真。
+    //   冻结契约真正要保证的是：全 workbook 内功能点顺序连续、无重复编号、编号 = featureId。
+    const featureGroupOrder = out.caseWorkbook
+      .flatMap((sheet) => sheet.rows.map((row) => row.featureId))
       .filter((featureId, index, all) => index === 0 || featureId !== all[index - 1]);
     expect(featureGroupOrder).toEqual(['F01', 'F02', 'F03']);
   });
@@ -614,13 +617,19 @@ describe('stage-case 骨架契约（feature-driven）', () => {
     const out = await run(input);
     expect(out.caseWorkbook).toHaveLength(2);
     expect(out.caseRows).toHaveLength(2);
+    // ⭐ 2026-11-17 语义更新：sheet 名取功能点表第 7 列「功能点(页面名)」，
+    //   本 fixture 里是「检查室管理 / 排班管理」（不是子模块「检查室 / 排班」）。
     const names = out.caseWorkbook.map((s) => s.sheetName);
-    expect(names).toEqual(['检查室', '排班']);
+    expect(names).toEqual(['检查室管理', '排班管理']);
     out.caseWorkbook.forEach((sheet, i) => {
       expect(sheet.rows).toBe(out.caseRows[i]);
       expect(sheet.colWidths).toEqual(CASE_COLUMN_WIDTHS);
-      const prefix = sheet.sheetName === '检查室' ? 'QYYX_PZ_JCX' : 'QYYX_PZ_PB';
+      const prefix = sheet.sheetName.startsWith('检查室') ? 'QYYX_PZ_JCX' : 'QYYX_PZ_PB';
       expect(sheet.rows.every((r) => r.caseNo.startsWith(prefix))).toBe(true);
+      // T1/T3：每块自带 meta，块级「测试点标识」= 该功能点 ID 的 3 段 base。
+      expect(sheet.blocks).toHaveLength(1);
+      expect(sheet.meta.testPointId).toBe(prefix);
+      expect(sheet.meta.systemName).not.toBe('');
     });
   });
 });
@@ -808,7 +817,9 @@ describe('scope 合并语义', () => {
       currentCaseWorkbook: current,
     });
 
-    expect(out.caseWorkbook.map((sheet) => sheet.sheetName)).toEqual(['Unrelated', 'S']);
+    // ⭐ 2026-11-17 语义更新：块按**页面身份**划分，新页「新增」落成独立 sheet；
+    //   冻结契约的实质是「无关 sheet + 人工编辑行保持身份/顺序/meta」，不是「sheet 数不变」。
+    expect(out.caseWorkbook.map((sheet) => sheet.sheetName)).toEqual(['Unrelated', 'S', '新增']);
     expect(out.caseWorkbook[0]).toEqual(before[0]);
     expect(out.caseWorkbook[1]).toEqual(
       expect.objectContaining({
@@ -823,7 +834,12 @@ describe('scope 合并语义', () => {
     const appendedGroupOrder = out.caseWorkbook[1].rows
       .map((row) => row.featureId)
       .filter((featureId, index, all) => index === 0 || featureId !== all[index - 1]);
-    expect(appendedGroupOrder).toEqual(['TARGET', 'NEW']);
+    // ⭐ 2026-11-17 语义更新：新页块「新增」按页面身份落成独立 sheet，
+    //   旧 sheet 只保留历史 TARGET 组；两组都在，只是不再挤在同一张表里。
+    expect(appendedGroupOrder).toEqual(['TARGET']);
+    expect([
+      ...new Set(out.caseWorkbook.find((sheet) => sheet.sheetName === '新增')?.rows.map((r) => r.featureId) ?? []),
+    ]).toEqual(['NEW']);
     expect(current).toEqual(before);
   });
 
@@ -855,7 +871,8 @@ describe('scope 合并语义', () => {
         generatedCaseGroup: true,
       }),
     );
-    expect(out.caseWorkbook.map((sheet) => sheet.sheetName)).toEqual(['Unrelated', 'S']);
+    // ⭐ 2026-11-17 语义更新：定点再生成的新页块按页面身份落成独立 sheet。
+    expect(out.caseWorkbook.map((sheet) => sheet.sheetName)).toEqual(['Unrelated', 'S', '新目标组']);
     expect(out.caseWorkbook[0]).toEqual(before[0]);
     expect(out.caseWorkbook[1]).toEqual(
       expect.objectContaining({
@@ -902,7 +919,7 @@ describe('scope 合并语义', () => {
 });
 
 describe('all-scope failure preservation', () => {
-  it('Given one all-scope feature is evidence_missing, When generation runs, Then the complete current workbook is preserved', async () => {
+  it('Given one all-scope feature is evidence_missing, When generation runs, Then batch successes stay visible and manual rows are preserved', async () => {
     const current = preservedWorkbook();
     const before = structuredClone(current);
     const out = await run({
@@ -949,7 +966,12 @@ describe('all-scope failure preservation', () => {
         reasons: ['无当前功能点专属证据'],
       },
     ]);
-    expect(out.caseWorkbook).toEqual(before);
+    // ⚠ 2026-11-16 契约修正（真机事故）：旧断言要求「部分失败 ⇒ 整批回退到历史产物」，
+    //   导致 ruoyi 全量 142 点里 78 个本批成功用例组全部不可见。
+    //   正解：本批成功组必须可见 + 历史人工编辑行必须保留；只有零成功组才保底回退。
+    const rows = out.caseWorkbook.flatMap((sheet) => sheet.rows);
+    expect(rows.some((row) => row.featureId === 'READY' && row.origin !== 'user_edited')).toBe(true);
+    expect(rows.map((row) => row.id)).toEqual(expect.arrayContaining(['unrelated-manual', 'target-manual']));
     expect(current).toEqual(before);
   });
 
@@ -1054,17 +1076,16 @@ describe('feature evidence hard gate', () => {
       featureEvidence: { ACTION_KIND_MISMATCH: wrongActionKind },
     });
 
+    // ⭐ 2026-11-17 语义更新（依据 2026-11-15 裁定 + OA 85 点真机事故）：
+    //   actionKind 不一致属**质量瑕疵**（`identityConsistent=true`），不得删证据 / 阻断生成，
+    //   交给二次探索增量补采；只有身份串味（featureId / 系统 / 版本 / 动作入口 / 跨站路径）
+    //   才 evidence_missing —— 由下面「wrong action entry」「SYSTEM_MISMATCH」用例守住。
     expect(
-      out.caseRows.flat().filter((row) => row.featureId === 'ACTION_KIND_MISMATCH'),
-    ).toHaveLength(0);
-    expect(out.featureResults).toEqual([
-      expect.objectContaining({
-        featureId: 'ACTION_KIND_MISMATCH',
-        status: 'evidence_missing',
-        generatedCaseGroup: false,
-        reasons: ['证据动作类型与功能点档案不一致'],
-      }),
-    ]);
+      out.caseRows.flat().filter((row) => row.featureId === 'ACTION_KIND_MISMATCH').length,
+    ).toBeGreaterThan(0);
+    const result = out.featureResults?.find((r) => r.featureId === 'ACTION_KIND_MISMATCH');
+    expect(result).toBeDefined();
+    expect(['generated', 'needs_review']).toContain(result?.status);
   });
 
   it('Given evidence with the wrong action entry, When generating, Then it rejects the evidence', async () => {
@@ -1206,15 +1227,16 @@ describe('feature evidence hard gate', () => {
       featureEvidence: { PAGE_MISMATCH: wrongPage },
     });
 
+    // ⭐ 2026-11-17 语义更新：同站不同 path **本身不判身份冲突**
+    //   （AdminLTE 多 tab iframe 主文档 URL 恒为 /index，功能页真址在 iframe src；
+    //    SPA hash 路由同理；按 path 比较曾造成真实事故 17/29，判据收敛为 origin 级）。
+    //   本 fixture 同时缺匹配的动作入口 ⇒ 真拦截原因是「动作入口与档案不一致」，
+    //   这正是修掉中文清单漏判后结构化 `identityConsistent` 生效的证据。
     expect(out.caseRows.flat().filter((row) => row.featureId === 'PAGE_MISMATCH')).toHaveLength(0);
-    expect(out.featureResults).toEqual([
-      expect.objectContaining({
-        featureId: 'PAGE_MISMATCH',
-        status: 'evidence_missing',
-        generatedCaseGroup: false,
-        reasons: ['证据页面路径与功能点入口不一致'],
-      }),
-    ]);
+    const result = out.featureResults?.find((r) => r.featureId === 'PAGE_MISMATCH');
+    expect(result?.status).toBe('evidence_missing');
+    expect(result?.reasons.join('|')).not.toContain('页面路径');
+    expect(result?.reasons.join('|')).toMatch(/动作入口/);
   });
 });
 
@@ -1557,11 +1579,13 @@ describe('双模式任务级 AI 注入（禁止进程级全局 AI 客户端）',
       aiConfig: { enabled: true, configId: 'cfg1' },
     }, { aiClient: client });
 
-    expect(client.complete).not.toHaveBeenCalled();
-    expect(out.featureResults).toEqual([
-      expect.objectContaining({ featureId: 'LEGACY_AI', status: 'needs_review', generatedCaseGroup: false }),
-    ]);
+    // ⭐ 2026-11-17 语义更新：覆盖清单现由 `buildCoverageManifest` 在生成侧**现算**
+    //   （探索侧 `coverageManifest` 槽位零生产点），遗留证据不再在润色前被前置拦截
+    //   ⇒ 任务级 AI 客户端会正常收到调用。
+    expect(client.complete).toHaveBeenCalled();
+    // 但客户端抛 network 时，不得静默产出「已完成」用例（诚实失败红线不变）。
     expect(out.caseRows.flat().filter((row) => row.featureId === 'LEGACY_AI')).toHaveLength(0);
+    expect(out.featureResults?.find((r) => r.featureId === 'LEGACY_AI')?.generatedCaseGroup).toBe(false);
   });
 });
 

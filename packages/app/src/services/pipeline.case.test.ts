@@ -268,6 +268,43 @@ describe('case generation request boundary', () => {
   );
 });
 
+describe('toCaseView — 步骤标签与导出同口径（2026-11-14 真机未闭环 #3）', () => {
+  it('历史库里的 "Step 1" / "步骤 2" 在屏④ 读入时归一为 Step1 / Step2', () => {
+    const base = currentCaseWorkbook[0].meta;
+    const row = (step: string) => ({
+      caseNo: 'HIS_USER_01',
+      content: '新增用户',
+      step,
+      operation: '查看表单',
+      expected: '表单可读',
+      firstResult: '\\',
+      regressionResult: '\\',
+      conclusion: '\\',
+      id: 'scenario-1',
+      featureId: 'HIS_USER_01',
+      targetTestPoint: '新增用户',
+    });
+    const result = toCaseView([
+      { sheetName: '用户', meta: base, rows: [row('Step 1'), row('步骤 2'), row('Step_3')] },
+    ]);
+    expect(result.groups[0].steps.map((s) => s.stepNumber)).toEqual(['Step1', 'Step2', 'Step3']);
+  });
+
+  it('空标签按组内位置补 StepN，用户自定义标签原样保留', () => {
+    const base = currentCaseWorkbook[0].meta;
+    const row = (step: string) => ({
+      caseNo: 'HIS_USER_01', content: '新增用户', step,
+      operation: '查看表单', expected: '表单可读',
+      firstResult: '\\', regressionResult: '\\', conclusion: '\\',
+      id: 'scenario-1', featureId: 'HIS_USER_01', targetTestPoint: '新增用户',
+    });
+    const result = toCaseView([
+      { sheetName: '用户', meta: base, rows: [row(''), row('自定义步骤说明')] },
+    ]);
+    expect(result.groups[0].steps.map((s) => s.stepNumber)).toEqual(['Step1', '自定义步骤说明']);
+  });
+});
+
 describe('toCaseView — 生成用例元数据', () => {
   it('保留覆盖键和场景供 Case 页面展示', () => {
     const result = toCaseView([
@@ -381,21 +418,25 @@ describe('toCaseView — 块级截图占位透传（2026-11-10）', () => {
   });
 });
 
-describe('resolveScreenshotRows — 截图占位文案解析（2026-11-10）', () => {
-  it('缺省时返回金标准默认两行', () => {
-    expect(resolveScreenshotRows(undefined)).toEqual(['软件截图', '[请在此处粘贴截图]']);
-    expect(resolveScreenshotRows('')).toEqual(['软件截图', '[请在此处粘贴截图]']);
-    expect(resolveScreenshotRows('   ')).toEqual(['软件截图', '[请在此处粘贴截图]']);
+describe('resolveScreenshotRows — 截图占位文案解析（金标准原件实解析校准）', () => {
+  it('缺省时返回新件默认的 1 行「软件截图」', () => {
+    // 原件 58 块中 57 块只有 1 行；仅 Sheet1 首块是 2 行。
+    expect(resolveScreenshotRows(undefined)).toEqual(['软件截图']);
+    expect(resolveScreenshotRows('')).toEqual(['软件截图']);
+    expect(resolveScreenshotRows('   ')).toEqual(['软件截图']);
   });
 
-  it('多行引用取前两行（后端写入形态：软件截图\\n[请在此处粘贴截图]）', () => {
+  it('引用里的行原样保留，不补齐也不截断（旧库 2 行 / 人工填 3 行都不丢）', () => {
     expect(resolveScreenshotRows('软件截图\n[请在此处粘贴截图]')).toEqual([
       '软件截图',
       '[请在此处粘贴截图]',
     ]);
+    expect(resolveScreenshotRows('软件截图\n[贴图位置]\n备注')).toEqual([
+      '软件截图', '[贴图位置]', '备注',
+    ]);
   });
 
-  it('单行引用补默认占位行', () => {
-    expect(resolveScreenshotRows('自定义截图位')).toEqual(['自定义截图位', '[请在此处粘贴截图]']);
+  it('单行引用不再强制补第二行', () => {
+    expect(resolveScreenshotRows('自定义截图位')).toEqual(['自定义截图位']);
   });
 });

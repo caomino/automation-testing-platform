@@ -12,10 +12,20 @@
  *
  * ⚠ 需要后端在 3001 上跑着（`pnpm --filter @test-platform/orchestrator run server`）。
  *    后端不可用时 **skip**（不误报失败）——单测不该因环境缺依赖而红。
+ *
+ * ⛔ 2026-11-14 真机事故（库隔离红线）：
+ *   旧实现从 bootstrap 接口里挑**第一个**系统（真实库里恰好是 ruoyi），
+ *   把「E2E用户…」假节点写进**那个真实系统的模块树**且从不清理
+ *   ⇒ ruoyi 模块树被 245 个假节点整体覆盖（真实节点 0 个），
+ *     屏③/屏④ 因此完全失能（19/25 功能点「未定位到入口」）。
+ *   现改为：**自建一次性项目 + 系统**（`createIsolatedSystem`），测试结束即删
+ *   （`deleteIsolatedSystem` ⇒ `removeSystem` 连带清空该系统模块树）。
+ *   护栏见 `e2eIsolation.test.ts`（源码级红线：不得再读 bootstrap / 不得用不知名假域名）。
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { derivePendingHierarchy, type ClickStepInput } from '../services/pendingHierarchy';
 import type { PendingTreeItem } from '../context';
+import { createIsolatedSystem, deleteIsolatedSystem } from './support/e2eIsolation';
 
 const API = 'http://localhost:3001';
 
@@ -67,25 +77,28 @@ function toPending(items: ReturnType<typeof derivePendingHierarchy>): PendingTre
 let backendAvailable = false;
 let systemId = '';
 let projectId = '';
+let isolated: { projectId: string; systemId: string } | undefined;
 
 beforeAll(async () => {
   try {
-    const res = await fetch(`${API}/api/store/bootstrap`, { signal: AbortSignal.timeout(5000) });
+    // ⚠ 只探测后端是否在线；**绝不**从 bootstrap 里挑选已存在的系统。
+    const res = await fetch(`${API}/api/store/projects`, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) return;
-    const json: any = await res.json();
-    const projects = json.projects || json.data?.projects || [];
-    for (const p of projects) {
-      for (const s of p.systems || []) {
-        if (s.id) {
-          systemId = s.id;
-          projectId = p.id;
-          backendAvailable = true;
-          return;
-        }
-      }
-    }
+    backendAvailable = true;
+    // 一次性项目 + 系统 ⇒ 写入不落到任何真实系统的模块树
+    isolated = await createIsolatedSystem(API, Date.now().toString(36));
+    projectId = isolated.projectId;
+    systemId = isolated.systemId;
   } catch {
     backendAvailable = false;
+  }
+});
+
+afterAll(async () => {
+  // 清理一次性项目 + 系统（连带清空其模块树与派生数据）
+  const result = await deleteIsolatedSystem(API, isolated);
+  if (!result.removed && result.errors.length) {
+    console.warn(`[warn] E2E 隔离系统清理未完全成功：${result.errors.join('；')}`);
   }
 });
 
@@ -109,7 +122,7 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
       {
         text: USER,
         selector: '#m-user',
-        url: 'https://demo.test/system/user',
+        url: 'https://e2e.invalid/system/user',
         timestamp: Date.now(),
         kind: 'menu',
         landed: true,
@@ -117,20 +130,20 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
         actionSelector: '#m-user',
         actionText: '用户管理',
         pageActions: [
-          { text: ADD, selector: '#u-add', url: 'https://demo.test/system/user', actionKind: 'create', actionLabel: ADD },
-          { text: `E2E导出${TS}`, selector: '#u-export', url: 'https://demo.test/system/user', actionKind: 'export', actionLabel: `E2E导出${TS}` },
+          { text: ADD, selector: '#u-add', url: 'https://e2e.invalid/system/user', actionKind: 'create', actionLabel: ADD },
+          { text: `E2E导出${TS}`, selector: '#u-export', url: 'https://e2e.invalid/system/user', actionKind: 'export', actionLabel: `E2E导出${TS}` },
         ],
       },
       {
         text: ROLE,
         selector: '#m-role',
-        url: 'https://demo.test/system/role',
+        url: 'https://e2e.invalid/system/role',
         timestamp: Date.now() + 1,
         kind: 'menu',
         landed: true,
         pageActions: [
           // **跨父同名**的按钮：必须与用户管理下的那条各自保留
-          { text: ADD, selector: '#r-add', url: 'https://demo.test/system/role', actionKind: 'create', actionLabel: ADD },
+          { text: ADD, selector: '#r-add', url: 'https://e2e.invalid/system/role', actionKind: 'create', actionLabel: ADD },
         ],
       },
     ];
@@ -209,12 +222,12 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
     expect(addUnderUser[0].actionKind).toBe('create');
     expect(addUnderUser[0].actionSelector).toBe('#u-add');
     expect(addUnderUser[0].actionText).toBe(ADD);
-    expect(addUnderUser[0].url).toBe('https://demo.test/system/user');
+    expect(addUnderUser[0].url).toBe('https://e2e.invalid/system/user');
     expect(addUnderUser[0].status).toBe('covered');
     expect(addUnderUser[0].manuallyAdded).toBe(true);
 
     // 菜单节点带真实 URL
-    expect(rootUser.url).toBe('https://demo.test/system/user');
+    expect(rootUser.url).toBe('https://e2e.invalid/system/user');
     expect(rootUser.type).toBe('page');
   });
 
@@ -224,7 +237,7 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
       {
         text: '全屏',
         selector: '#btn-fullscreen',
-        url: 'https://demo.test/home',
+        url: 'https://e2e.invalid/home',
         timestamp: Date.now(),
         kind: 'menu',
         landed: false,
@@ -241,7 +254,7 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
       {
         text: '用户管理',
         selector: '#m-user',
-        url: 'https://demo.test/system/user',
+        url: 'https://e2e.invalid/system/user',
         timestamp: Date.now(),
         kind: 'menu',
         landed: true,
@@ -250,7 +263,7 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
       {
         text: '新增',
         selector: '#manual',
-        url: 'https://demo.test/system/user',
+        url: 'https://e2e.invalid/system/user',
         timestamp: Date.now() + 1,
         kind: 'action',
         parentMenu: '用户管理',
@@ -268,7 +281,7 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
       {
         text: '用户管理',
         selector: '#m-user',
-        url: 'https://demo.test/system/user',
+        url: 'https://e2e.invalid/system/user',
         timestamp: Date.now(),
         kind: 'menu',
         landed: true,
@@ -277,7 +290,7 @@ describe('人工探索按钮级对齐 —— 前端完整链路（真实后端�
       {
         text: '角色管理',
         selector: '#m-role',
-        url: 'https://demo.test/system/role',
+        url: 'https://e2e.invalid/system/role',
         timestamp: Date.now() + 1,
         kind: 'menu',
         landed: true,

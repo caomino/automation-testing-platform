@@ -60,6 +60,21 @@ export function hasTrailingPeriod(text: string): boolean {
 const TRAILING_DECORATIVE_PUNCTUATION = /[\p{Po}\p{Pd}]+$/u;
 
 /**
+ * **UI 通用输入提示前缀**（placeholder 惯例，跨系统 / 跨语言）。
+ *
+ * ⚠ 这与本文件既有的「必填 / 必选」标记**同源**：都是 UI 控件层的通用约定，
+ *   不是某个系统 / 页面 / 厂商的文案清单（HARD RULE #0）。
+ *   真机证据：采集侧取不到 label 时会把 placeholder 抄成字段名
+ *   （`请选择时间` / `请输入名称` / `Please select date`），
+ *   写进用例就成了「在【请选择时间】查询条件中录入…」这种不可执行的假字段。
+ *
+ * ⚠ 只剥**前缀**、不删内容：剥完剩下的是名词实体（`时间` / `名称` / `date`），
+ *   保留查询能力，不会因「不指名」而丢掉变体场景。
+ *   R63 已锁的「带日期格式串的 placeholder 整条丢弃」判据仍在其后生效，不受影响。
+ */
+const UI_PROMPT_PREFIX = /^(?:请(?:选择|输入|填写|录入)|please\s+(?:select|enter|input|choose)|select\s+|enter\s+|choose\s+)/iu;
+
+/**
  * 去掉**尾随**装饰性标点（展示用）。
  *
  * ⚠ 只处理**尾随**一段；名称中间的标点原样保留（`院区/科室` 不变）。
@@ -95,6 +110,83 @@ export function stripTrailingPunctuation(name: string): string {
  */
 export function normalizeDisplayWhitespace(name: string): string {
   return String(name ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * **展示实体名**归一（字段名 / 列名 / 控件名进文案前的最后一道形态清洗）。
+ *
+ * R62 真机事故（OA 已办任务 / 客户信息）：采集侧把 label 原文照抄，
+ * 用例写出「在【*撤回原因： 必填】查询条件中…」「保持【必填】为空」
+ * 「保持【cust.custNature】为空」——这些都不是给人看的字段名。
+ *
+ * ✅ 判据**只认格式/结构**，零系统名、零页面名、零控件中文清单：
+ *   · 首尾装饰标点（必填星号、冒号等）与内部空白；
+ *   · 紧贴的通用必填标记（与采集侧 required 推断用的是同一套 UI 通用约定）；
+ *   · DOM 路径型标识符（`a.b` / `a[0].b`）——它是属性路径，不是可读字段名。
+ *
+ * ⚠ 只用于**展示**：覆盖键拼装 / 键与证据匹配仍用原始名（键本身就是拿原始名拼的）。
+ * @returns 归一后的名字；纯标记或 DOM 路径 ⇒ 空串（调用方据此丢弃，不写假内容）。
+ */
+export function normalizeDisplayEntityName(raw: string | undefined): string {
+  let name = normalizeDisplayWhitespace(String(raw ?? ''));
+  if (!name) return '';
+  // 首尾装饰标点（`*撤回原因：` → `撤回原因`）
+  name = name.replace(/^[*＊※•·:：,，、。.．\-—_\s]+/u, '')
+    .replace(/[*＊※•·:：,，、。.．\-—_\s]+$/u, '').trim();
+  // 紧贴的通用必填标记（UI 通用约定，不是某个系统的文案）
+  name = name.replace(/^(?:必填|必选)\s*/u, '').replace(/\s*(?:必填|必选)$/u, '').trim();
+  name = name.replace(/[*＊※•·:：,，、。.．\-—_\s]+$/u, '').trim();
+  // ⭐ R65：UI 通用输入提示前缀（placeholder 惯例）只在展示名层剥离。
+  //   剥离后再清一次尾随装饰标点（`请选择 时间,` → `时间`）。
+  name = name.replace(UI_PROMPT_PREFIX, '').trim()
+    .replace(/[*＊※•·:：,，、。.．\-—_\s]+$/u, '').trim();
+  if (!name) return '';
+  // DOM 属性路径标识符（cust.custNature / form[0].name）不是可读字段名
+  if (/^[A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?(?:[.][A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?)+$/u.test(name)) return '';
+  // ⭐ R63 真机（7 行脏文案）：控件 placeholder 常带输入格式示例
+  //   （yyyy-MM-dd / dd/MM/yyyy / HH:mm:ss /「请选择时间,格式：yyyy-MM-dd HH:mm:ss」）。
+  //   真实字段名不会携带 ASCII 日期/时间格式模式串 ⇒ 整条判为「输入提示」而非实体名。
+  //   结构判据：≥2 组「1~4 个重复的格式字母」被 ASCII 分隔符连接。
+  //   零系统名 / 零中文控件词表 / 对任何语言 UI 成立（HARD RULE #0）。
+  //   ⚠ 整条丢弃而不是截断：截断后剩下的「请选择时间」仍是 placeholder，写进用例照样失真。
+  if (/(?:[yMdHmsYMD]{1,4}[-/:.\s]){1,}[yMdHmsYMD]{1,4}/u.test(name)) return '';
+  return name;
+}
+
+/**
+ * 名字是否是**可读实体名**（归一后非空）。
+ *
+ * ⭐ R65：字段级覆盖键的派生必须只认可读实体名。真库 `OA_WDBG_BZJSQ_02` 等 3 个点
+ *   唯一 required 字段的名字是纯标记「必填」⇒ 旧实现派生出 `create.required.必填`，
+ *   族内没有可用实体名 ⇒ 渲染成「保持页面带必填约束的字段为空」这种泛化占位文案。
+ *   ⇒ 生成侧与覆盖清单侧**共用本判据**，在派生层就不产这类键（诚实降级，不臆造字段）。
+ *
+ * ⚠ 判据只依赖形态归一，零系统名 / 零页面名 / 零字段名清单（HARD RULE #0）。
+ */
+export function hasReadableEntityName(raw: string | undefined): boolean {
+  return normalizeDisplayEntityName(raw).length > 0;
+}
+
+/**
+ * **记录值列名**判据：真库 `OA_WDBG_YBRW_01.tables[2].columns` 实际是一条数据行
+ * （`1 / 童琳 / 2026-11-16 10:13:24 / 4小时21分29秒362毫秒`），
+ * 被 div 网格结构兜底当成表头 ⇒ 用例 expected 把整表数据当列名贴出来。
+ *
+ * ⚠ 只看**数字/日期/时长格式**与长度，零系统名、零中文列名清单（HARD RULE #0），
+ *   对任何语言的 UI 都成立。
+ */
+export function isRecordLikeColumnLabel(raw: string): boolean {
+  const text = normalizeDisplayWhitespace(String(raw ?? ''));
+  if (!text) return true;
+  if (text.length > 24) return true;
+  // 纯数字 / 占位符（1 / - / 2026-11-16 / 12:30）
+  if (/^[\d\s\-./:%]+$/u.test(text)) return true;
+  // 日期 / 时间戳 / 时长片段
+  if (/\d{4}[-/]\d{1,2}[-/]\d{1,2}/u.test(text)) return true;
+  if (/\d{1,2}:\d{2}(?::\d{2})?/u.test(text)) return true;
+  // 多段数字混合（4小时21分29秒362毫秒 / 单号-123-456）：标签名不含 ≥3 段数字
+  if ((text.match(/\d+/gu) ?? []).length >= 3) return true;
+  return false;
 }
 
 /**

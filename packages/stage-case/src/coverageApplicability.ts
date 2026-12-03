@@ -20,15 +20,17 @@
  *    本模块出现的字符串全部是**覆盖键词汇表常量**（覆盖协议的既有契约，与具体系统无关），
  *    以及**键的结构形态**（前缀 + 分隔符 + 任意后缀）。
  *
- * ## 为什么「权限」「流程」默认不适用
- * 公司金标准实测（887 条）：权限类分支 **0 条完全不覆盖**；流程类分支同样为 0。
- * ⇒ 新系统**不必生成**权限 / 流程场景（除甲方另有要求）。
- * ⚠ 与用户已拍板的决策 Q-D 一致（权限维度默认不适用）。
- * ⚠ `process` 维度保留**扩展点**（「多步流程可推导」），本批**不实现**，仅留接口位与注释。
+ * ## 「权限」「流程」的适用性（2026-11-27 更新）
+ * 公司金标准实测（887 条）中两类分支为 0，因此**缺省**仍不适用。
+ * 但真库证据里已有可审核的结构线索（选项组 + 表头列、跨表格共享列轴），
+ * ⇒ 有线索时按结构事实判适用，无线索时诚实 `not_applicable`。
+ * ⚠ 判据与生成侧共用 `flowPermissionEvidence.collectFlowPermissionClues`（零系统指纹）。
  *
  * @frozen 覆盖键词汇表常量与结构形态规则；新增维度需同步 contracts 的 CoverageCategory。
  */
 import type { ActionKind, CoverageCategory, FeatureEvidence, FeatureSource, PageState } from '@test-platform/contracts';
+import { hasReadableEntityName } from './companyStyle';
+import { collectFlowPermissionClues } from './flowPermissionEvidence';
 
 /** 覆盖维度（五类）。与 contracts 的 `CoverageCategory` 同名同义。 */
 export type CoverageDimension = CoverageCategory;
@@ -78,6 +80,19 @@ export interface StructuralEvidence {
   hasDialogContainer: boolean;
   /** 是否**进入过表单态**（create / update 状态可达 ⇒ 表单可被打开与放弃） */
   reachedFormState: boolean;
+  /**
+   * ⭐ R80：本功能点**自己的 create/update 动作入口**是否被真实观察到、
+   * 且探索器**已明确落账「该动作状态没采到」**。
+   *
+   * 与 `hasWritableAction` 的区别：后者要求 `observed=true`（二次探索成功点到），
+   * 而动作入口本身在**首次探索**就已写进功能点表（「测试点(按钮名)」列）。
+   * iframe 承载形态下二次探索只读点击可能被拒 ⇒ `observed=false` 但入口仍是真实结构事实。
+   *
+   * ⛔ 必须同时有「采集缺口」：`uncovered` 里明确记录 `write_required_state` /
+   *   `no_safe_sample`。否则就是**二次探索正常完成但没进表单态**，此时按 T6-02
+   *   冻结契约仍须诚实降级（不产出、不伪装）—— 防止「无条件派生放弃分支」。
+   */
+  hasOwnActionEntry: boolean;
 }
 
 /** 单个维度的适用性结论。 */
@@ -98,6 +113,8 @@ export type ApplicabilityBasis =
   | 'writable_action'
   | 'form_state'
   | 'dialog_container'
+  | 'observed_option_group'
+  | 'shared_column_axis'
   | 'gold_standard_zero'
   | 'none';
 
@@ -144,7 +161,31 @@ export function extractStructuralEvidence(evidence: FeatureEvidence | undefined)
   );
   const hasDialogContainer = (evidence?.containers ?? []).some((container) => container.kind === 'dialog');
   const reachedFormState = (evidence?.states ?? []).some((state) => state === 'create' || state === 'update');
-  return { fields, hasWritableAction, hasDialogContainer, reachedFormState };
+  // ⭐ R80：只认「本功能点证据包里**确认型/表单型**动作 + 带定位符」的入口，
+  //   且探索器已明确记录该动作状态未采到（缺口落账）。
+  //   ⭐ R83：delete / batch_delete 同为确认型动作 —— 真机 3 个删除点有真实行级入口
+  //   与 `write_required_state` 缺口，却因只读红线没点开确认弹窗而无 dialog 容器，
+  //   导致 `delete.confirm/cancel` 虽被派生却判 needs_review（派生与放行不同源）。
+  //   ⛔ 不读任何字段 / 容器 / 文案清单 ⇒ 隐藏弹窗字段不会借此串进别的功能点（R50 防线）。
+  const hasOwnEntry = (evidence?.actionEntries ?? []).some((entry) =>
+    (entry.actionKind === 'create' || entry.actionKind === 'update'
+      || entry.actionKind === 'delete' || entry.actionKind === 'batch_delete')
+    && !!(entry.selector || entry.ref),
+  );
+  const hasOwnActionEntry = hasOwnEntry && hasActionStateGap(evidence);
+  return { fields, hasWritableAction, hasDialogContainer, reachedFormState, hasOwnActionEntry };
+}
+
+/**
+ * 探索器是否**明确落账**「该动作的状态没采到」。
+ *
+ * 判据只读缺口种类（结构事实），⛔ 不读具体 reason 文案（那是系统指纹）。
+ * 与 T6-02 冻结契约的分界：缺口为空 ⇒ 采集正常完成，不额外推导放弃分支。
+ */
+function hasActionStateGap(evidence: FeatureEvidence | undefined): boolean {
+  return (evidence?.uncovered ?? []).some((item) =>
+    item.kind === 'write_required_state' || item.kind === 'no_safe_sample',
+  );
 }
 
 /**
@@ -199,11 +240,63 @@ export function hasFormAbandonPath(
   source: FeatureSource,
   evidence: FeatureEvidence | undefined,
 ): boolean {
-  // ⛔ 结构化设计来源（openapi / workflow）**没有 Web 表单** ⇒ 表单放弃分支不适用。
-  if (source === 'openapi' || source === 'workflow') return false;
+  // ⛔ 语义边界：本函数只表示**表单放弃**（新增/修改），删除类的「取消」是确认弹窗分支，
+  //    由 reviewScenarioKeys 的 delete.confirm/cancel 通道单独派生，不得混用。
   if (actionKind !== 'create' && actionKind !== 'update') return false;
-  const ownFormState: PageState = actionKind === 'create' ? 'create' : 'update';
-  return (evidence?.states ?? []).includes(ownFormState);
+  return hasActionEntryPath(actionKind, source, evidence);
+}
+
+/**
+ * ⭐ R80（2026-11-24 用户真机截图「无反向用例，测试场景不全」）：**动作入口已观察**
+ * 等价于「表单可进入」这一结构前提的通用判据。
+ *
+ * ## 为什么必须补这条通道（真库事实）
+ * `batch_e995e223… / OA_WDBG_FKSQ_03`：`states=['base']`、`actionEntries[0]`
+ * `observed=false`，`uncovered` 记录「只读点击要求 selector 精确匹配一个当前 DOM 节点」。
+ * 该页面是「应用壳 + 多个同源 iframe」形态，二次探索没点到行内「编辑」按钮，
+ * ⇒ 表单态没被采到 ⇒ 旧判据（只认 `states`）让 `update.cancel` **永不派生**
+ * ⇒ 编辑点一条反向用例都没有，而功能点表里「编辑」这个入口是首次探索真实观察到的。
+ *
+ * ## 判据（行为 > 结构，零系统指纹）
+ * ① 来源不是纯结构化设计（openapi / workflow 无 Web 表单）；
+ * ② 动作类别是 create / update（只有表单类动作才有「放弃录入」）；
+ * ③ 满足任一：**该类别自己的表单态已到达**，或 **本功能点证据包里存在该类别
+ *    且带定位符的动作入口，同时探索器已明确落账该动作状态未采到**
+ *    （入口是首次探索写进功能点表的真实结构事实；缺口证明本次采样受阻而非「不适用」）。
+ *
+ * ## 诚实性边界（⛔ 不得越界）
+ * · 「采集缺口」这一条**不可省**：否则等于无条件派生放弃分支，会打破 T6-02
+ *   「表单态未到达 ⇒ 不产出、不伪装」的冻结契约，重演「假完整用例」。
+ * · 断言的是**结果**「不提交地离开表单后回到列表且数据未变」，不点名任何控件
+ *   （取消 / 关闭 / ✕ / ESC 在不同系统上形态各异）⇒ 不臆造控件名。
+ * · 派生级别是 `derived`（结构推导），**绝不**标成 `observed`（实测）。
+ * · ⛔ **不派生任何字段级场景**：真库该点 fields 是隐藏弹窗的脏 DOM 名，
+ *   R50 已证明按字段派生会造成跨功能点字段泄漏。必填 / 格式 / 边界仍等采集侧真实证据。
+ */
+export function hasActionEntryPath(
+  actionKind: ActionKind,
+  source: FeatureSource,
+  evidence: FeatureEvidence | undefined,
+): boolean {
+  if (source === 'openapi' || source === 'workflow') return false;
+  const isFormAction = actionKind === 'create' || actionKind === 'update';
+  // ⭐ R83（2026-11-24）：删除/批量删除也是**确认型动作**，其「确认 / 取消」分支与表单
+  //    放弃分支同源：入口已观察 + 只读红线导致的表单/弹窗态采集缺口明确落账。
+  //    真机 3 个 delete 点（`OA_WDBG_FKSQ_04` / `OA_GSGL_GSTB_06` / `OA_JKGL_GHJK_04`）
+  //    都有真实 `delete.entry`（表格行级入口）与 `write_required_state` 缺口，
+  //    却因「无 dialog 容器」被判零反向 ⇒ coveragePlanner 判 exception 适用、
+  //    reviewScenarioKeys 却产不出覆盖点 ⇒ needs_review（判定与派生不同源）。
+  const isConfirmAction = actionKind === 'delete' || actionKind === 'batch_delete';
+  if (!isFormAction && !isConfirmAction) return false;
+  if (isFormAction) {
+    const ownFormState: PageState = actionKind === 'create' ? 'create' : 'update';
+    if ((evidence?.states ?? []).includes(ownFormState)) return true;
+  }
+  // 表单类与确认类共用：**入口已观察 + 采集缺口明确落账**（R80 既有判据，零系统指纹）。
+  if (!hasActionStateGap(evidence)) return false;
+  return (evidence?.actionEntries ?? []).some((entry) =>
+    entry.actionKind === actionKind && !!(entry.selector || entry.ref),
+  );
 }
 
 /**
@@ -214,17 +307,37 @@ export function hasFormAbandonPath(
  * - `boundary`：**有字段级约束证据**时适用（`minLength` / `maxLength` / `minimum` / `maximum` /
  *   `pattern` / `options` 之一存在）—— 没有约束就没有边界可测。
  * - `exception`：**有必填字段**或**有可写动作 / 已达表单态**时适用（必填校验与放弃路径成立）。
- * - `process`：**默认不适用**（金标准 0 覆盖）。保留「多步流程可推导」的扩展点，本批未实现。
- * - `permission`：**默认不适用**（金标准 0/887 完全不覆盖 ⇒ 新系统不必生成权限场景）。
+ * - `process`：有「选项组 + 表头列 + 兄弟列」结构时适用；否则默认不适用。
+ * - `permission`：有跨表格共享列轴（角色维度线索）时适用；否则默认不适用。
  *
  * @param evidence 功能点证据
  */
 export function judgeCoverageApplicability(evidence: FeatureEvidence | undefined): CoverageApplicability {
   const structure = extractStructuralEvidence(evidence);
+  // ⭐ 2026-11-27：流程 / 权限不再恒判不适用。
+  //   判据来自 collectFlowPermissionClues 的结构事实（与生成侧同一真源）：
+  //   · 选项组字段与可信表头精确匹配 + 兄弟列共享词根 ⇒ 流程维度可审核；
+  //   · 不同表格的列共享跨位置词根 ⇒ 角色维度可审核（推导，非实测拒绝）。
+  //   ⛔ 没有这些结构事实时仍诚实返回 not_applicable，不伪造流程 / 权限场景。
+  const clues = collectFlowPermissionClues(evidence);
+  const optionGroup = clues.optionGroups[0];
+  const roleAxis = clues.roleAxes[0];
+  // ⭐ R70（真库 batch_99efab4a… 取证）：**依据判据必须与生成侧同源**。
+  //   真库 20 个点的 `required` 字段名是脏 DOM 文本 `"必填"`（纯标记、无可读实体名）。
+  //   `planCoverage` / `actionScenarioEngine` 已用 `hasReadableEntityName` 过滤，
+  //   本函数此前只按 `field.required === true` 计数 ⇒ 写出「存在必填字段（1 个）
+  //   ⇒ 必填校验分支成立」，却没有任何覆盖点产出 ⇒ 20 条自相矛盾的 needs_review。
+  //   ⇒ 依据侧同源过滤：placeholder 不再被当成真实必填字段。
+  //   ⚠ 只改**适用性依据**，不动 extractStructuralEvidence 的字段集合
+  //     （`supportsDerivedOutcome` 的 named_field 支撑保持不变）⇒ 产物 Step 数逐字不变。
+  //   ⚠ 判据复用通用结构谓词，零系统名 / 零中文控件词表（HARD RULE #0）。
   const constrained = structure.fields.filter(
-    (field) => field.hasPattern || field.hasLength || field.hasRange || field.hasEnum,
+    (field) => (field.hasPattern || field.hasLength || field.hasRange || field.hasEnum)
+      && hasReadableEntityName(field.name),
   );
-  const required = structure.fields.filter((field) => field.required);
+  const required = structure.fields.filter(
+    (field) => field.required && hasReadableEntityName(field.name),
+  );
 
   const exceptionBasis: ApplicabilityBasis = required.length > 0
     ? 'required_field'
@@ -232,7 +345,11 @@ export function judgeCoverageApplicability(evidence: FeatureEvidence | undefined
       ? 'writable_action'
       : structure.reachedFormState
         ? 'form_state'
-        : 'none';
+        // ⭐ R80：动作入口已观察但表单态未采到 ⇒ 仍属「表单态可达」依据，
+        //   只是依据来自首次探索的入口事实，而非二次探索的状态采样。
+        : structure.hasOwnActionEntry
+          ? 'form_state'
+          : 'none';
 
   return {
     normal: {
@@ -248,23 +365,29 @@ export function judgeCoverageApplicability(evidence: FeatureEvidence | undefined
         : '未采集到字段级约束证据 ⇒ 边界维度不适用（不臆造边界值）',
     },
     exception: {
-      applicable: required.length > 0 || structure.hasWritableAction || structure.reachedFormState,
+      applicable: required.length > 0 || structure.hasWritableAction || structure.reachedFormState || structure.hasOwnActionEntry,
       basis: exceptionBasis,
       reason: required.length > 0
         ? `存在必填字段（${required.length} 个）⇒ 必填校验分支成立`
-        : structure.hasWritableAction || structure.reachedFormState
-          ? '存在可写动作入口 / 已达表单态 ⇒ 放弃与校验分支成立'
-          : '既无必填字段也无可写动作 ⇒ 异常维度不适用',
+        : structure.hasOwnActionEntry && !structure.reachedFormState && !structure.hasWritableAction
+          ? '已观察本功能点动作入口但二次探索未采到表单态 ⇒ 放弃分支由结构推导成立（字段级校验仍待真实证据）'
+          : structure.hasWritableAction || structure.reachedFormState
+            ? '存在可写动作入口 / 已达表单态 ⇒ 放弃与校验分支成立'
+            : '既无必填字段也无可写动作 ⇒ 异常维度不适用',
     },
     process: {
-      applicable: false,
-      basis: 'gold_standard_zero',
-      reason: '公司金标准实测流程类分支 0 覆盖 ⇒ 默认不适用（保留多步流程推导扩展点，本批未实现）',
+      applicable: !!optionGroup,
+      basis: optionGroup ? 'observed_option_group' : 'gold_standard_zero',
+      reason: optionGroup
+        ? `已观测选项组【${optionGroup.fieldName}】与表头列精确匹配，并存在共享词根的兄弟列（${optionGroup.relatedColumns.join('、')}）⇒ 流程维度有可审核依据`
+        : '公司金标准实测流程类分支 0 覆盖，且未观测到「选项组 + 表头列 + 兄弟列」结构 ⇒ 流程维度不适用（不臆造流程）',
     },
     permission: {
-      applicable: false,
-      basis: 'gold_standard_zero',
-      reason: '公司金标准实测权限类分支 0/887 完全不覆盖 ⇒ 默认不生成权限场景（决策 Q-D）',
+      applicable: !!roleAxis,
+      basis: roleAxis ? 'shared_column_axis' : 'gold_standard_zero',
+      reason: roleAxis
+        ? `同一证据包的不同表格出现共享词根的列【${roleAxis.token}】：${roleAxis.columns.join('、')} ⇒ 角色维度有可审核依据（由列结构推导，未观测实际拒绝）`
+        : '公司金标准实测权限类分支 0/887 完全不覆盖，且未观测到跨表格共享列轴 ⇒ 权限维度不适用（不臆造角色）',
     },
   };
 }
@@ -404,7 +527,8 @@ const COVERAGE_KEY_RULES: readonly CoverageKeyRule[] = [
     support: 'none',
   },
 
-  // ── 权限类（默认不适用；语义上属反向分支）────────────────────────────
+  // ── 权限类（语义上属反向分支；web 证据派生角色维度也落这里）──────────
+  { pattern: /^permission\./, dimension: 'permission', nature: 'fact', polarity: 'forward', support: 'none' },
   { pattern: /\.permission$/, dimension: 'permission', nature: 'outcome', polarity: 'reverse', support: 'none' },
   {
     pattern: /^(auth|permission)\.(allow|deny)$/,
@@ -516,7 +640,13 @@ const COVERAGE_KEY_RULES: readonly CoverageKeyRule[] = [
     polarity: 'forward',
     support: 'named_field',
   },
+  // ⭐ R46：枚举字段族是「正向功能事实」，不得被下面的 /.enum/ 规则算进 boundary 维度
+  //   （否则正向用例会虚增反向占比，违背 FR-10 r6「占比是结果指标，不是生成配额」）。
+  { pattern: /^form\.enum$/, dimension: 'normal', nature: 'fact', polarity: 'forward', support: 'none' },
   { pattern: /\.enum(\.|$)/, dimension: 'boundary', nature: 'fact', polarity: 'forward', support: 'none' },
+  // ⭐ R64：只读族键与逐字段只读键必须落在**同一维度**（boundary）——
+  //   否则族归一后该关注点会跨维度漂移，五类覆盖决策与统计口径失真。
+  { pattern: /^form\.readonly$/, dimension: 'boundary', nature: 'fact', polarity: 'forward', support: 'none' },
   { pattern: /\.readonly(\.|$)/, dimension: 'boundary', nature: 'fact', polarity: 'forward', support: 'none' },
   { pattern: /^query\.clear$/, dimension: 'boundary', nature: 'fact', polarity: 'forward', support: 'none' },
   {
@@ -626,12 +756,20 @@ export function supportsDerivedOutcome(coverageKey: string, structure: Structura
     case 'range_constraint':
       return scoped.some((field) => field.hasRange);
     case 'dialog_container':
-      return structure.hasDialogContainer;
+      // ⭐ R83：与 `reviewScenarioKeys` 的 delete.confirm/cancel 派生**同源**。
+      //   确认弹窗是删除类动作的结构前提；只读探索不点开弹窗（AC-12 红线）时，
+      //   「入口已观察 + 采集缺口落账」同样是「确认/取消分支可达」的结构证据 ⇒ 以 derived 放行。
+      //   ⛔ 仍不是 observed，也不臆造字段值。
+      return structure.hasDialogContainer || structure.hasOwnActionEntry;
     case 'form_state':
-      // ⚠ 批6（T6-01）：生产侧（`reviewScenarioKeys` → `hasFormAbandonPath`）的门槛
-      //   是本判据的**更严格**子集（要求「该动作类别自己的表单态被到达过」），
-      //   故 **推导 ⇒ 支撑** 恒成立 ⇒ 不会出现「键被产出却判为 needs_review」的孤儿键。
-      return structure.reachedFormState || structure.hasWritableAction;
+      // ⭐ R80：与生产侧 `reviewScenarioKeys` → `hasFormAbandonPath` **同口径**。
+      //   旧实现只认 `reachedFormState || hasWritableAction`（后者还要求 observed=true），
+      //   而 iframe 承载形态下动作入口真实存在但二次探索没点到 ⇒ 键会被派生却判为
+      //   needs_review ⇒ 出现「键存在但无用例」的孤儿键，反向场景恒为 0。
+      //   ⚠ 只放开「不引用字段」的放弃分支，字段级场景仍由各自约束属性独立判定。
+      return structure.reachedFormState
+        || structure.hasWritableAction
+        || structure.hasOwnActionEntry;
     case 'named_field':
       return structure.fields.length > 0;
     default:

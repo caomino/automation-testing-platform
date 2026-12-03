@@ -40,6 +40,13 @@ function findChromiumExecutable() {
 const exe = findChromiumExecutable()
 if (exe) args.push('--executable-path', exe)
 
+// ⭐ R46：侧车此前**没有传任何视口参数** ⇒ Playwright 默认窄视口下门户表单双列布局
+//   被挤成左侧一列、右侧大片空白（真机「新增项目信息」弹窗），宽表格最右侧按钮也会
+//   横向出界被判「不可见」⇒ 功能点漏采。判据是通用的「宽页面需要宽视口」，零系统名。
+//   可用 MCP_VIEWPORT_SIZE 覆盖；设为 '0' 关闭（交回 --start-maximized 语义）。
+const viewportSize = process.env.MCP_VIEWPORT_SIZE ?? '1600x900'
+if (viewportSize !== '0') args.push('--viewport-size', viewportSize)
+
 // ⛔ `--shared-browser-context`：所有连到本侧车的 HTTP 客户端**复用同一个浏览器上下文**。
 //
 //   根因（2026-10-28 真机取证，playwright-mcp README 明写）：

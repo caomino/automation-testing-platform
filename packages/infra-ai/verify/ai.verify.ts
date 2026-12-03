@@ -454,3 +454,33 @@ describe('infra-ai provider management', () => {
     expect(listProviders()).toHaveLength(1);
   });
 });
+
+/**
+ * R71 真机取证（AI ON 批次 batch_fb8683a3-e28b-4781-89cb-3a116460c4a5）：
+ * 3 个功能点 ai_failed 的原因显示为 `AI request failed (402): [object Object]`，
+ * 真实错误体（余额不足 / 限流 / 鉴权）被模板字符串吞掉 ⇒ 无法归因。
+ * ⚠ 只锁**可观测性**：错误体必须可读、不得改变失败状态本身。
+ */
+describe('infra-ai — 非 2xx 错误体可读（R71）', () => {
+  it('402 的 JSON 错误体必须出现在抛出的错误信息里，不得是 [object Object]', async () => {
+    mockFetch({
+      ok: false,
+      status: 402,
+      json: async () => ({ base_resp: { status_code: 2049, status_msg: 'insufficient balance' } }),
+    });
+    const client = createAIClient(config);
+    await expect(client.complete({ prompt: 'Hi' })).rejects.toThrow(
+      /402.*insufficient balance/,
+    );
+  });
+
+  it('⛔ 仍必须抛错（不得因改善可观测性而放行失败调用）', async () => {
+    mockFetch({
+      ok: false,
+      status: 402,
+      json: async () => ({ error: 'quota exhausted' }),
+    });
+    const client = createAIClient(config);
+    await expect(client.complete({ prompt: 'Hi' })).rejects.toThrow(/402/);
+  });
+});

@@ -17,7 +17,8 @@ import type { ActionKind, CoverageManifest, FeatureEvidence } from '@test-platfo
 import type { CoverageCategory, CoverageDecision } from '@test-platform/contracts';
 import { foldCoverageKeys } from './coverageKeyFamily';
 import { observedListCoverageKeys } from './actionScenarioEngine';
-import { classifyCoverageDimension } from './coverageApplicability';
+import { classifyCoverageDimension, judgeCoverageApplicability } from './coverageApplicability';
+import { hasReadableEntityName } from './companyStyle';
 
 /**
  * 将细粒度 coverageKey 归类到五类之一。
@@ -53,7 +54,10 @@ export function planCoverage(
   // ⚠ 无名字段不参与覆盖键生成（2026-10-26）：name 为空的控件会拼出 `query.field.` /
   //   `create.required.` 这类空后缀键，污染覆盖结论与用例文案（「在 [] 输入…」）。
   //   字段名是覆盖键的身份部分，无名即无法定位 → 跳过。
-  const namedFields = (evidence?.fields ?? []).filter((field) => field.name && field.name.trim().length > 0);
+  // ⭐ R65：归一后不可读的名字（纯「必填」标记 / DOM 路径 / placeholder 格式串）同样跳过。
+  //   判据与生成侧 fieldKeys 共用 companyStyle.hasReadableEntityName ⇒ 清单与产物同源，
+  //   不出现「清单要求 required 场景但产物诚实降级」的口径漂移。
+  const namedFields = (evidence?.fields ?? []).filter((field) => hasReadableEntityName(field.name));
   const dynamicKeys = evidence ? [
     ...evidence.coverageKeys,
     ...evidence.actionEntries
@@ -91,11 +95,29 @@ export function planCoverage(
 
   const decisions = {} as Record<CoverageCategory, CoverageDecision>;
   const reasons: string[] = [];
+  // ⭐ R63（PRD §4.7 / FR-08 r3）：`not_applicable` 必须有「明确、可审核的依据」。
+  //   R62 真机批次 74/74 的 process / permission 全是 not_applicable，
+  //   但旧实现在这个分支直接 return ⇒ 产物 reasons 里一条说明都没有 ⇒ 结论不可审核。
+  //   依据来自本包已有的适用性判定（单一真源），不改决策值、不新增场景、不改用例。
+  const applicability = judgeCoverageApplicability(evidence);
 
   (['normal', 'boundary', 'exception', 'process', 'permission'] as CoverageCategory[]).forEach((category) => {
     const inCat = requiredKeys.filter((k) => classifyCoverageKey(k, actionKind) === category);
     if (inCat.length === 0) {
-      decisions[category] = 'not_applicable';
+      const basis = applicability[category];
+      // ⭐ R65（PRD §4.7）：`not_applicable` 的依据必须**证明不适用**。
+      //   R64 真机 31 条 reason 自相矛盾：「不适用（依据=required_field）：存在必填字段
+      //   ⇒ 必填校验分支成立」「不适用（依据=always）：任何功能点都适用」。
+      //   ⇒ 结构判据说「适用」却没有覆盖点 ⇒ 诚实判 `needs_review`（业务适用但证据不足），
+      //     把采集侧缺口显式落账；只有结构判据也判「不适用」时才写 `not_applicable`。
+      //   ⚠ 不改 status 语义：五类覆盖结论只是审计维度，status 仍由证据门决定。
+      if (basis.applicable) {
+        decisions[category] = 'needs_review';
+        reasons.push(`[${category}] 业务适用但该维度未产出覆盖点（依据=${basis.basis}）：${basis.reason}`);
+      } else {
+        decisions[category] = 'not_applicable';
+        reasons.push(`[${category}] 不适用（依据=${basis.basis}）：${basis.reason}`);
+      }
       return;
     }
     // 「已覆盖」= 该维度存在**对应用例**（实测支撑 或 结构推导）；

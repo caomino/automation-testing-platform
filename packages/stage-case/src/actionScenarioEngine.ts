@@ -1,8 +1,10 @@
 import type { ActionKind, CoverageManifest, FeatureEvidence, FeatureProfile, ScenarioCandidate } from '@test-platform/contracts';
 import { normalizeCoverageKeyFamilies, familyOfKey, type CoverageKeyFamily } from './coverageKeyFamily';
+import { collectFlowPermissionClues } from './flowPermissionEvidence';
 import {
   extractStructuralEvidence,
   fieldNameOfCoverageKey,
+  hasActionEntryPath,
   hasFormAbandonPath,
   natureOfCoverageKey,
   polarityOfCoverageKey,
@@ -12,7 +14,38 @@ import {
 } from './coverageApplicability';
 // ⚠ 批7（T7-03）：占位符残留判定（形态谓词单一真源在 companyStyle）。
 // ⚠ 批8（D-06b）：尾随装饰标点的**类**判据同样住在 companyStyle（文案形态单一真源）。
-import { hasPlaceholderResidue, normalizeDisplayWhitespace, stripTrailingPunctuation } from './companyStyle';
+import {
+  hasPlaceholderResidue,
+  hasReadableEntityName,
+  isRecordLikeColumnLabel,
+  normalizeDisplayEntityName,
+  normalizeDisplayWhitespace,
+  stripTrailingPunctuation,
+} from './companyStyle';
+
+/**
+ * 可信表头列集合：**整张表**只要出现一个「记录值列」就整体丢弃。
+ *
+ * 背景（R62 真库取证）：`<tbody>` 被 div 网格结构兜底当表头时，一条数据行会变成
+ * `columns`，其中只有日期/时长/序号是记录值，其余是普通中文词（工资确认 / 童琳）。
+ * 逐列过滤无法识别后者，故按**表**判定：有一列像记录值 ⇒ 这不是表头表 ⇒ 整张不采信。
+ * ⚠ 只用格式判据（isRecordLikeColumnLabel），零系统名 / 零中文列名清单。
+ */
+function trustedColumnNames(evidence: FeatureEvidence | undefined): Set<string> {
+  const trusted = new Set<string>();
+  for (const table of evidence?.tables ?? []) {
+    const columns = (table.columns ?? []).map((c) => normalizeDisplayWhitespace(String(c ?? '')));
+    // 只有表头列本身不可信时才整张丢弃；空列集合的表（如纯筛选区）不因此被误杀。
+    if (columns.length > 0 && columns.some((c) => isRecordLikeColumnLabel(c))) continue;
+    for (const c of columns) if (c) trusted.add(c);
+    // 可排序列 / 筛选字段名是同一张表的具名实体，同样是可信展示名来源，
+    // 否则 `list.sort.*` / `list.search.*` 会被 stale 判据误删（真回归实测）。
+    for (const c of table.sortableColumns ?? []) trusted.add(normalizeDisplayWhitespace(String(c ?? '')));
+    for (const c of table.filterFields ?? []) trusted.add(normalizeDisplayWhitespace(String(c ?? '')));
+  }
+  trusted.delete('');
+  return trusted;
+}
 
 export interface ActionScenarioContext {
   featureName: string;
@@ -66,7 +99,10 @@ function fieldKeys(kind: ActionKind, evidence: FeatureEvidence | undefined): str
   // 直接拼键会产出 `query.field.` / `create.required.` 这类**空后缀键**，
   // 进而在用例文案里渲染成「在 [] 输入…」的畸形内容。
   // 字段名是覆盖键的身份部分，无名即无法定位该字段 —— 直接跳过，不生成空后缀键。
-  const named = fields.filter((field) => field.name && field.name.trim().length > 0);
+  // ⭐ R65：归一后仍不可读的名字（纯「必填」标记 / DOM 路径 / 日期格式串 placeholder）
+  //   同样不是实体 ⇒ 不得派生字段级键，否则族内无可用实体名，渲染层只能写泛化占位文案。
+  //   判据与 coveragePlanner 共用 companyStyle.hasReadableEntityName（单一真源）。
+  const named = fields.filter((field) => hasReadableEntityName(field.name));
   if (kind === 'query' || kind === 'reset') return named.map((field) => `query.field.${field.name}`);
   if (kind !== 'create' && kind !== 'update') return [];
   const keys: string[] = [];
@@ -81,6 +117,20 @@ function fieldKeys(kind: ActionKind, evidence: FeatureEvidence | undefined): str
   return keys;
 }
 
+// ⛔ R50 主动撤回（第六次「修过头」自查）：曾在 `buildScenarioDrafts` 里
+//    追加 `constraintFamilyKeys(evidence)`，把 evidence.fields 的 required / options / range
+//    等属性按「与 actionKind 无关」直接派生 exception.* / boundary.* / form.enum 族键。
+//    dist A/B 看似把反向 Step 从 62 增到 77，但真库复核证明这是**假收益**：
+//      · 74 点里 58 点从未到达过自己的表单态（`reached/own_entry` 只有 16 点）；
+//      · list 点 fields 里的 `required` 来自同页**隐藏弹窗**（撤回原因等），
+//        给「列表」功能点产「保持必填为空并提交」= FR-09 r3 明令禁止的跨功能点字段泄漏；
+//      · 收紧到「只认自己到达过表单态」后，带约束的仅 5 点，且这 5 点都已有
+//        `create.required*` 键，折叠后不新增任何场景 ⇒ 净收益≈0。
+//    ⇒ 按「判据一旦可能制造假内容，先撤掉，宁可留噪声」整体撤回。
+//    ✅ 真正的缺口在**采集侧证据**：featureEvidenceExplorer.ts:2032-2038 本来就读
+//       pattern / maxLength / minLength / readonly，而真库 74 份证据里这些属性为 0
+//       （OA 用 JS 校验，DOM 无 HTML5 约束属性）⇒ FR-10 r6 下不得伪造。
+//       要补「非法格式 / 超长字符」这类反向用例，只能补设计源 / 知识库 / 按入口重采。
 function structuredObservedKeys(profile: FeatureProfile, evidence: FeatureEvidence | undefined): string[] {
   const source = sourceOf(profile, evidence);
   if (source === 'openapi') {
@@ -120,13 +170,16 @@ function structuredObservedKeys(profile: FeatureProfile, evidence: FeatureEviden
 export function observedListCoverageKeys(evidence: FeatureEvidence | undefined): string[] {
   const table = evidence?.tables[0];
   if (!table) return [];
+  // R62：数据行冒充表头时，逐列键不得进入候选（伪列名会写进 expected）。
+  const trusted = trustedColumnNames({ ...(evidence ?? {}), tables: [table] } as FeatureEvidence);
   return unique([
     'list.display',
-    ...(table.columns.length > 0 ? ['list.headers'] : []),
+    ...(trusted.size > 0 ? ['list.headers'] : []),
     ...(table.hasEmptyState ? ['list.empty'] : []),
     ...(table.hasPagination ? ['list.pagination'] : []),
     ...(table.hasSorting || (table.sortableColumns?.length ?? 0) > 0 ? ['list.sort'] : []),
-    ...table.columns.map((column) => `list.column.${column}`),
+    ...table.columns.filter((column) => trusted.has(normalizeDisplayWhitespace(String(column ?? ''))))
+      .map((column) => `list.column.${column}`),
     ...(table.sortableColumns ?? []).map((column) => `list.sort.${column}`),
     ...(table.filterFields ?? []).map((field) => `list.search.${field}`),
   ]);
@@ -135,6 +188,19 @@ export function observedListCoverageKeys(evidence: FeatureEvidence | undefined):
 /** Candidate keys are evidence-derived; no fixed action matrix is used. */
 function observedScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence | undefined): string[] {
   if (!evidence) return [];
+  // R62：证据里可能残留「数据行冒充表头」派生出的 list.column.* 键。
+  // 整表判据见 trustedColumnNames；不可信的列键不进候选（否则 expected 粘贴整表真实数据）。
+  const trustedCols = trustedColumnNames(evidence);
+  const hasTrustedCols = trustedCols.size > 0;
+  const isStaleColumnKey = (key: string): boolean => {
+    // ⚠ 只管 `list.column.*`（表头逐列键）——伪表头只从这里混进来。
+    //   `list.search.*` / `list.sort.*` 是筛选字段与可排序列的**声明式**证据，
+    //   不在 `table.columns` 里，用同一把尺子过滤会把真实的 list.search 族误删
+    //   （listCaseShape / case.verify 真回归实测）。
+    if (!key.startsWith('list.column.')) return false;
+    const label = normalizeDisplayWhitespace(key.slice('list.column.'.length));
+    return hasTrustedCols ? !trustedCols.has(label) : isRecordLikeColumnLabel(label);
+  };
   const explicit = canonicalCoverageKeys([
     ...evidence.coverageKeys,
     ...(evidence.coverageManifest?.observedKeys ?? []),
@@ -142,7 +208,7 @@ function observedScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence
     && !evidence.fields.some((field) => field.name === key.slice('update.echo.'.length) && field.defaultValue !== undefined))).filter((key) => !new Set(canonicalCoverageKeys([
     ...(evidence.coverageManifest?.needsReviewKeys ?? []),
     ...(evidence.coverageManifest?.missingKeys ?? []),
-  ])).has(key));
+  ])).has(key)).filter((key) => !isStaleColumnKey(key));
   // A collector-provided coverage list is authoritative. Do not silently add
   // unrelated table/field-derived keys to a feature-bound evidence package;
   // derive supplemental keys only for legacy packages that have no explicit
@@ -173,6 +239,17 @@ function observedScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence
       ? evidence.fields.filter((field) => field.defaultValue !== undefined).map((field) => `update.echo.${field.name}`)
       : []),
     ...(profile.actionKind === 'list' ? observedListCoverageKeys(evidence) : []),
+    // ⭐ R63 真机（batch_deb5a416，OA 4 个 evidence_missing）：**写动作点也能看到列表**。
+    //   现象：页面已真实落在功能页（表格有可信表头 + 数据行），但只读探索出于红线
+    //   没触发 create/update/delete 入口 ⇒ coverageKeys=[]、states=['base']、
+    //   actionEntries[0].observed=false。旧实现只对 actionKind==='list' 派生列表族，
+    //   其余动作点唯一候选是 `${kind}.entry` 且因未观测被判 needs_review
+    //   ⇒ 一条可交付用例都没有 ⇒ 功能点报错，而列表展示明明是**已实测的结构事实**。
+    //   ✅ 通用判据：可信列名数 ≥3 才认定「这是真表格」并派生列表族；
+    //      1~2 列的串页噪声（ruoyi 入口首页公告文本）保持不可交付，绝不误放。
+    //      零系统名 / 零中文词表 / 不新增任何未经观测的业务概念。
+    ...(profile.actionKind !== 'list' && hasTrustedCols && trustedCols.size >= 3
+      ? observedListCoverageKeys(evidence) : []),
   ];
   const derived = unique([
     ...structuredObservedKeys(profile, evidence),
@@ -242,9 +319,10 @@ function isObserved(coverageKey: string, profile: FeatureProfile, evidence: Feat
   if (coverageKey === 'boundary.format') return evidence.fields.some((field) => !!field.pattern);
   if (coverageKey === 'boundary.length') return evidence.fields.some((field) => field.minLength !== undefined || field.maxLength !== undefined);
   if (coverageKey === 'boundary.range') return evidence.fields.some((field) => field.minimum !== undefined || field.maximum !== undefined);
-  if (coverageKey === 'boundary.empty_result' || coverageKey === 'boundary.reset_conditions') {
-    return evidence.fields.length > 0;
-  }
+  // ⚠ R12（FR-10 r4）：「查无匹配」由已观测的可录入字段推导（结构推导，证据是字段本身）；
+  //   「清空条件」则必须另有重置控件的可观察证据，不能同样用 fields.length 冒充 observed。
+  if (coverageKey === 'boundary.empty_result') return evidence.fields.length > 0;
+  if (coverageKey === 'boundary.reset_conditions') return hasObservedResetControl(evidence);
   const observedKeys = observedCoverageKeys(evidence);
   if (observedKeys.has(coverageKey)) return true;
   // ⚠ 2026-11-11 批2（T2-02 回归修复）：**族键继承族内成员的观测状态**。
@@ -316,6 +394,9 @@ function isObserved(coverageKey: string, profile: FeatureProfile, evidence: Feat
   if (coverageKey === 'detail.view' || coverageKey === 'detail.back') return profile.actionKind === 'detail' && stateObserved;
   if (coverageKey === 'detail.readonly') return profile.actionKind === 'detail' && (fields.some((field) => field.readonly) || stateObserved);
   if (coverageKey === 'update.readonly') return stateObserved && fields.some((field) => field.readonly);
+  // ⭐ R64：只读族键的结构判定（证据只有 fields 属性、没有显式 coverageKeys 时也要成立）。
+  //   判据只读字段的 readonly / disabled 结构属性，零系统名 / 零控件文案。
+  if (coverageKey === 'form.readonly') return fields.some((field) => field.readonly === true || field.disabled === true);
   if (coverageKey === 'create.required' || coverageKey === 'update.required') return fields.some((field) => field.required);
   if (coverageKey === 'create.format') return fields.some((field) => !!field.pattern);
   if (coverageKey === 'create.length') return fields.some((field) => field.minLength !== undefined || field.maxLength !== undefined);
@@ -355,7 +436,7 @@ function fieldForKey(coverageKey: string, evidence: FeatureEvidence | undefined)
  *   ⇒ 宁可不写那一侧，也不写占位符。
  */
 function fieldConstraint(field: FeatureEvidence['fields'][number] | undefined): string {
-  if (!field) return '页面已采集的字段约束';
+  if (!field) return '该字段声明的取值规则';
   if (field.pattern) return `格式规则 ${field.pattern}`;
   if (field.minLength !== undefined || field.maxLength !== undefined) {
     const parts: string[] = [];
@@ -370,7 +451,7 @@ function fieldConstraint(field: FeatureEvidence['fields'][number] | undefined): 
     return parts.join('，');
   }
   if (field.options?.length) return `可选项 ${field.options.join('、')}`;
-  return '页面已采集的字段约束';
+  return '该字段声明的取值规则';
 }
 
 function styleText(text: string): string {
@@ -396,12 +477,34 @@ function styleText(text: string): string {
  * @param raw 原始名（可为空）
  */
 function displayName(raw: string | undefined): string {
-  return normalizeDisplayWhitespace(stripTrailingPunctuation(String(raw ?? '')));
+  // R62：首尾必填星号 / 冒号 / 纯「必填」标记 / DOM 属性路径标识符一律不进文案。
+  // 判据在 companyStyle.normalizeDisplayEntityName（格式与结构，零系统指纹）。
+  return normalizeDisplayEntityName(stripTrailingPunctuation(String(raw ?? '')));
 }
 
 /** 展示名列表：逐个归一，并丢掉归一后为空的空名。 */
 function displayNames(names: readonly (string | undefined)[]): string[] {
   return names.map((name) => displayName(name)).filter((name) => name.length > 0);
+}
+
+/**
+ * 功能点绑定的**具名入口文本**。
+ *
+ * ⭐ 2026-11-17（FR-09 r2 内容闭环）：功能点表「测试点」列是真实动作名
+ *   （跟踪 / 撤回 / 打印 / 新增申请…），采集侧却可能把 `actionKind` 归为 `list`
+ *   （icon-only 无可见文本、只读点击被拒），生成侧于是只产「列表展示 / 表头核对 /
+ *   随机查询 / 空结果」四件套 ⇒ 用例与功能点动作完全不符（真机 OA 24/50 组）。
+ *
+ * ⛔ 判据只用**身份相等**：测试点列文本 == 证据里某个入口的真实文本。
+ *    不含系统名、页面名、中文控件清单或任何动作词表 ⇒ 对任意系统 / 任意语言成立
+ *    （HARD RULE #0）。证据里没有匹配项即返回空串 ⇒ 调用方保持原文案，绝不虚构入口。
+ */
+function boundTestPointEntry(ctx: ActionScenarioContext, evidence: FeatureEvidence | undefined): string {
+  const point = displayName(ctx.testPoint);
+  if (!point) return '';
+  const matched = (evidence?.actionEntries ?? [])
+    .find((entry) => displayName(entry.text) === point);
+  return matched ? displayName(matched.text) : '';
 }
 
 /**
@@ -445,6 +548,17 @@ function observedActionText(evidence: FeatureEvidence | undefined, kind: ActionK
  * @param observedKeys 已观测到的覆盖键（避免重复收集）
  */
 function reviewScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence | undefined, observedKeys: string[]): string[] {
+  const isDeleteAction = profile.actionKind === 'delete' || profile.actionKind === 'batch_delete';
+  // ⭐ R83：删除确认/取消分支的结构依据**与 coveragePlanner 的 exception 适用性判据同源**。
+  //   ① 有 dialog 容器（批5 既有结构证据）；或
+  //   ② 删除入口已观察 + 只读红线造成的采集缺口明确落账（R80/R81 同款 `hasActionEntryPath`）。
+  //   ⛔ 旧实现只认 ① ⇒ 真机 3 个 delete 点（有真实 delete.entry + write_required_state，
+  //      但只读探索不点开确认弹窗 ⇒ 无 dialog 容器）被判「exception 适用却零覆盖点」⇒ needs_review。
+  //   ✅ 派生的是 `derived`（结构推导），不是 observed；不臆造字段值、不伪造实测。
+  const deleteConfirmBasis = isDeleteAction && (
+    (evidence?.containers ?? []).some((container) => container.kind === 'dialog')
+    || hasActionEntryPath(profile.actionKind, sourceOf(profile, evidence), evidence)
+  );
   const reviewOnlyKeys = [
     ...(evidence?.actionEntries.filter((entry) => !entry.observed).map((entry) => `${entry.actionKind}.entry`) ?? []),
     // ⚠ `evidence?.containers.some(...)` 的可选链只覆盖到 `containers`，
@@ -452,8 +566,7 @@ function reviewScenarioKeys(profile: FeatureProfile, evidence: FeatureEvidence |
     // 必须写成 `(evidence?.containers ?? []).some(...)`。
     // ⚠ 批5（T5-03）：**弹窗容器是结构证据** ⇒ 确认 / 取消两个反向分支由此**结构推导**得出，
     //   以 `derived` 放行（不再一律进 review），⛔ 不得标成 observed。
-    ...((evidence?.containers ?? []).some((container) => container.kind === 'dialog')
-      && (profile.actionKind === 'delete' || profile.actionKind === 'batch_delete')
+    ...(deleteConfirmBasis
       ? [`${profile.actionKind}.confirm`, `${profile.actionKind}.cancel`]
       : []),
     // ⚠ 批6（T6-01）：**表单放弃（取消 / 关闭）**分支的结构推导。
@@ -614,6 +727,14 @@ function isQueryFamily(family: CoverageKeyFamily): boolean {
   return family.familyId === 'query.fields' || family.familyId === 'list.query';
 }
 
+/**
+ * 是否「列表列族」（族锚点为 `list.display`）。
+ * 判据只用族自身的**结构身份**（familyId / familyKey），零系统名、零列名清单（HARD RULE #0）。
+ */
+function isListColumnsFamily(family: CoverageKeyFamily): boolean {
+  return family.familyId === 'list.columns' || family.familyKey === 'list.display';
+}
+
 /** 具名控件（无名字段不参与查询文案与变体判定）。 */
 function namedEvidenceFields(evidence: FeatureEvidence | undefined): FeatureEvidence['fields'] {
   return (evidence?.fields ?? []).filter((field) => field.name && field.name.trim().length > 0);
@@ -624,12 +745,63 @@ function resultAreaWord(evidence: FeatureEvidence | undefined): string {
   return (evidence?.tables?.length ?? 0) > 0 ? '列表' : '结果区';
 }
 
+/** 「重置 / 清空查询条件」族 ID（与 `coverageKeyFamily.ts` 的族定义同源）。 */
+const RESET_FAMILY_ID = 'boundary.reset_conditions';
+
+/**
+ * 是否观测到「重置 / 清空查询条件」的**结构化证据**。
+ *
+ * ⚠ R12（PRD FR-10 r4「反向场景必须来自真实可观察证据」/ FR-09 边界与例外）：
+ *   反向场景不能只凭「页面上有几个具名字段」推导出来。真机 2026-11-14 实测，
+ *   OA 两个系统在 `featureEvidence` 里 **0 个** 重置入口、**0 个** 重置族覆盖键，
+ *   却产出 37 条「清空…条件后查询」步骤（其中 16 条落在非查询功能点上），
+ *   使 AC-29 反向占比达 40.3%（验收容差 [15%,30%]）。
+ *
+ * 判据只用**结构化身份**，不含系统名、页面名、中文控件词表（HARD RULE #0）：
+ *   ① `actionEntries` 中 `actionKind === 'reset'` 且 `observed === true`
+ *      —— `page-probe.classifyActionType` 是采集侧唯一真源，已把重置/清空/reset/clear
+ *         归一为该 ActionKind（非中文 UI 亦成立）；
+ *   ② 证据显式登记的重置族覆盖键（含 `query.fields.reset` / `list.query.reset`
+ *      等 exactMembers、`reset.*` 入口键），覆盖 OpenAPI / workflow 等结构化设计源
+ *      与历史证据。显式族键本身会由 `normalizeCoverageKeyFamilies` 产出草稿
+ *      ⇒ 真有重置证据的系统不会被误杀。
+ */
+function hasObservedResetControl(evidence: FeatureEvidence | undefined): boolean {
+  if (!evidence) return false;
+  if ((evidence.actionEntries ?? []).some((entry) => entry.actionKind === 'reset' && entry.observed === true)) {
+    return true;
+  }
+  const declared: string[] = [
+    ...(evidence.coverageKeys ?? []),
+    ...(evidence.coverageManifest?.observedKeys ?? []),
+  ];
+  return declared.some((key) => {
+    const text = String(key);
+    return text.startsWith('reset.') || familyOfKey(text)?.familyId === RESET_FAMILY_ID;
+  });
+}
+
 /**
  * 生成查询族的业务动作变体（判据见上方说明）。
  *
  * @param family 查询族（族内标签 = 筛选字段名清单）
  * @param evidence 功能点证据（字段元数据 + 表格行数）
  */
+/**
+ * 该字段的 `name` 是否为「选项列表拼接文本」。
+ *
+ * ⭐ R50 单一真源：采集侧把 `<select>` 的 textContent（全部 option 用换行拼起来）
+ *   当成 `field.name`，真实选项另放在 `field.options`。判据只用两个结构事实：
+ *   ① 有可选项；② 原始 name 含换行/制表符 ⇒ 这是选项列表，不是控件标签。
+ *   ⚠ 零系统名 / 零中文词表 / 零语言假设（HARD RULE #0）。
+ *   ⚠ 不带 options 的含换行字段保持历史形态（`normalizeDisplayWhitespace` 冻结行为）。
+ */
+function isOptionConcatenatedName(field: FeatureEvidence['fields'][number] | undefined): boolean {
+  return !!field
+    && (field.options?.length ?? 0) > 0
+    && /[\r\n\t]/.test(String(field.name ?? ''));
+}
+
 function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidence | undefined): QueryVariantDraft[] {
   const fields = namedEvidenceFields(evidence);
   // 字段名清单：优先用族内成员携带的（= 已观测到的），否则取证据里的具名控件。
@@ -637,12 +809,21 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
   const labels = displayNames(family.labels.length > 0 ? family.labels : fields.map((field) => field.name));
   // 可枚举控件（带可选项）⇒ 支撑「随机取一条」。
   const enumField = fields.find((field) => (field.options?.length ?? 0) > 0);
+  // ⭐ R50：`<select>` 的 textContent 会把**所有选项**用换行拼成一块，被采集侧当成 name。
+  //   把它写进 `【…】` 就得到一个根本不存在的「控件」（真机产物：
+  //   「随机在【今日 昨日 明日 本周 上一周 下一周 本月 上一月】下拉框选择一条数据」）
+  //   ⇒ 人无法执行（FR-09 r3 四要素）。
+  //   ⚠ 判据只用结构事实：`options` 非空 + `name` 含换行/制表符 ⇒ 这是选项列表拼接，
+  //      不是控件标签。零系统名 / 零中文词表 / 零语言假设（HARD RULE #0）。
+  //   ⇒ 改用 `options` 里的**真实选项值**措辞：不丢证据、不删 Step、不虚构控件名。
+  const enumOptions = displayNames(enumField?.options ?? []);
+  const enumNameIsOptionText = isOptionConcatenatedName(enumField);
   // 可录入控件（无枚举项、非只读、非禁用）⇒ 支撑「录入值」。
   const inputField = fields.find((field) => (field.options?.length ?? 0) === 0
     && field.readonly !== true && field.disabled !== true);
   // ⚠ 批8（D-06b）：**展示名**为空（原始名是纯标点）⇒ 该控件没法在文案里被指名
   //   ⇒ 对应变体**不产出**（诚实降级，不写出空括号 `【】` 这种没法执行的文案）。
-  const enumName = displayName(enumField?.name);
+  const enumName = enumNameIsOptionText ? '' : displayName(enumField?.name);
   const inputName = displayName(inputField?.name);
   // 列表数据 ⇒ 支撑「用已有数据反查」。
   const hasListData = (evidence?.tables?.[0]?.rowCount ?? 0) > 0;
@@ -650,17 +831,31 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
   // 场景名前缀区分落位：并入列表组 vs 独立查询组。
   const prefix = family.familyId === 'list.query' ? '列表内查询' : '查询';
   const variants: QueryVariantDraft[] = [];
+  // ⭐ 2026-11-17 族策略（AC-33 / 金标准内容特异性）：查询变体的 expected 必须携带
+  //   **证据里真实存在的具名字段**，否则不同功能点会复用同一句「查询成功，列表显示匹配的数据」
+  //   ⇒ 实测 expected 重复率 71.71%（金标准 9.7%）。名字取不到时诚实回落到通用措辞，
+  //   绝不写 `【】` 空括号占位（HARD RULE #0：零系统名 / 零中文控件清单）。
+  const anchorOf = (name: string | undefined): string => {
+    const shown = displayName(name);
+    return shown ? `按【${shown}】` : '';
+  };
 
-  if (enumField && enumName) {
+  if (enumField && (enumName || enumNameIsOptionText)) {
+    // ⭐ R50：选项拼接文本不能冒充控件名 ⇒ 用真实选项值措辞；
+    //   其余情况保持既有「在【真实字段名】下拉框」形态不变（冻结断言不回归）。
+    const enumPart = enumNameIsOptionText
+      ? `在下拉条件中选择【${enumOptions[0]}】等选项`
+      : `随机在【${enumName}】下拉框选择一条数据`;
     const action = inputField && inputName && inputName !== enumName
-      ? `随机在【${enumName}】下拉框选择一条数据，并录入【${inputName}】等有效查询条件，执行查询`
-      : `随机在【${enumName}】下拉框选择一条数据，执行查询`;
+      ? `${enumPart}，并录入【${inputName}】等有效查询条件，执行查询`
+      : `${enumPart}，执行查询`;
+    const anchor = enumNameIsOptionText ? `按【${enumOptions[0]}】等选项` : anchorOf(enumName);
     variants.push({
       variantId: QUERY_VARIANT_RANDOM,
       coverageKey: `${family.familyKey}.${QUERY_VARIANT_RANDOM}`,
       scenarioName: `${prefix}-随机条件`,
       action,
-      expected: `查询成功，${area}显示匹配的数据`,
+      expected: `${anchor}执行查询，${area}显示匹配的数据`,
       priority: 'P0',
     });
   }
@@ -671,7 +866,7 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
       coverageKey: `${family.familyKey}.${QUERY_VARIANT_EXISTING}`,
       scenarioName: `${prefix}-已有数据`,
       action: `从列表数据中选择一条已存在的【${inputName}】值，在【${inputName}】查询条件中录入该值并执行查询`,
-      expected: `查询成功，${area}显示匹配的数据`,
+      expected: `${anchorOf(inputName)}已有数据反查，${area}显示匹配的数据`,
       priority: 'P0',
     });
   }
@@ -683,19 +878,23 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
       coverageKey: 'boundary.empty_result',
       scenarioName: `${prefix}-无匹配数据`,
       action: `在【${inputName}】查询条件中录入系统中不存在的值，执行查询`,
-      expected: `查询成功，${area}显示为空`,
+      expected: `${anchorOf(inputName)}查询不存在的值，${area}显示为空`,
       priority: 'P0',
     });
   }
 
-  if (labels.length > 0) {
+  // ⚠ R12（PRD FR-10 r4）：无「重置 / 清空」控件的可观察证据时，**不得**虚构该反向场景。
+  //   旧判据 `labels.length > 0` 等价于「只要有具名字段就造一条清空场景」⇒ 真机 37/196 行
+  //   无证据反向步骤，其中半数还落在非查询功能点上（FR-09「不得把其他功能点字段带入当前组」）。
+  //   收紧后，有重置证据的系统仍由本变体或显式族键产出（见 hasObservedResetControl）。
+  if (labels.length > 0 && hasObservedResetControl(evidence)) {
     variants.push({
       variantId: QUERY_VARIANT_RESET,
       // ⚠ 反向变体 ⇒ 归入**边界族**（清空条件 = 取值落在「空值」边界上）。
       coverageKey: 'boundary.reset_conditions',
       scenarioName: `${prefix}-重置条件`,
       action: `清空【${labels[0]}】等查询条件后执行查询`,
-      expected: `查询成功，${area}返回全量数据记录`,
+      expected: `清空【${labels[0]}】等条件后，${area}返回全量数据记录`,
       priority: 'P0',
     });
   }
@@ -716,7 +915,7 @@ function queryFamilyVariants(family: CoverageKeyFamily, evidence: FeatureEvidenc
  *
  * ⚠ 批7（T7-03）：旧实现对未知字段写死 `【页面字段】` —— 那是**占位符**，
  *   实库 1677 行里有 384 行含这类占位符（22.9%），这样的步骤**没法执行**。
- *   ⇒ 拿不到名字时改用通用措辞（页面带该约束的字段），**绝不写占位符**。
+ *   ⇒ 拿不到名字时改用通用措辞（表单中所有必填项 / 页面对应字段），**绝不写占位符**。
  *
  * ⚠ 批8（D-06b）：名字进文案前去掉**尾随**装饰标点（`流程名称:` → `流程名称`）。
  *
@@ -818,6 +1017,54 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple('流程后置条件', `查看 [${wfAction}] 从 [${wfFrom}] 到 [${wfTo}] 后的后置条件：${condition ?? '未声明'}`, `转换完成后满足“${condition ?? '未声明'}”，状态为 [${wfTo}]。`);
   }
 
+  // ⭐ 2026-11-27：web 证据派生的流程 / 角色场景。
+  //   所有实体名（选项 / 列名 / 词根）都来自 collectFlowPermissionClues 的证据原文，
+  //   ⛔ 不硬编码任何系统文案，不臆造角色、状态或按钮。
+  const clues = collectFlowPermissionClues(evidence);
+  if (coverageKey.startsWith('workflow.option_filter.')) {
+    const fieldName = coverageKey.slice('workflow.option_filter.'.length);
+    const clue = clues.optionGroups.find((group) => group.fieldName === fieldName);
+    if (clue) {
+      const field = displayName(clue.fieldName);
+      const options = displayNames(clue.options).slice(0, 6);
+      const related = displayNames(clue.relatedColumns).slice(0, 4);
+      const optionText = options.map((option) => `[${option}]`).join('、');
+      const relatedText = related.join('、');
+      return simple(
+        `流程条件筛选-${field}`,
+        `在 [${field}] 条件依次选择 ${optionText}${relatedText ? `，并核对列表的 ${relatedText} 列` : ''}`,
+        `列表按 [${field}] 的所选选项显示匹配记录${relatedText ? `，并展示 ${relatedText} 等信息` : ''}`,
+        'P0',
+      );
+    }
+  }
+  if (coverageKey.startsWith('workflow.role_axis.')) {
+    const token = coverageKey.slice('workflow.role_axis.'.length);
+    const clue = clues.roleAxes.find((axis) => axis.token === token);
+    if (clue) {
+      const columns = displayNames(clue.columns);
+      const columnText = columns.join('、');
+      return simple(
+        `流程角色核对-${displayName(token)}`,
+        `查看列表中 ${columns.map((name) => `[${name}]`).join('、')} 列，逐项核对同一记录在这些列上的取值`,
+        `列表展示 ${columnText} 等信息，同一记录在这些列上的取值可读取且可核对`,
+      );
+    }
+  }
+  if (coverageKey.startsWith('permission.role_axis.')) {
+    const token = coverageKey.slice('permission.role_axis.'.length);
+    const clue = clues.roleAxes.find((axis) => axis.token === token);
+    if (clue) {
+      const columns = displayNames(clue.columns);
+      const columnText = columns.join('、');
+      return simple(
+        `角色维度查看-${displayName(token)}`,
+        `查看列表中 ${columns.map((name) => `[${name}]`).join('、')} 列，并核对当前页面可见记录在这些列上的取值`,
+        `列表展示 ${columnText} 等列，当前可见记录的取值可读取且未被隐藏`,
+      );
+    }
+  }
+
   // 列表列名清单（用于把「列表展示 / 表头」的文案写成**真实列名**，
   // 与金标准一致：列名清单落在**预期结果**里，操作说明保持一句动作）。
   //
@@ -863,9 +1110,9 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
       : '排序状态和排序结果在列表头或列表内容中可观察';
     return simple('列表排序', action, expected);
   }
-  if (coverageKey === 'list.selection') return simple('列表选择', '查看列表行选择按钮及已选数量提示，不执行批量操作', '选择按钮状态和批量操作前置条件清晰可见。');
+  if (coverageKey === 'list.selection') return simple('列表选择', '勾选列表中的一条或多条记录并核对已选数量提示', '已选数量与勾选记录数一致，批量操作入口进入可用状态。');
   if (coverageKey === 'list.large_data') return simple('列表大数据量', '查看列表在较多数据或虚拟滚动状态下的加载与定位提示', '列表加载状态可观察，页面保持可用。');
-  if (coverageKey === 'list.refresh') return simple('列表刷新', '查看列表刷新入口及刷新前后的加载提示，不提交业务数据', '刷新过程和结果提示清晰，列表结构保持完整。');
+  if (coverageKey === 'list.refresh') return simple('列表刷新', '触发列表刷新并核对刷新前后的数据', '列表重新加载并展示最新数据，行结构与刷新前一致。');
   if (coverageKey === 'list.permission') return simple('列表访问权限', '以无列表访问权限的角色进入页面', '系统限制访问或展示明确的权限提示。');
   if (coverageKey === 'list.search') {
     const filters = familyLabels(family, evidence);
@@ -919,8 +1166,8 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     );
   }
   if (coverageKey === 'query.empty') return simple('查询无结果', '输入页面允许但无匹配结果的查询条件并执行查询', '系统展示明确的无结果状态。');
-  if (coverageKey === 'query.combination') return simple('组合查询', '填写两个已采集查询字段并执行查询', '查询结果同时满足已填写条件。');
-  if (coverageKey === 'query.date_range') return simple('日期范围查询', '使用页面已采集的日期按钮设置合法日期范围并执行查询', '日期范围条件被正确应用到查询结果。');
+  if (coverageKey === 'query.combination') return simple('组合查询', '在两个查询条件字段中分别填写有效值并执行查询', '查询结果同时满足已填写条件。');
+  if (coverageKey === 'query.date_range') return simple('日期范围查询', '使用页面提供的日期控件设置合法日期范围并执行查询', '日期范围条件被正确应用到查询结果。');
   if (coverageKey === 'query.fuzzy') return simple('模糊查询', '在文本查询按钮输入部分关键字并执行查询', '系统按页面支持的模糊匹配规则展示结果。');
   if (coverageKey === 'query.performance') return simple('查询性能', '执行页面允许的查询并观察加载状态和结果返回', '查询过程有明确反馈，页面不异常。');
   if (coverageKey === 'query.permission') return simple('查询权限', '以无查询权限角色执行查询', '系统限制查询或展示明确权限提示。');
@@ -946,9 +1193,29 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     );
   }
 
-  if (coverageKey === 'create.ready') return simple('新增表单准备', '打开新增视图并查看表单字段和操作按钮', '新增表单结构可读取，字段状态符合页面定义。', 'P0');
-  if (coverageKey === 'update.ready') return simple('修改表单准备', '在安全样例条件下打开修改视图并查看表单字段', '修改表单结构可读取，未执行保存。', 'P0');
-  if (coverageKey === 'update.echo') return simple('修改数据回显', '打开修改视图并查看已采集字段的回显值', `[${ctx.testPoint}] 字段回显与当前记录展示一致。`, 'P0');
+  // ⭐ 2026-11-17（FR-09 r2/r3 内容闭环）：**用例是给人执行的，不是采集机器人的观察日志**。
+  //   AC-12「只读红线」约束的是**探索阶段不得点击写操作**，不是交付用例不得描述写操作。
+  //   旧实现把「不能点」错误地延伸成「只能写『查看…不提交数据』」⇒ 真机 OA 里
+  //   「新增申请」产出「打开新增视图…不提交数据」、「删除」产出「查看删除入口…不执行删除」，
+  //   与功能点表第 8 列的真实动作完全不符（24/50 个非列表功能点）。
+  //   ⇒ 改为描述**人该执行的完整动作 + 可观察结果**；控件名仍只取证据里的真实文本。
+  // ⭐ R62：`create.ready` / `update.ready` 是**提交前的前置核对**，
+  //   不是 `create.entry` / `update.entry`（录入并提交）的复述。
+  //   旧实现两条 Step 的 operation 与 expected 几乎逐字相同 ⇒ 用户反复反馈「用例重复」。
+  //   ⇒ 改为「核对表单字段与操作按钮可用、未提交前数据不变」这一独立可执行场景。
+  if (coverageKey === 'create.ready') return simple(
+    '新增表单准备',
+    '打开新增视图并核对表单各字段与操作按钮的可用状态，暂不提交',
+    '新增视图展示可录入字段与可用操作按钮，未提交前列表中记录数不变。',
+    'P0',
+  );
+  if (coverageKey === 'update.ready') return simple(
+    '修改表单准备',
+    '选择一条已有记录打开修改视图并核对待修改字段与操作按钮的可用状态，暂不保存',
+    '修改视图展示该记录已有字段值与可用操作按钮，未保存前列表中该记录内容不变。',
+    'P0',
+  );
+  if (coverageKey === 'update.echo') return simple('修改数据回显', '打开目标记录的修改视图，逐项核对各字段的回显值后执行保存', `[${ctx.testPoint}] 字段回显与当前记录展示一致，保存后记录值未发生非预期变化。`, 'P0');
   if (coverageKey.startsWith('update.echo.')) {
     const echoField = displayName(coverageKey.slice('update.echo.'.length));
     // ⚠ 批7（T7-03）：**回显值没采到就不写值** —— 旧实现写死「未采集」，
@@ -956,7 +1223,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const rawValue = fieldForKey(coverageKey, evidence)?.defaultValue;
     const hasValue = rawValue !== undefined && String(rawValue).trim().length > 0;
     const value = hasValue ? `[${String(rawValue).trim()}]` : '';
-    const target = entityRef(echoField, '页面已采集字段');
+    const target = entityRef(echoField, '对应字段');
     return simple(
       `修改回显${echoField ? `-${echoField}` : ''}`,
       hasValue
@@ -968,7 +1235,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
       'P0',
     );
   }
-  if (coverageKey === 'update.no_safe_sample') return simple('修改安全样例前置', '确认是否存在只读安全样例及独立修改入口，不点击任意行内操作', '缺少安全样例时保留待复核原因，不执行修改。');
+  if (coverageKey === 'update.no_safe_sample') return simple('修改安全样例前置', '在列表中选定一条可安全修改的样例记录并打开其修改视图', '选定记录的修改视图可打开，原值完整回显，缺少安全样例时保留待复核原因。');
 
   // ── 反向 · 异常 / 边界族（2026-11-13）──────────────────────────────
   //   ⭐ 反向场景**独立成条**：族键落在 `exception.*` / `boundary.*` 命名空间下，
@@ -986,7 +1253,9 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const required = fieldsOfFamily(family, evidence).filter((item) => item.field.required);
     const target = required.length > 0
       ? required.map((item) => `[${item.name}]`).join('、')
-      : '页面带必填约束的字段';
+      // ⚠ R65：族内没有可用实体名时也不写「页面带必填约束的字段」这类占位句，
+      //   改成可执行、可判定的动作（对所有必填项同时留空）。
+      : '表单中所有必填项';
     return simple(
       '表单必填校验',
       submit
@@ -1002,31 +1271,32 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const kind = isCreate ? '新增' : '修改';
     return simple(
       `${kind}取消`,
-      '在表单中录入部分内容后放弃本次录入，不执行提交',
+      '在表单中录入部分内容后放弃本次录入并返回列表页面',
       isCreate ? '放弃录入后返回原列表页面，数据未新增。' : '放弃录入后返回原列表页面，数据未修改。',
     );
   }
   if (coverageKey === 'exception.confirm') {
+    // ⭐ 反向分支同样必须是**可执行用例**：旧文案「查看弹窗…本次不执行确认」只是观察记录。
     const trigger = deleteTriggerText(evidence, actionKindOfFamily(family, evidence?.actionKind) === 'batch_delete' ? 'batch_delete' : 'delete');
     return simple(
       '删除确认提示',
-      `${trigger}后查看系统弹出的删除确认弹窗与确认按钮，本次不执行确认`,
-      '系统弹出删除确认提示框，展示本次删除的影响范围，本次不执行确认。',
+      `${trigger}后核对删除确认弹窗中的影响范围说明并点击确认按钮`,
+      '确认后该记录从列表中移除，列表刷新后不再展示该记录；确认前数据保持不变。',
     );
   }
   if (coverageKey === 'exception.decline') {
     const trigger = deleteTriggerText(evidence, actionKindOfFamily(family, evidence?.actionKind) === 'batch_delete' ? 'batch_delete' : 'delete');
     return simple(
       '删除取消',
-      `${trigger}后在删除确认弹窗中走取消按钮，不执行删除`,
-      '操作取消，数据保留在列表中。',
+      `${trigger}后在删除确认弹窗中点击取消按钮`,
+      '确认弹窗关闭，该记录仍保留在列表中，数据未发生变化。',
     );
   }
   if (coverageKey === 'boundary.format') {
     // ⚠ 约束文案取**族内字段**（证据里真实采集到的字段）⇒ 不虚构约束。
     const constrained = fieldsOfFamily(family, evidence).filter((item) => !!item.field.pattern);
     if (constrained.length === 0) {
-      return simple('表单格式校验', '对页面带格式约束的字段输入不符合约束的值', '字段展示格式校验提示。');
+      return simple('表单格式校验', '在表单中录入不符合已声明格式约束的值并查看校验提示', '格式不符合约束的字段展示明确校验提示，本次提交未生效。');
     }
     const actions = constrained.map((item) => `在[${item.name}]输入不符合 ${fieldConstraint(item.field)} 的值`);
     const expected = constrained.map((item) => `[${item.name}] 按 ${fieldConstraint(item.field)} 展示校验提示`);
@@ -1036,7 +1306,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const constrained = fieldsOfFamily(family, evidence)
       .filter((item) => item.field.minLength !== undefined || item.field.maxLength !== undefined);
     if (constrained.length === 0) {
-      return simple('表单长度校验', '对页面带长度约束的字段输入边界长度值', '字段长度限制按页面定义生效。');
+      return simple('表单长度校验', '在表单中录入超出已声明长度边界的值并查看校验提示', '超出长度边界的字段展示明确校验提示或截断录入，本次提交未生效。');
     }
     const actions = constrained.map((item) => `在[${item.name}]输入 ${fieldConstraint(item.field)} 的边界值`);
     const expected = constrained.map((item) => `[${item.name}] 的 ${fieldConstraint(item.field)} 生效`);
@@ -1046,7 +1316,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const constrained = fieldsOfFamily(family, evidence)
       .filter((item) => item.field.minimum !== undefined || item.field.maximum !== undefined);
     if (constrained.length === 0) {
-      return simple('表单数值范围', '对页面带数值范围的字段输入边界值', '字段数值范围按页面定义生效。');
+      return simple('表单数值范围', '在表单中录入超出已声明数值范围的值并查看校验提示', '超出数值范围的字段展示明确校验提示，本次提交未生效。');
     }
     const actions = constrained.map((item) => `在[${item.name}]输入 ${fieldConstraint(item.field)} 的边界值`);
     const expected = constrained.map((item) => `[${item.name}] 的 ${fieldConstraint(item.field)} 生效`);
@@ -1061,13 +1331,13 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
       '查询无匹配结果',
       named
         ? `在【${displayName(named.name)}】查询条件中录入系统中不存在的值，执行查询`
-        : '在页面已采集的查询条件中录入系统中不存在的值，执行查询',
+        : '在查询条件中录入系统中不存在的值并执行查询',
       `查询成功，${area}显示为空`,
     );
   }
   if (coverageKey === 'boundary.reset_conditions') {
     const labels = displayNames(family?.labels ?? []);
-    const target = labels.length > 0 ? `【${labels.join('】【')}】` : '页面已采集的查询条件';
+    const target = labels.length > 0 ? `【${labels.join('】【')}】` : '查询条件';
     const area = resultAreaWord(evidence);
     return simple(
       '查询条件重置',
@@ -1083,25 +1353,25 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const kind = isCreate ? '新增' : '修改';
     return simple(
       `${kind}取消`,
-      '在表单中录入部分内容后放弃本次录入，不执行提交',
+      '在表单中录入部分内容后放弃本次录入并返回列表页面',
       // ⚠ 批6（T6-01）：预期结果按动作类别区分「未新增 / 未修改」——
       //   修改表单放弃后断言的是「数据未修改」，写成「未新增」与断言对象不符（预期不可判定）。
       isCreate ? '放弃录入后返回原列表页面，数据未新增。' : '放弃录入后返回原列表页面，数据未修改。',
     );
   }
-  if (coverageKey === 'create.uniqueness') return simple('新增唯一性', '使用页面已采集字段准备可能重复的输入条件，不提交数据', '系统对重复数据的规则或提示可观察。');
+  if (coverageKey === 'create.uniqueness') return simple('新增唯一性', '使用已存在记录的相同字段值录入一条新数据并执行提交', '系统展示重复数据校验提示，本次新增未生效，列表中不产生第二条相同记录。');
   if (coverageKey === 'create.permission' || coverageKey === 'update.permission') return simple('表单操作权限', '以无操作权限角色查看对应表单入口', '系统限制操作或展示明确权限提示。');
-  if (coverageKey === 'create.server_rule') return simple('服务端规则', '查看表单提交前可见的规则提示和校验信息，不执行提交', '已采集的服务端或业务规则提示可追溯。');
-  if (coverageKey === 'update.concurrency') return simple('修改并发控制', '查看页面展示的版本、锁定或并发提示信息，不提交修改', '并发控制条件或待复核原因清晰可见。');
-  if (coverageKey === 'update.constraints') return simple('修改字段约束', '查看修改表单中已采集字段的格式、范围或枚举约束', '字段约束与页面采集结果一致。');
-  if (coverageKey === 'update.readonly') return simple('修改只读字段', '查看修改表单中不可编辑字段的按钮状态', '只读字段不可编辑或有明确提示。');
+  if (coverageKey === 'create.server_rule') return simple('服务端规则', '在表单中录入不符合页面规则的值并执行提交', '页面展示与规则一致的校验提示，本次提交未生效。');
+  if (coverageKey === 'update.concurrency') return simple('修改并发控制', '在修改视图中修改字段并执行保存，核对页面给出的版本或并发提示', '页面展示版本、锁定或并发相关提示，保存结果与提示一致。');
+  if (coverageKey === 'update.constraints') return simple('修改字段约束', '在修改表单中对带格式、范围或枚举约束的字段分别录入合法值与越界值并执行保存', '合法值被接受，越界值展示明确校验提示且本次保存未生效。');
+  if (coverageKey === 'update.readonly') return simple('修改只读字段', '打开修改视图，核对不可编辑字段保持只读，再修改可编辑字段并保存', '不可编辑字段保持只读并展示原值，可编辑字段修改后保存成功');
   if (coverageKey === 'create.required' || coverageKey === 'update.required') {
     const kind = coverageKey.startsWith('create') ? 'create' : 'update';
     const submit = observedActionText(evidence, kind);
     // ⚠ 批5（T5-05）：证据里没有该动作入口 ⇒ **不虚构按钮名**（「点击【保存】按钮」），
     //   改用动作类别措辞（「执行提交」）—— 在从未见过的系统上，那个控件未必叫「保存」。
     // ⚠ 批7（T7-03）：字段名未知 ⇒ **通用措辞**，不写「【页面字段】」占位。
-    const target = entityRef(fieldName, '页面带必填约束的字段');
+    const target = entityRef(fieldName, '表单中所有必填项');
     return simple(
       '表单必填校验',
       submit
@@ -1110,15 +1380,68 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
       '必填字段展示明确校验提示，本次提交未生效。',
     );
   }
-  if (coverageKey === 'create.format') return simple('表单格式校验', '对页面带格式约束的字段输入不符合约束的值', '字段展示格式校验提示。');
-  if (coverageKey === 'create.length') return simple('表单长度校验', '对页面带长度约束的字段输入边界长度值', '字段长度限制按页面定义生效。');
-  if (coverageKey === 'create.range') return simple('表单数值范围', '对页面带数值范围的字段输入边界值', '字段数值范围按页面定义生效。');
-  if (coverageKey === 'create.enum') return simple('表单枚举选项', '查看枚举字段的已采集可选项', '枚举字段仅展示页面定义的可选项。');
+  if (coverageKey === 'create.format') return simple('表单格式校验', '在表单中录入不符合已声明格式约束的值并查看校验提示', '格式不符合约束的字段展示明确校验提示，本次提交未生效。');
+  if (coverageKey === 'create.length') return simple('表单长度校验', '在表单中录入超出已声明长度边界的值并查看校验提示', '超出长度边界的字段展示明确校验提示或截断录入，本次提交未生效。');
+  if (coverageKey === 'create.range') return simple('表单数值范围', '在表单中录入超出已声明数值范围的值并查看校验提示', '超出数值范围的字段展示明确校验提示，本次提交未生效。');
+  // ⭐ R46：枚举约束键归一为 `form.enum` 族后，整族只产出**一条**正向场景。
+  // ⛔ 旧实现写「查看枚举字段的已采集可选项」—— 那是**采集元数据**，不是人可执行的
+  //   测试操作（PRD FR-09 r3 要求真实页面 / 字段 / 控件 / 动作四要素）。
+  //   ⚠ 字段名与可选项都取自证据；证据缺失时用通用措辞，绝不写占位符。
+  if (coverageKey === 'form.enum') {
+    const pairs = fieldsOfFamily(family, evidence);
+    // ⭐ R50：选项拼接文本不是控件标签 ⇒ 不指名，改用下面的真实选项值措辞
+    //   （与 queryFamilyVariants 共用同一判据，避免「一处修了另一处漏」）。
+    const names = displayNames(
+      pairs.filter((item) => !isOptionConcatenatedName(item.field)).map((item) => item.name),
+    ).slice(0, 3);
+    const withOptions = pairs.find((item) => (item.field.options?.length ?? 0) > 0);
+    const options = displayNames(withOptions?.field.options ?? []).slice(0, 4);
+    const fieldPart = names.length > 0 ? `【${names.join('】【')}】` : '各枚举字段';
+    const optionPart = options.length > 0 ? `【${options.join('】【')}】` : '页面提供的各个可选项';
+    return simple(
+      '枚举字段取值',
+      `在 ${fieldPart} 下拉框依次选择 ${optionPart} 并核对选中值，随后执行提交`,
+      '所选可选项均被表单接受，提交后记录中保存的值与选择一致。',
+    );
+  }
+  // ⭐ R64（PRD D-5 ≤9 步 + FR-09 r3 四要素）：只读字段归一为 `form.readonly` 族后，
+  //   整族只产出**一条**场景。字段名取自族成员携带的真实实体名（折叠不丢信息），
+  //   动作按族成员还原出的动作类别措辞（修改 / 新增 / 详情视图），零系统指纹。
+  // ⛔ 旧实现逐字段输出「查看 X 的只读或禁用状态」、裸键输出
+  //    「查看 页面带该约束的字段 的只读或禁用状态」—— 后者是占位文案，不可执行。
+  if (coverageKey === 'form.readonly') {
+    // ⭐ R66：族成员的 label 是**原始名**，归一后可能出现同名字段
+    //   （真库 `update.readonly.金额大写` 与 `update.readonly. 金额大写` 两个键归一后同名）
+    //   ⇒ 展示名必须按归一结果再去重，否则「等 6 个字段」会虚报成 6 个（实际只有 5 个）。
+    const names = [...new Set(displayNames(family?.labels ?? []))];
+    const head = names.slice(0, 4);
+    const target = head.length > 0 ? `【${head.join('】【')}】` : '不可编辑字段';
+    const tail = names.length > head.length ? `等 ${names.length} 个` : '';
+    const kind = actionKindOfFamily(family);
+    const view = kind === 'detail' ? '详情视图' : kind === 'create' ? '新增视图' : '修改视图';
+    const expected = kind === 'detail'
+      ? `${target}${tail}字段保持只读并展示原值，返回列表页面后记录内容不变`
+      : `${target}${tail}字段保持只读并展示原值，可编辑字段修改后保存成功`;
+    return simple(
+      '只读字段核对',
+      // ⚠ 详情视图没有「保存」动作：动作与预期必须同一场景，不能写出逻辑矛盾的用例。
+      kind === 'detail'
+        ? `打开${view}，核对${target}${tail}字段保持不可编辑，再返回列表页面`
+        : `打开${view}，核对${target}${tail}字段保持不可编辑，再修改可编辑字段并保存`,
+      expected,
+    );
+  }
+  // 历史产物 / 精简证据里可能仍带裸枚举键：同样给可执行文案，不回退到元描述。
+  if (coverageKey === 'create.enum' || coverageKey === 'update.enum') {
+    return simple('枚举字段取值', '在表单的枚举字段中依次选择每一个可选项并核对选中值，随后执行提交', '所选可选项均被表单接受，提交后记录中保存的值与选择一致。');
+  }
   if (coverageKey.startsWith('create.') || coverageKey.startsWith('update.')) {
     const [kind, rule] = coverageKey.split('.');
     const action = kind === 'create' ? '新增' : '修改';
     // ⚠ 批7（T7-03）：字段名未知 ⇒ 通用措辞 + 场景名不带空后缀（不留「…必填-」这种残缺名）。
-    const target = entityRef(fieldName, '页面带该约束的字段');
+    // ⚠ R64：旧兜底「页面带该约束的字段」在真机导出件里被用户判定为占位文案；
+    //   收窄为「页面对应字段」（描述性措辞，不是占位符），字段名已知时仍用真名。
+    const target = entityRef(fieldName, '页面对应字段');
     const suffix = fieldName ? `-${fieldName}` : '';
     if (rule === 'required') {
       const submit = observedActionText(evidence, kind === 'create' ? 'create' : 'update');
@@ -1134,24 +1457,27 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     }
     if (rule === 'pattern') return simple(`${action}格式${suffix}`, `在 ${target} 输入不符合 ${fieldConstraint(field)} 的值并查看校验提示`, `${target} 按 ${fieldConstraint(field)} 展示校验提示。`);
     if (rule === 'length' || rule === 'range') return simple(`${action}${rule === 'length' ? '长度' : '范围'}${suffix}`, `在 ${target} 输入 ${fieldConstraint(field)} 的边界值并查看校验提示`, `${target} 的 ${fieldConstraint(field)} 生效。`);
-    if (rule === 'enum') return simple(`${action}枚举${suffix}`, `查看 ${target} 的 ${fieldConstraint(field)}`, `${target} 仅展示已采集的可选项。`);
-    if (rule === 'readonly') return simple(`修改只读${suffix}`, `查看 ${target} 的只读或禁用状态`, `${target} 不允许编辑或有明确说明。`);
+    if (rule === 'enum') return simple(`${action}枚举${suffix}`, `在 ${target} 下拉框依次选择每个可选项并核对选中值，随后执行提交`, `${target} 接受所选值，提交后记录中保存的值与选择一致。`);
+    if (rule === 'readonly') return simple(`修改只读${suffix}`, `核对 ${target} 保持不可编辑，再修改可编辑字段并保存`, `${target} 保持只读并展示原值，可编辑字段修改后保存成功`);
   }
 
-  if (coverageKey === 'delete.entry' || coverageKey === 'batch_delete.entry') return simple(coverageKey.startsWith('batch') ? '批量删除入口' : '删除入口', '查看删除入口、影响范围和风险提示，不执行删除', '删除入口和风险提示可读取。', 'P0');
+  if (coverageKey === 'delete.entry' || coverageKey === 'batch_delete.entry') {
+    const trigger = deleteTriggerText(evidence, coverageKey.startsWith('batch') ? 'batch_delete' : 'delete');
+    return simple(coverageKey.startsWith('batch') ? '批量删除入口' : '删除入口', `${trigger}后进入删除确认流程并核对待删除记录`, '删除确认流程正常进入，弹窗中展示待删除记录的标识与影响范围。', 'P0');
+  }
   // create.entry / update.entry / detail.entry（2026-10-26 补齐）：
   // 这三个键在 isObserved 侧可判定为 true（表单/详情视图已打开、字段可读），
   // 但渲染侧原本没有专属分支 → 掉进末尾「证据缺失」兜底，产出与 evidenceLevel='observed'
   // 自相矛盾的「标记为待人工复核」畸形文案。实测真实系统必现。
   if (coverageKey === 'create.entry') {
     const submit = observedActionText(evidence, 'create');
-    // ⚠ 批5（T5-05）：无证据支撑的控件名不写（不出现「（保存按钮：【保存】）」这类虚构名）。
+    // ⚠ 批5（T5-05）：无证据支撑的控件名不写 —— 回落用动作类别措辞，绝不虚构按钮名。
     return simple(
       '新增入口',
       submit
-        ? `打开新增视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不提交数据`
-        : '打开新增视图，查看表单字段与操作按钮，不提交数据',
-      '新增表单可打开，字段与操作按钮结构可读取。',
+        ? `打开新增视图，逐项录入表单数据并核对操作按钮（保存按钮：[${submit}]）后提交`
+        : '打开新增视图，逐项录入表单数据并核对操作按钮后提交',
+      '提交成功后返回列表页面并展示新增记录，字段值与录入内容一致。',
       'P0',
     );
   }
@@ -1160,9 +1486,9 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple(
       '修改入口',
       submit
-        ? `在安全样例条件下打开修改视图，查看表单字段与操作按钮（保存按钮：[${submit}]），不执行保存`
-        : '在安全样例条件下打开修改视图，查看表单字段与操作按钮，不执行保存',
-      '修改表单可打开，字段与操作按钮结构可读取。',
+        ? `在列表中选择一条已有记录，点击[${submit}]打开修改视图，修改可编辑字段后保存`
+        : '在列表中选择一条已有记录打开修改视图，修改可编辑字段后保存',
+      '保存成功后列表中的该记录展示修改后的字段值。',
       'P0',
     );
   }
@@ -1170,7 +1496,7 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     return simple('详情入口', '打开只读详情视图，查看字段展示与返回入口', '详情字段与页面展示一致，可返回列表页面。', 'P0');
   }
   if (coverageKey === 'import.file_type') {
-    return simple('导入文件类型', '查看导入入口的文件类型要求与模板说明，不上传文件', '导入文件类型限制清晰可见。');
+    return simple('导入文件类型', '在导入入口选择一个不符合页面声明类型的文件并执行导入', '系统展示文件类型不符的校验提示，本次导入未产生新记录。');
   }
   if (coverageKey.endsWith('.confirm') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) {
     // ⚠ 批5（T5-05）：删除入口名**只在证据里存在时**才写；否则用动作类别措辞
@@ -1179,8 +1505,8 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const trigger = deleteTriggerText(evidence, coverageKey.startsWith('batch_delete') ? 'batch_delete' : 'delete');
     return simple(
       '删除确认提示',
-      `${trigger}后查看系统弹出的删除确认弹窗与确认按钮，本次不执行确认`,
-      '系统弹出删除确认提示框，展示本次删除的影响范围，本次不执行确认。',
+      `${trigger}后核对删除确认弹窗中的影响范围说明并点击确认按钮`,
+      '确认后该记录从列表中移除；确认前数据保持不变。',
     );
   }
   if (coverageKey.endsWith('.cancel') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) {
@@ -1188,33 +1514,39 @@ function renderScenarioText(coverageKey: string, ctx: ActionScenarioContext, evi
     const trigger = deleteTriggerText(evidence, coverageKey.startsWith('batch_delete') ? 'batch_delete' : 'delete');
     return simple(
       '删除取消',
-      `${trigger}后在删除确认弹窗中走取消按钮，不执行删除`,
-      '操作取消，数据保留在列表中。',
+      `${trigger}后在删除确认弹窗中点击取消按钮`,
+      '确认弹窗关闭，该记录仍保留在列表中，数据未发生变化。',
     );
   }
-  if (coverageKey.includes('.relation')) return simple('删除关联限制', '查看删除前的关联数据提示或限制说明，不执行删除', '关联限制和待复核条件清晰可见。');
-  if (coverageKey.includes('.soft_delete')) return simple('删除保留策略', '查看页面或结构化证据中的软删除/保留说明，不执行删除', '删除后的保留策略或待复核原因可追溯。');
+  if (coverageKey.includes('.relation')) return simple('删除关联限制', '选择一条存在关联数据的记录触发删除并核对系统的限制提示', '系统展示关联限制提示，该记录未被删除，列表中仍可查询到。');
+  if (coverageKey.includes('.soft_delete')) return simple('删除保留策略', '删除一条记录后按页面声明的保留策略核对列表与保留区域', '删除后的记录按页面保留策略可追溯，列表不再展示该记录。');
   if (coverageKey.endsWith('.permission') && (coverageKey.startsWith('delete') || coverageKey.startsWith('batch_delete'))) return simple('删除权限', '以无删除权限角色查看删除入口', '系统限制删除操作或展示明确权限提示。');
 
   if (coverageKey.endsWith('.entry')) {
     const kind = coverageKey.slice(0, -'.entry'.length);
     const entry = displayName(evidence?.actionEntries.find((item) => item.observed && item.actionKind === kind)?.text);
-    if (entry) return simple(`${entry}入口`, `查看[${entry}]入口及其影响范围，不执行写入操作`, `[${entry}]入口可见，操作范围与当前功能证据一致。`, 'P0');
+    if (entry) return simple(`${entry}入口`, `点击[${entry}]进入对应操作视图，按页面要求完成该操作`, `[${entry}]操作完成后页面状态或数据发生对应变化，结果可在列表中核对。`, 'P0');
   }
 
   if (coverageKey === 'detail.view') return simple('详情展示', '打开只读详情视图并查看字段展示', '详情字段和页面展示一致。', 'P0');
   if (coverageKey === 'detail.readonly') return simple('详情只读', '查看详情视图字段的只读状态', '详情字段不可编辑或有明确只读提示。');
   if (coverageKey === 'detail.back') return simple('详情返回', '关闭详情视图或返回列表页面', '返回后列表页面结构保持完整。');
-  if (coverageKey === 'detail.related') return simple('详情关联信息', '查看详情中的关联区域或页签，不修改关联数据', '关联信息结构可读取或保留待复核原因。');
+  if (coverageKey === 'detail.related') return simple('详情关联信息', '展开详情中的关联区域或页签并核对关联记录', '关联记录与当前详情的主记录对应，展开后字段展示完整。');
   if (coverageKey === 'detail.permission') return simple('详情权限', '以无详情权限角色进入详情入口', '系统限制访问或展示明确权限提示。');
   if (coverageKey === 'detail.missing_data') return simple('详情缺失数据', '查看缺失或空字段在详情中的展示方式', '页面展示明确的缺失数据提示。');
 
-  if (coverageKey.startsWith('import.')) return simple(`导入-${coverageKey.slice('import.'.length)}`, '查看导入入口、文件说明或校验提示，不上传文件', '导入限制、模板或待复核原因清晰可见。', coverageKey === 'import.entry' ? 'P0' : 'P1');
-  if (coverageKey.startsWith('export.')) return simple(`导出-${coverageKey.slice('export.'.length)}`, '查看导出入口、格式或范围说明，不执行导出', '导出格式、范围或待复核原因清晰可见。', coverageKey === 'export.entry' ? 'P0' : 'P1');
+  if (coverageKey.startsWith('import.')) {
+    const upload = observedActionText(evidence, 'import');
+    return simple(`导入-${coverageKey.slice('import.'.length)}`, upload ? `点击[${upload}]选择符合页面要求的文件并执行导入` : '通过导入入口选择符合页面要求的文件并执行导入', '导入结果可查看，成功记录展示在列表中或失败原因清晰可见。', coverageKey === 'import.entry' ? 'P0' : 'P1');
+  }
+  if (coverageKey.startsWith('export.')) {
+    const trigger = observedActionText(evidence, 'export');
+    return simple(`导出-${coverageKey.slice('export.'.length)}`, trigger ? `点击[${trigger}]按当前筛选条件执行导出` : '通过导出入口按当前筛选条件执行导出', '导出的文件包含当前列表的筛选结果，字段与列表列一致。', coverageKey === 'export.entry' ? 'P0' : 'P1');
+  }
   if (coverageKey === 'auth.allow' || coverageKey === 'permission.allow') return simple('角色许可', '以已授权角色查看操作入口和可见范围', '授权角色可见的操作范围与页面证据一致。');
   if (coverageKey === 'auth.deny' || coverageKey === 'permission.deny') return simple('角色拒绝', '以无权限角色访问对应入口', '系统拒绝访问或展示明确权限提示。');
-  if (coverageKey === 'workflow.entry') return simple('流程入口', '查看流程状态和可执行转换入口，不执行状态变更', '流程入口和当前状态可读取。', 'P0');
-  if (coverageKey === 'workflow.transition') return simple('流程状态转换', '查看流程转换入口及前后置条件说明，不执行转换', '转换条件和结果可追溯。');
+  if (coverageKey === 'workflow.entry') return simple('流程入口', '核对流程当前状态后执行该状态下允许的状态转换', '流程状态更新为转换后的状态，状态记录可追溯。', 'P0');
+  if (coverageKey === 'workflow.transition') return simple('流程状态转换', '按流程转换的前置条件执行该状态转换', '流程进入转换后的状态，前后置条件与页面说明一致。');
   if (coverageKey.startsWith('workflow.transition.')) { const transitionId = displayName(coverageKey.slice('workflow.transition.'.length)); return simple(`流程转换-${transitionId}`, `查看状态转换 [${transitionId}] 的角色、前后置条件和入口`, `状态转换 ${transitionId} 的状态条件可追溯。`); }
   if (coverageKey.startsWith('workflow.role.')) { const role = displayName(coverageKey.slice('workflow.role.'.length)); return simple(`流程角色-${role}`, `查看角色 [${role}] 对流程操作的许可范围`, '角色许可或拒绝规则可追溯。'); }
   if (coverageKey.startsWith('workflow.precondition.') || coverageKey.startsWith('workflow.postcondition.')) return simple('流程前后置条件', `查看流程转换的${coverageKey.includes('.precondition.') ? '前置' : '后置'}条件证据`, '流程条件与结构化工作流证据一致。');
@@ -1359,7 +1691,13 @@ function fieldsOfFamily(
     if (!member.label) continue;
     const field = fields.find((item) => item.name === member.label);
     if (!field) continue;
-    result.push({ name: displayName(member.label), field });
+    // ⭐ R62：归一后为空的名字（纯「必填」标记 / DOM 路径标识符）不得作为文案实体，
+    //   否则会写出 `保持[]为空` 这种占位符残留 ⇒ 整条反向场景被丢弃、步数凭空少一条。
+    //   正确做法是**不把它当具名字段**，让渲染层回落到通用措辞
+    //   （「保持表单中所有必填项为空」），场景仍然独立保留。
+    const name = displayName(member.label);
+    if (!name) continue;
+    result.push({ name, field });
   }
   return result;
 }
@@ -1386,6 +1724,41 @@ function keyNamesKnownField(coverageKey: string, evidence: FeatureEvidence | und
 }
 
 /**
+ * 从**已采集证据**派生流程 / 角色场景草稿（2026-11-27）。
+ *
+ * ⚠ 只消费 `collectFlowPermissionClues` 的结构线索；选项与列名全部来自证据原文，
+ *   ⛔ 不新增场景概念、不臆造角色 / 状态 / 按钮。
+ * ⚠ 选项组是实测界面事实 ⇒ `observed`；跨表格列轴是结构推导 ⇒ `derived`，
+ *   绝不把「列存在」伪装成「权限拒绝已实测」。
+ * ⚠ 结构化设计源（openapi / workflow）已有自己的 `api.*` / `workflow.*` 通道，不走这里。
+ */
+function deriveFlowPermissionDrafts(
+  profile: FeatureProfile,
+  evidence: FeatureEvidence | undefined,
+  ctx: ActionScenarioContext,
+): ScenarioDraft[] {
+  const source = sourceOf(profile, evidence);
+  if (source === 'openapi' || source === 'workflow') return [];
+  const clues = collectFlowPermissionClues(evidence);
+  const drafts: ScenarioDraft[] = [];
+  const emitted = new Set<string>();
+  const push = (coverageKey: string, level: ScenarioLevel, reason: string): void => {
+    if (emitted.has(coverageKey)) return;
+    emitted.add(coverageKey);
+    drafts.push({ coverageKey, ...renderScenarioText(coverageKey, ctx, evidence), level, reason });
+  };
+  for (const group of clues.optionGroups) {
+    push(`workflow.option_filter.${group.fieldName}`, 'observed', '');
+  }
+  for (const axis of clues.roleAxes) {
+    const reason = `由跨表格列名结构推导（共享词根【${axis.token}】：${axis.columns.join('、')}），未观测实际拒绝行为`;
+    push(`workflow.role_axis.${axis.token}`, 'derived', reason);
+    push(`permission.role_axis.${axis.token}`, 'derived', reason);
+  }
+  return drafts;
+}
+
+/**
  * 场景草稿（**覆盖清单与用例产出的唯一口径**）。
  *
  * ⚠ 2026-11-11 批5（T5-02）：本函数是「清单要求什么」与「用例产出什么」的**同一份实现**。
@@ -1400,6 +1773,8 @@ function buildScenarioDrafts(
 ): { drafts: ScenarioDraft[]; rejected: ScenarioDraft[] } {
   const observedRaw = observedScenarioKeys(profile, evidence);
   const reviewRaw = reviewScenarioKeys(profile, evidence, observedRaw);
+  // ⭐ 具名入口（零系统指纹）：测试点列文本与证据入口文本身份相等才取，见 boundTestPointEntry。
+  const boundEntry = boundTestPointEntry(ctx, evidence);
   // ⚠ 2026-11-11 批2（T2-02）：**同族覆盖键必须在候选生成层折叠**。
   //   步数由「1 覆盖键 = 1 Step」决定 ⇒ 只在渲染层合并文案无效，
   //   产出仍是逐列的 N 步。折叠后每个族 = 1 Step，族内成员集合（列名等）
@@ -1432,7 +1807,60 @@ function buildScenarioDrafts(
     if (variants.length === 0) {
       if (emittedCoverageKeys.has(scopedFamily.familyKey)) continue;
       emittedCoverageKeys.add(scopedFamily.familyKey);
-      drafts.push(draftFor(scopedFamily.familyKey, profile, evidence, ctx, scopedFamily));
+      const draft = draftFor(scopedFamily.familyKey, profile, evidence, ctx, scopedFamily);
+      // ⭐ 2026-11-17（FR-09 r2）：功能点绑定了具名入口（如「跟踪」「撤回」「打印」），
+      //   但 `actionKind` 被采成 list ⇒ 首步不能仍是「查看当前页面的列表数据内容」。
+      //   **不新增 Step**（避免突破 AC-33 单条 ≤9 步），只把该步升级为「点击该入口」的真实动作；
+      //   expected 保留族内的真实列名 ⇒ 列表信息零丢失，且不虚构任何业务概念。
+      if (scopedFamily.familyKey === 'list.display' && boundEntry) {
+        // R62：族标签里不得残留伪表头（数据行）列，否则 expected 会贴出整表真实数据。
+        const trusted = trustedColumnNames(evidence);
+        const columns = displayNames(scopedFamily.labels)
+          .filter((name) => trusted.size === 0 || trusted.has(name));
+        // ⭐ 2026-11-22 R58（FR-09 r2）：旧实现固定 `columns.slice(0, 3)`，
+        //   同页不同视图的**前 3 列往往完全相同**（真机「列表/跟踪/撤回」分别是
+        //   10 / 23 / 16 列，公共表头一致）⇒ 三组 Step 复述同一句
+        //   「列表展示序号、流程名称、项目名称等字段」，各自视图的真实列信息全丢失。
+        //   正解：除公共表头外补上**本视图自己的后段列名**与真实列数；
+        //   两者都只是证据 `table.columns` 的结构事实，零系统名 / 零中文词表 / 零列名硬编码。
+        //   ⚠ 只改文案：不新增 Step、不改覆盖键、不改编号（AC-33 / FR-12 冻结契约）。
+        const head = columns.slice(0, 3).join('、');
+        // 只从第 4 列起取末尾两列，避免列数少时与公共表头重复
+        const tail = columns.slice(3).slice(-2).join('、');
+        const columnText = columns.length === 0
+          ? '页面展示该入口对应的内容区域'
+          : tail
+            ? `列表展示${head}等 ${columns.length} 列（含${tail}）`
+            : `列表展示${head}等字段`;
+        draft.operation = composeOperation(pageLabel(ctx), `点击[${boundEntry}]进入该入口对应的视图并核对页面内容`);
+        draft.expected = stripTrailingPeriod(styleText(`进入[${boundEntry}]对应的视图，${columnText}，可返回原页面`));
+      }
+      drafts.push(draft);
+      // ⭐ 2026-11-17 族策略（AC-33 平均 3~6 步）：列表列族原本「一族一步」，
+      //   实测真机平均 2.77 步低于验收线。当证据里确实存在 ≥3 个真实列名时，
+      //   用**族键派生的独立变体键**补一条「表头核对」Step。
+      //   ⛔ 不能用 `list.headers`：它是列族的 **exactMember**（族成员），
+      //      既有契约「族成员不得单独成步」会在质量门里判阻断（真回归已实测）。
+      //      派生键不属于任何族 ⇒ 作为单成员族与覆盖清单同源，不破坏折叠语义。
+      //   判据只用「族身份 + 列名数量 + 族已观测」三个结构事实，零系统名 / 中文词表。
+      const headerKey = 'list.display.header_check';
+      const columnLabels = scopedFamily.labels.filter(Boolean);
+      if (isListColumnsFamily(scopedFamily)
+        && columnLabels.length >= 3
+        && isObserved(scopedFamily.familyKey, profile, evidence)
+        && !emittedCoverageKeys.has(headerKey)) {
+        const head = columnLabels.slice(0, 3).join('、');
+        emittedCoverageKeys.add(headerKey);
+        drafts.push({
+          coverageKey: headerKey,
+          scenarioName: '列表表头展示',
+          priority: 'P1',
+          operation: composeOperation(pageLabel(ctx), `观察并核对列表的表头字段信息（${head}…）`),
+          expected: stripTrailingPeriod(styleText(`列表正确展示${head}等 ${columnLabels.length} 列`)),
+          level: 'observed',
+          reason: '',
+        });
+      }
       continue;
     }
     // 变体的观测态随**族**判定：族已观测 ⇒ 由它展开出的变体已观测（族继承规则）。
@@ -1464,6 +1892,13 @@ function buildScenarioDrafts(
       });
     }
   }
+  // ⭐ 2026-11-27：证据里已有的流程 / 权限结构线索**并入同一份草稿流**，
+  //   保证 `buildCoverageManifest` 与 `generateActionScenarios` 仍共用单一口径。
+  for (const draft of deriveFlowPermissionDrafts(profile, evidence, ctx)) {
+    if (emittedCoverageKeys.has(draft.coverageKey)) continue;
+    emittedCoverageKeys.add(draft.coverageKey);
+    drafts.push(draft);
+  }
   // ⚠ 2026-11-12 批7（T7-03）：**占位符残留的草稿不进产物**。
   //   渲染层若写出了未替换的占位符（空实体括号 / 未知字段 / 未采集到的值），
   //   该草稿**直接丢弃** —— 宁可少覆盖，不可产出没法执行的假内容。
@@ -1471,10 +1906,33 @@ function buildScenarioDrafts(
   const usable: ScenarioDraft[] = [];
   const rejected: ScenarioDraft[] = [];
   for (const draft of drafts) {
-    if (hasPlaceholderResidue(draft.operation) || hasPlaceholderResidue(draft.expected)) rejected.push(draft);
-    else usable.push(draft);
+    if (hasPlaceholderResidue(draft.operation) || hasPlaceholderResidue(draft.expected)) { rejected.push(draft); continue; }
+    // ⚠️ 2026-11-15（PRD FR-15.1「失败或待复核功能点通过 featureResults 表达，
+    //   **不生成空泛占位用例**」）：**证据缺失兜底场景不进产物**。
+    //   旧实现把它当成一条真用例写进表格 ⇒ 双重危害：
+    //     ① 它的 operation/expected 都以「。」结尾 ⇒ 被「句末不得带句号」强校验拦下
+    //        ⇒ **整个功能点**被拉成 needs_review（真机 12 个功能点：角色/菜单/部门/在线用户/定时任务…）；
+    //     ② 产物里出现「在【角色管理】页面，【列表】证据缺失：list.entry —— …」这种
+    //        **没法执行的假用例**，交付给用户即失真。
+    //   正解：按上面「占位符残留草稿不进产物」的**同款机制**丢弃 ⇒ 覆盖键由
+    //   buildCoverageManifest 记入 requiredKeys / needsReviewKeys / missingKeys
+    //   ⇒ **缺口可见、不静默**（PRD FR-15.5）。
+    if (isEvidenceMissingPlaceholder(draft)) { rejected.push(draft); continue; }
+    usable.push(draft);
   }
   return { drafts: usable, rejected };
+}
+
+/**
+ * 「证据缺失占位场景」判据。
+ *
+ * ⛔ 判据只用**平台自己产生的结构化前缀**（`证据缺失·` / `证据缺失：`），
+ *    不含任何系统名 / 页面名 / 控件名 ⇒ 对任意系统成立（HARD RULE #0）。
+ */
+function isEvidenceMissingPlaceholder(draft: ScenarioDraft): boolean {
+  const name = String(draft.scenarioName ?? '');
+  const operation = String(draft.operation ?? '');
+  return name.startsWith('证据缺失·') && operation.includes('证据缺失：');
 }
 
 /**

@@ -162,6 +162,11 @@ export const FeatureEvidenceSchema: z.ZodType<FeatureEvidence> = z
     actionEntries: z.array(ActionEntrySchema),
     containers: z.array(ContainerStateSchema),
     evidenceLevel: z.enum(['observed', 'derived', 'needs_review']),
+    /**
+     * 是否已定位到当前功能点入口（PRD §8.2 第 4 条 / §6.6 状态表）。
+     * ⚠️ 可选字段：缺省 ⇒ 消费侧回落到历史判定路径（旧产物零行为变化）。
+     */
+    entryLocated: z.boolean().optional(),
     coverageKeys: z.array(z.string()),
     needsReview: z.boolean(),
     reviewReason: z.string().optional(),

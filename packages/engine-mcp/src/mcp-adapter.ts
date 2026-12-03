@@ -26,9 +26,26 @@ interface McpClient {
   close(): Promise<void>;
 }
 
+/**
+ * 目标节点的**结构语义**（strict 档位判定用）。
+ *
+ * ⚠️ 只含**结构与 ARIA 标准属性**：tag / href / aria-haspopup / data-safe-opener /
+ *   data-safe-sample / role / type / className。
+ * ⛔ 零系统名、零中文控件清单（HARD RULE #0）。
+ */
+interface ClickSemantics {
+  tag: string;
+  href: string;
+  hasPopup: string;
+  safeOpener: boolean;
+  safeSample: boolean;
+  role: string;
+  type: string;
+  className: string;
+}
+
 /** 从 browser_snapshot 文本按缩进重建导航层级（parentSelector 由缩进推导） */
-function buildNavFromSnapshot(snapshot: string): RawNavItem[] {
-  const NAV_TYPES = new Set(['link', 'a', 'button', 'menuitem', 'tab', 'treeitem']);
+function buildNavFromSnapshot(snapshot: string): RawNavItem[] {  const NAV_TYPES = new Set(['link', 'a', 'button', 'menuitem', 'tab', 'treeitem']);
   const items: RawNavItem[] = [];
   const stack: Array<{ level: number; ref: string }> = [];
 
@@ -62,6 +79,22 @@ export class McpPlaywrightAdapter implements McpEngine {
   private transportLabel = 'stdio';
   /** 单次 MCP 工具调用超时（ms）。浏览器通道已死时让调用尽快失败，调用方能及时回落。 */
   private readonly mcpToolTimeoutMs: number;
+  /**
+   * 只读点击档位（`strict` / `allow_all`）。
+   *
+   * ⚠️ 2026-11-15：**独立字段**（不写 `this.config`）——
+   *   `this.config` 与调用方（orchestrator）持有**同一对象引用**
+   *   ⇒ 若在此处改写 `config.readOnlyClickPolicy`，会**污染别的 stage 的引擎配置**
+   *   （多 stage 复用同一 config 时档位泄漏）。直连引擎已同样改为浅拷贝 + 独立字段。
+   *
+   * ⚠️ **默认 `allow_all`（保留侧车历史行为），而非直连引擎的 `strict`**：
+   *   直连引擎默认 strict（`config.readOnlyClickPolicy ?? 'strict'`），
+   *   但侧车历史语义**本就没有档位概念**（只按写操作词 + icon-only 拦截）⇒ 等价 allow_all。
+   *   若把默认值改成 strict，凡**未显式传档位**的调用（直调 API / 脚本）会突然被大面积拦截
+   *   ⇒ 属**行为回归**。正解：保留历史默认，仅在**显式下发**时收紧。
+   *   （真机主链路由 orchestrator 统一下发，前端默认即 `allow_all` ⇒ 两条引擎路径同档位。）
+   */
+  private readOnlyClickPolicy: 'strict' | 'allow_all' = 'allow_all';
 
   constructor(config: EngineConfig) {
     this.config = config;
@@ -69,6 +102,23 @@ export class McpPlaywrightAdapter implements McpEngine {
     //   而一次二次探索里会连续发几十次 ⇒ 整段预算被单次调用吃光。
     //   正解：默认降到 30s（可由 EngineConfig.mcpToolTimeoutMs 覆盖）。
     this.mcpToolTimeoutMs = config.mcpToolTimeoutMs ?? 30_000;
+    // 构造时若已显式带档位（explore/case 新建侧车时由 orchestrator 透传）⇒ 采用之。
+    if (config.readOnlyClickPolicy) this.readOnlyClickPolicy = config.readOnlyClickPolicy;
+  }
+
+  /**
+   * **运行时**下发只读点击档位（`strict` / `allow_all`）。
+   *
+   * 背景与直连引擎同构（见 `playwright-engine.ts` 的同名方法）：
+   *   档位原本只在**构造时**注入，而真实链路里接管浏览器是**登录阶段**创建的
+   *   ⇒ 档位在那一刻固化 ⇒ 前端屏④「只读点击：放行」开关（PRD:688 明确可配置）
+   *   对真机**完全无效**。
+   *
+   * 边界不变：不新增任何点击语义；四道只读硬约束
+   *   （写操作词 / icon-only / 表单控件 / switch）在**两个档位下都继续生效** ⇒ AC-12 不变。
+   */
+  setReadOnlyClickPolicy(policy: 'strict' | 'allow_all'): void {
+    this.readOnlyClickPolicy = policy;
   }
 
   async launch(): Promise<void> {
@@ -329,9 +379,17 @@ export class McpPlaywrightAdapter implements McpEngine {
       const stale = this.client;
       this.client = null;
       this.launched = false;
-      await stale?.close?.().catch(() => {});
+      // ⭐ R30-4（2026-11-16）：**超时重连自身也可能永久挂住**。
+      //   僵死 transport 的 close() / 新 client 的 connect() 都是裸 await，
+      //   一旦卡住，30s 本地超时虽已 reject 却仍走不完重连 ⇒ 上层永远等不到返回
+      //   （真机 741s+ 零日志）。正解：close 限 5s、launch 限 30s，超时直接判失败。
+      await this.withLocalTimeout(
+        Promise.resolve(stale?.close?.()).catch(() => {}),
+        5_000,
+        '关闭僵死 MCP 连接',
+      ).catch(() => {});
       try {
-        await this.launch();
+        await this.withLocalTimeout(this.launch(), 30_000, '重建 MCP 连接');
       } catch (e2) {
         throw new Error(`[McpPlaywrightAdapter] 重建 MCP 连接失败: ${e2 instanceof Error ? e2.message : String(e2)}`);
       }
@@ -386,7 +444,12 @@ export class McpPlaywrightAdapter implements McpEngine {
         // 快照只给 `- text: 新增`（无 [ref]），browser_click 无法命中；实测 iframe 内
         // el.click() 走完整 onclick 事件链、行为与人工点击一致）。仍受同一套写操作词拦截。
         const inFrame = await this.runReadOnlyClickInFrames(selector);
-        if (inFrame) {
+        if (inFrame.clicked) {
+          // ⚠️ strict 档位同样适用�� iframe 通道（元素在 iframe 里，但语义判据与主 frame 一致）。
+          const verdict = await this.judgeStrictPolicy(inFrame.semantics, purpose);
+          if (!verdict.allowed) {
+            return { status: 'blocked', beforeUrl, reason: verdict.reason };
+          }
           const afterFrame = await this.getCurrentUrl().catch(() => '');
           return { status: 'performed', beforeUrl, afterUrl: afterFrame };
         }
@@ -404,6 +467,18 @@ export class McpPlaywrightAdapter implements McpEngine {
       }
       if (purpose === 'sample' && !/data-safe-sample|data-readonly-sample/i.test(line)) {
         return { status: 'blocked', beforeUrl, reason: '非安全样例行，拒绝点击' };
+      }
+      // ⚠️ 2026-11-15：**strict 档位判定**（与 direct 引擎同口径）。
+      //   strict —— 仅放行 `a[href]`（同源安全 href） / `aria-haspopup=dialog` / `data-safe-opener`；
+      //   allow_all —— 放行所有**非写操作**的 a/button（新增/详情/查询/修改等）。
+      //   ⚠ 四道硬约束（写操作词 / icon-only / 表单控件 / switch）在**两个档位下都继续生效** ⇒ AC-12 不变。
+      //   ⚠ 判据只依据**结构与 ARIA**（tag/href/aria-haspopup/data-safe-opener），零系统名、零中文控件清单。
+      if (this.readOnlyClickPolicy === 'strict') {
+        const semantics = await this.probeClickSemantics(selector, text);
+        const verdict = await this.judgeStrictPolicy(semantics, purpose);
+        if (!verdict.allowed) {
+          return { status: 'blocked', beforeUrl, reason: verdict.reason };
+        }
       }
       // 0.0.79 的 browser_click 参数：{ target: ref, element: 可读文案 }
       // ⛔ 2026-11-09 真机取证：**点击必须用更短的超时**。
@@ -495,17 +570,20 @@ export class McpPlaywrightAdapter implements McpEngine {
    * 「新增/导出」均为 `- text:` 形态）。这里在**可见**同源 iframe 的 contentDocument 内
    * 按可见文本精确定位并 `el.click()` —— 走完整 onclick 事件链，等价人工点击，且不涉及任何
    * 地址跳转。安全约束与 runReadOnlyClick 同源：写操作词、icon-only 无文本一律拒绝。
+   *
+   * @returns `clicked` = 是否点到了；`semantics` = 目标节点的**结构语义**（供 strict 档位判定）。
+   *   ⚠ `semantics` 可能是 undefined（跨域 iframe 读不到 / 判定未命中）⇒ 上层按「无法判定」处理。
    */
-  private async runReadOnlyClickInFrames(selector: string): Promise<boolean> {
-    if (typeof this.evaluate !== 'function') return false;
+  private async runReadOnlyClickInFrames(selector: string): Promise<{ clicked: boolean; semantics?: ClickSemantics }> {
+    if (typeof this.evaluate !== 'function') return { clicked: false };
     // 仅在 selector 表达可见文本时使用（快照通道已覆盖 id/class/tag 选择器）。
     // 支持三种文本载体：iframe 内动作控件自带的 `iframe-action:N:text=X`、
     // `text=X`、以及 Playwright 的 `tag:has-text("X")`。
     const iframeAction = selector.match(/^iframe-action:[^:]*:text=(.+)$/);
     const hasText = selector.match(/:has-text\("([^"]*)"\)/);
     const textFilter = iframeAction ? iframeAction[1] : hasText ? hasText[1] : selector.replace(/^text=/, '');
-    if (!textFilter) return false;
-    if (this.isWriteOperationText(textFilter)) return false;
+    if (!textFilter) return { clicked: false };
+    if (this.isWriteOperationText(textFilter)) return { clicked: false };
     try {
       const raw = await this.evaluate((text: string): unknown => {
         const g = globalThis as any;
@@ -529,16 +607,181 @@ export class McpPlaywrightAdapter implements McpEngine {
           const cands = Array.from(d.querySelectorAll('button,a')) as any[];
           const wider = Array.from(d.querySelectorAll('[onclick],[role="button"]')) as any[];
           const hit = [...cands, ...wider].find((el) => vis(el) && label(el) === want);
-          if (hit) { hit.click(); return 1; }
+          if (hit) {
+            // ⛔ strict 档位需要目标节点的**结构语义**（tag/href/aria-haspopup/data-safe-opener）。
+            //   这里顺带采集（与点击同一节点，避免二次定位漂移）。
+            const tag = String(hit.tagName || '').toLowerCase();
+            const href = tag === 'a' ? (hit.getAttribute('href') || '') : '';
+            const hasPopup = (hit.getAttribute('aria-haspopup') || '').toLowerCase();
+            const safeOpener = hit.hasAttribute('data-safe-opener') || hit.hasAttribute('data-readonly-opener');
+            const safeSample = hit.hasAttribute('data-safe-sample') || hit.hasAttribute('data-readonly-sample');
+            const role = (hit.getAttribute('role') || '').toLowerCase();
+            const type = (hit.getAttribute('type') || '').toLowerCase();
+            const className = String(hit.className && hit.className.toString ? hit.className.toString() : '').toLowerCase();
+            hit.click();
+            return { ok: 1, tag, href, hasPopup, safeOpener, safeSample, role, type, className };
+          }
         }
-        return 0;
+        return { ok: 0 };
       }, textFilter);
-      if (raw !== 1) return false;
+      const res = raw as any;
+      if (!res || res.ok !== 1) return { clicked: false };
       await this.waitForTimeout(900);
-      return true;
+      const semantics: ClickSemantics = {
+        tag: String(res.tag ?? ''),
+        href: String(res.href ?? ''),
+        hasPopup: String(res.hasPopup ?? ''),
+        safeOpener: res.safeOpener === true,
+        safeSample: res.safeSample === true,
+        role: String(res.role ?? ''),
+        type: String(res.type ?? ''),
+        className: String(res.className ?? ''),
+      };
+      return { clicked: true, semantics };
     } catch {
-      return false;
+      return { clicked: false };
     }
+  }
+
+  /**
+   * 采集目标节点的**结构语义**（strict 档位判定用）。
+   *
+   * ⚠️ 2026-11-15：**只采集结构与 ARIA**（tag / href / aria-haspopup / data-safe-opener /
+   *   role / type / className），零系统名、零中文控件清单（HARD RULE #0）。
+   *
+   * @param selector 原始 selector（用于 CSS 精确定位）
+   * @param text     目标可见文本（用于文本定位兜底）
+   * @returns 语义对象；**找不到节点时返回 undefined**（⇒ 上层按「无法判定」处理，**不误杀**）。
+   */
+  private async probeClickSemantics(selector: string, text: string): Promise<ClickSemantics | undefined> {
+    if (typeof this.evaluate !== 'function') return undefined;
+    try {
+      const raw = await this.evaluate((args: { css: string; text: string }): unknown => {
+        const g = globalThis as any;
+        const doc = g.document;
+        if (!doc) return null;
+        const vis = (el: any): boolean => {
+          const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          return !!r && r.width > 0 && r.height > 0;
+        };
+        const label = (el: any): string => String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        const readSemantics = (el: any): Record<string, unknown> => {
+          const tag = String(el.tagName || '').toLowerCase();
+          return {
+            tag,
+            href: tag === 'a' ? (el.getAttribute('href') || '') : '',
+            hasPopup: (el.getAttribute('aria-haspopup') || '').toLowerCase(),
+            safeOpener: el.hasAttribute('data-safe-opener') || el.hasAttribute('data-readonly-opener'),
+            safeSample: el.hasAttribute('data-safe-sample') || el.hasAttribute('data-readonly-sample'),
+            role: (el.getAttribute('role') || '').toLowerCase(),
+            type: (el.getAttribute('type') || '').toLowerCase(),
+            className: String(el.className && el.className.toString ? el.className.toString() : '').toLowerCase(),
+          };
+        };
+        // ① CSS 精确定位（Playwright 语法子集：tag/class/id/后代组合）
+        if (args.css) {
+          let css = args.css.trim();
+          // 去掉 Playwright 专有语法，保留可被 querySelector 解析的部分
+          css = css.replace(/^[^:]*:has-text\("[^"]*"\)$/, '');
+          css = css.replace(/^text=/, '');
+          css = css.replace(/ >> nth=\d+$/, '');
+          css = css.replace(/\[:text-is\("[^"]*"\)\]/g, '');
+          if (css && !/[:>]/.test(css.replace(/^[^:]*::?(is|not)\(.*\)$/, ''))) {
+            try {
+              const hit = doc.querySelector(css);
+              if (hit && vis(hit)) return readSemantics(hit);
+            } catch { /* 选择器不可解析 → 走文本兜底 */ }
+          }
+        }
+        // ② 文本兜底（主 frame + 可见同源 iframe）
+        const want = args.text ? label({ innerText: args.text, textContent: args.text }) : '';
+        if (!want) return null;
+        const docs: any[] = [doc];
+        for (const f of Array.from(doc.querySelectorAll('iframe')) as any[]) {
+          if (!vis(f)) continue;
+          try { const idoc = f.contentDocument; if (idoc && idoc.body) docs.push(idoc); } catch { /* 跨域 */ }
+        }
+        for (const d of docs) {
+          const cands = Array.from(d.querySelectorAll('button,a,[onclick],[role="button"]')) as any[];
+          const hit = cands.find((el) => vis(el) && label(el) === want)
+            ?? cands.find((el) => vis(el) && label(el).includes(want));
+          if (hit) return readSemantics(hit);
+        }
+        return null;
+      }, { css: selector, text });
+      const res = raw as any;
+      if (!res) return undefined;
+      return {
+        tag: String(res.tag ?? ''),
+        href: String(res.href ?? ''),
+        hasPopup: String(res.hasPopup ?? ''),
+        safeOpener: res.safeOpener === true,
+        safeSample: res.safeSample === true,
+        role: String(res.role ?? ''),
+        type: String(res.type ?? ''),
+        className: String(res.className ?? ''),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * strict 档位判定（与 direct 引擎 `playwright-engine.ts` 同口径）。
+   *
+   * 放行条件（仅 strict 档位）：
+   *   - `a[href]` 且 href **同源**且路径不含危险动作词（delete/remove/submit/approve/…）
+   *   - 或 `a`/`button` 且 `aria-haspopup="dialog"`（打开对话框的入口）
+   *   - 或 `a`/`button` 且带 `data-safe-opener` / `data-readonly-opener`（显式声明的安全入口）
+   *
+   * ⚠️ **无法判定 ⇒ 放行**（宁可留噪声，不误杀真入口）：
+   *   侧车的 aria 快照不暴露 href / aria-haspopup 等属性，跨域 iframe 更是完全读不到
+   *   ⇒ 若「读不到」就拦，会把大量**本可点击**的真入口误杀成 blocked
+   *   ⇒ 只在**能确定且明确违规**时拦截。
+   *   ⚠ 这与 direct 引擎的差异是**有意为之**：direct 引擎有真实 DOM 句柄可读全属性；
+   *   侧车只有快照文本，判据能力天然较弱 ⇒ 保守放行更安全。
+   */
+  private judgeStrictPolicy(semantics: ClickSemantics | undefined, purpose: ReadOnlyClickPurpose): { allowed: boolean; reason?: string } {
+    if (!semantics) return { allowed: true };
+    const { tag, href, hasPopup, safeOpener, safeSample, role, type, className } = semantics;
+    // purpose=sample：只有显式声明 `data-safe-sample` 才放行（与 direct 引擎同口径）
+    if (purpose === 'sample') {
+      return safeSample
+        ? { allowed: true }
+        : { allowed: false, reason: '目标节点不满足只读点击语义约束（非安全样例行）' };
+    }
+    // purpose=container：容器类节点（tab/summary/带 aria-expanded）按结构放行
+    if (purpose === 'container') {
+      const isContainerish = role === 'tab' || tag === 'summary' || role === 'tabpanel' || className.includes('tab');
+      return isContainerish
+        ? { allowed: true }
+        : { allowed: false, reason: '目标节点不满足只读点击语义约束（非容器语义节点）' };
+    }
+    // 表单控件 / switch：两个档位下都禁止（只读红线）
+    const formControl = ['input', 'select', 'textarea', 'option'].includes(tag)
+      || ['checkbox', 'radio', 'file', 'submit'].includes(type);
+    const isSwitch = role === 'switch' || /switch|toggle/.test(className);
+    if (formControl || isSwitch) {
+      return { allowed: false, reason: '目标节点不满足只读点击语义约束（表单控件/开关）' };
+    }
+    const safeHref = (() => {
+      if (!href) return false;
+      try {
+        const next = new URL(href, 'https://placeholder.invalid');
+        // ⛔ 无当前页 origin 可比 ⇒ 只能按**路径危险词**判别；
+        //   href 是相对路径时（最常见）next.origin = placeholder ⇒ 视为同源。
+        const relative = !/^[a-z][a-z0-9+.-]*:/i.test(href);
+        const sameOrigin = relative || next.origin === 'https://placeholder.invalid';
+        return sameOrigin && !/delete|remove|destroy|submit|approve|reject|publish|import|export|reset|clear/i.test(`${next.pathname}${next.search}`);
+      } catch {
+        return false;
+      }
+    })();
+    const allowed = (tag === 'a' && safeHref)
+      || (['a', 'button'].includes(tag) && (hasPopup === 'dialog' || safeOpener));
+    return allowed
+      ? { allowed: true }
+      : { allowed: false, reason: '目标节点不满足只读点击语义约束' };
   }
 
   async evaluate<T = any>(fn: string | ((...args: any[]) => T), ...args: any[]): Promise<T> {
@@ -956,6 +1199,36 @@ export class McpPlaywrightAdapter implements McpEngine {
       const raw = await this.evaluate((): unknown => {
         const out: any[] = [];
         const visible = (el: any): boolean => { const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null; return !!r && r.width > 0 && r.height > 0; };
+        // ⛔ 2026-11-09 真机取证修正：抽取**表单字段约束**（required/长度/格式/枚举/只读）。
+        //   真实事故：iframe 表单只采了 `required`，**约束属性全丢** ⇒ 证据里字段没有
+        //   pattern/length/range/enum ⇒ 下游**派生不出反向/异常覆盖键**
+        //   ⇒ 三类场景（正向/反向·异常/中性）只长出正向，反向与异常一个没有。
+        //   判据：全部来自 **HTML 标准属性**（required/minlength/maxlength/pattern/
+        //   min/max/step/options/disabled/readonly），与任何系统/框架无关（HARD RULE #0）。
+        const constraintsOf = (t: any): Record<string, unknown> => {
+          const out: Record<string, unknown> = {};
+          const num = (v: any): number | undefined => {
+            const n = parseInt(String(v ?? ''), 10);
+            return Number.isFinite(n) ? n : undefined;
+          };
+          if (t.required) out.required = true;
+          if (t.readOnly) out.readonly = true;
+          if (t.disabled) out.disabled = true;
+          const ml = num(t.getAttribute?.('minlength'));
+          if (ml !== undefined) out.minLength = ml;
+          const mxl = num(t.getAttribute?.('maxlength'));
+          if (mxl !== undefined) out.maxLength = mxl;
+          const mn = num(t.getAttribute?.('min'));
+          if (mn !== undefined) out.minimum = mn;
+          const mx = num(t.getAttribute?.('max'));
+          if (mx !== undefined) out.maximum = mx;
+          const pat = t.getAttribute?.('pattern');
+          if (pat) out.pattern = String(pat);
+          // 下拉框的可选值（<option> 文本）—— 枚举覆盖键的来源
+          const opts = Array.from(t.options ?? []).map((o: any) => String(o?.text ?? o?.value ?? '').trim()).filter(Boolean);
+          if (opts.length) out.options = opts.slice(0, 50);
+          return out;
+        };
         const labelOf = (el: any): string => {
           const id = el.id ? (el.ownerDocument.querySelector('label[for="' + el.id + '"]')?.textContent ?? '') : '';
           // 近邻标签：沿**通用标签祖先**向上找最近的一行容器，再在其中取 label。
@@ -977,7 +1250,9 @@ export class McpPlaywrightAdapter implements McpEngine {
             out.push({
               ref: 'fi' + seq, tag: t.tagName.toLowerCase(), text: '', selector: 'iframe ' + t.tagName.toLowerCase() + ':' + seq,
               interactive: true, label: labelOf(t), inputType: t.getAttribute('type') ?? undefined,
-              isFormControl: true, suggestedAction: 'fill', required: t.required || undefined,
+              isFormControl: true, suggestedAction: 'fill',
+              // ⚠ 2026-11-09：约束属性必须一起采（否则派生不出反向/异常覆盖键 ⇒ 三类场景只长正向）
+              ...constraintsOf(t),
             });
           }
           // iframe 内的动作控件（按钮/链接/带 onclick 的元素）：快照不进 iframe，
@@ -985,14 +1260,34 @@ export class McpPlaywrightAdapter implements McpEngine {
           //（真实事故：候选为 0 → states 只剩 base → 无 create/detail 证据）。
           // 文本取可见文本：点击通道按文本在 iframe 内定位（browser_click 拿不到 ref）。
           const ACTION_SEL = 'button,a,[onclick],[role="button"]';
+          // ⭐ R81（2026-11-24，用户截图「无反向用例 / 测试场景不全」根治）：
+          //   旧实现把**表格内**行级动作整体 `continue` 掉 ⇒ 二次探索的 `baseElements`
+          //   里没有行内「编辑/修改」入口 ⇒ `findCurrentElement` /
+          //   `isSafeOpenOnlySampleNode` 找不到样例行 ⇒ `triggerable=false`、
+          //   `observed=false`、`states` 只剩 `base` ⇒ 表单态字段永远采不到
+          //   ⇒ 必填/格式/边界/取消等反向场景无法派生。
+          //   而第一次探索 `page-probe.ts` **本就**把操作列行内动作按文本去重成一条功能点
+          //   （真库 actionSelector 指向 `table>tbody>tr:nth-of-type(1)...` 即其产物）
+          //   ⇒ 两代采集口径不一致才是根因，不是「系统不支持」。
+          // ✅ 正解 = 与第一次探索同口径：表格内动作按**可见文本去重，只留首个可见样本**；
+          //   表格外工具栏按钮仍逐条采集（同名不同位置是两个入口，不得合并）。
+          //   判据只用「是否位于 table 内 + 元素可见文本」两个结构事实：
+          //   零系统名 / 零框架类名 / 零中文词表（HARD RULE #0）。
+          // ⛔ 不做语义白名单：危险动作（删除/提交…）由下游 `isSafeCurrentNode` /
+          //   `isWriteOperationText` 的硬危险词安全门拦截；此处提前按词表剔除会误杀
+          //   真实入口（「修过头」教训：宁可留噪声，不误杀）。
+          //   `rowActionTexts` 放在**每个 iframe 内**：不同 iframe 的同名入口是不同入口，
+          //   不跨文档去重。
+          const rowActionTexts = new Set<string>();
           for (const act of Array.from(idoc.querySelectorAll(ACTION_SEL)) as any[]) {
             if (!visible(act)) continue;
-            // 表格内部的行级操作（每行一份编辑/删除/详情）不作为功能按钮遍历：
-            // 一是同一功能有 N 份、重复无意义，二是它们作用于**具体数据行**（可能触发写操作）。
-            // 判据是「是否位于 table 内」这一结构属性，与任何系统无关，非写死。
-            if (act.closest && act.closest('table')) continue;
             const txt = String(act.innerText || act.textContent || '').replace(/\s+/g, ' ').trim();
             if (!txt || txt.length > 40) continue;
+            const inTable = !!(act.closest && act.closest('table'));
+            if (inTable) {
+              if (rowActionTexts.has(txt)) continue;
+              rowActionTexts.add(txt);
+            }
             seq += 1;
             out.push({
               ref: 'fa' + seq, tag: act.tagName.toLowerCase(), text: txt,
@@ -1182,36 +1477,48 @@ export class McpPlaywrightAdapter implements McpEngine {
    *   整个会话注入失败 ⇒ 二次探索必然落在登录页。
    *
    *   正解（逐级降级，全部为通用手段）：
-   *   ① cookies：优先 `browser_cookies_set`；工具不存在 ⇒ 退回 `document.cookie` 逐条写
-   *      （httpOnly cookie 无法用 JS 写，但服务端会话通常同时有可写 cookie；
-   *        写不上的跳过，不让整个注入失败）；
+   *   ① cookies：优先 `browser_cookies_set`；工具不存在 ⇒ 用 `browser_run_code_unsafe`
+   *      调 `page.context().addCookies()`（Playwright 原生 API，**能写/覆盖 httpOnly cookie**）；
+   *      再不可用才退回 `document.cookie`（对 httpOnly 无效，但可覆盖其余 cookie）。
+   *      ⚠ 2026-11-16 真机事故：旧实现直接降级到 document.cookie，而 ruoyi 会话只有
+   *        httpOnly 的 JSESSIONID ⇒ 「已注入」是假成功 ⇒ 二次探索整段熔断。
    *   ② localStorage：**始终**用 evaluate 按**真实键名**写入
    *      （`browser_localstorage_set` 会把值塞进 `token_N` 这种无意义键名 ⇒ 真实键名丢失）。
    */
   async applySession(state: { cookies: string[]; headers?: Record<string, string>; tokens?: string[] }): Promise<void> {
     const cookiePairs = state.cookies ?? [];
     if (cookiePairs.length > 0) {
+      const cookieObjs = cookiePairs.map((c) => {
+        const idx = c.indexOf('=');
+        return idx > 0 ? { name: c.slice(0, idx), value: c.slice(idx + 1) } : { name: c, value: '' };
+      });
       let injected = false;
       try {
-        const cookieObjs = cookiePairs.map((c) => {
-          const idx = c.indexOf('=');
-          return idx > 0 ? { name: c.slice(0, idx), value: c.slice(idx + 1) } : { name: c, value: '' };
-        });
         await this.callTool('browser_cookies_set', { cookies: cookieObjs });
         injected = true;
       } catch (e) {
-        // 工具不存在或不可用 ⇒ 退回 document.cookie
-        await this.evaluate((pairs: string[]): number => {
-          const g = globalThis as any;
-          let n = 0;
-          for (const c of pairs ?? []) {
-            const idx = c.indexOf('=');
-            if (idx <= 0) continue;
-            try { g.document.cookie = c; n += 1; } catch { /* 单条失败不影响其余 */ }
-          }
-          return n;
-        }, cookiePairs).catch(() => 0);
-        injected = true;
+        // ① 原生 addCookies：唯一能覆盖 httpOnly 会话 cookie 的通用通道。
+        //    `url: page.url()` 让 Playwright 自行推导 domain/path，不写死任何系统域名。
+        try {
+          const code = `async (page) => { const cookies = ${JSON.stringify(cookieObjs)};`
+            + ' await page.context().addCookies(cookies.map((c) => ({ ...c, url: page.url() })));'
+            + ' return cookies.length; }';
+          await this.callTool('browser_run_code_unsafe', { code });
+          injected = true;
+        } catch {
+          // ② 最后兜底：document.cookie（仅对非 httpOnly cookie 有效）
+          await this.evaluate((pairs: string[]): number => {
+            const g = globalThis as any;
+            let n = 0;
+            for (const c of pairs ?? []) {
+              const idx = c.indexOf('=');
+              if (idx <= 0) continue;
+              try { g.document.cookie = c; n += 1; } catch { /* 单条失败不影响其余 */ }
+            }
+            return n;
+          }, cookiePairs).catch(() => 0);
+          injected = true;
+        }
         void e;
       }
       void injected;

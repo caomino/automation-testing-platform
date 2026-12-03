@@ -12,7 +12,7 @@ import type {
   CoverageDecision,
 } from '../stages/CaseContract';
 import type { CaseRow } from '../types/CaseRow';
-import type { CaseSheet, MetaHeader } from '../types/CaseSheet';
+import type { CaseBlock, CaseBlockGroup, CaseSheet, MetaHeader } from '../types/CaseSheet';
 import { FeatureEvidenceSchema, FeatureProfileSchema } from './TestDesignSchema';
 
 export const MetaHeaderSchema: z.ZodType<MetaHeader> = z.object({
@@ -64,6 +64,21 @@ export const CaseRowSchema: z.ZodType<CaseRow> = z.object({
   path: ['caseNo'],
 }) as unknown as z.ZodType<CaseRow>;
 
+const CaseBlockGroupSchema: z.ZodType<CaseBlockGroup> = z.object({
+  caseNo: z.string(),
+  content: z.string(),
+  rows: z.array(CaseRowSchema),
+}) as unknown as z.ZodType<CaseBlockGroup>;
+
+/** ⚠ 必须与 CaseSheetSchema 同步声明，否则 z.object 会静默剥掉 blocks（C-1）。 */
+export const CaseBlockSchema: z.ZodType<CaseBlock> = z.object({
+  blockKey: z.string(),
+  meta: MetaHeaderSchema,
+  groups: z.array(CaseBlockGroupSchema),
+  screenshotRows: z.array(z.string()),
+  remarkRow: z.string().optional(),
+}) as unknown as z.ZodType<CaseBlock>;
+
 export const CaseSheetSchema: z.ZodType<CaseSheet> = z.object({
   sheetName: z.string(),
   meta: MetaHeaderSchema,
@@ -71,6 +86,7 @@ export const CaseSheetSchema: z.ZodType<CaseSheet> = z.object({
   screenshotRef: z.string().optional(),
   colWidths: z.array(z.number()).optional(),
   remarkRow: z.string().optional(),
+  blocks: z.array(CaseBlockSchema).optional(),
 }) as unknown as z.ZodType<CaseSheet>;
 
 export const QualityGateIssueSchema = z.object({

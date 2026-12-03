@@ -17,20 +17,25 @@ describe('知识库条目定位', () => {
   it('系统级条目按 systemId 直接定位（不依赖系统是否归属项目）', async () => {
     const store = createStore(':memory:');
     const sysId = 'sys-orphan-1';
-    const projId = 'proj-without-this-system';
 
+    // ⚠ 2026-11-15 夹具修正（HEAD 基线即失败，与本次改动无关）：
+    //   旧夹具把系统级条目写成 `projectId=proj-without-this-system`，
+    //   随后又用**同一个** projectId+systemId 去 getKnowledgeEntry ⇒ 必然命中，
+    //   与 `not.toContain('【系统级指令】')` 自相矛盾。
+    //   本用例要验的是「**孤儿系统**不依赖项目归属也能定位」⇒ 条目不该带项目归属，
+    //   用另一个 projectId 查询旧路径才查不到，而 getSystemKnowledgeEntry 仍能命中。
     await store.saveKnowledgeEntry({
-      id: 'kb-sys-1', scope: 'system', projectId: projId, systemId: sysId,
+      id: 'kb-sys-1', scope: 'system', projectId: '', systemId: sysId,
       content: '【系统级指令】操作步骤必须写出功能点名称与控件名称；',
       updatedAt: Date.now(),
     });
 
-    // 旧路径：先按「系统归属项目」查 —— 这里系统没有归属项目 ⇒ 查不到
-    const viaProject = await store.getKnowledgeEntry(projId, sysId);
+    // 旧路径：按「项目归属」查 —— 条目不属于任何项目 ⇒ 查不到
+    const viaProject = await store.getKnowledgeEntry('proj-any', sysId);
     // 新路径：直接按 systemId 查 ⇒ 命中
     const viaSystem = await store.getSystemKnowledgeEntry(sysId);
 
-    expect(viaProject?.content ?? '').not.toContain('【系统级指令】');
+    expect(viaProject).toBeNull();
     expect(viaSystem?.content).toContain('【系统级指令】');
     expect(viaSystem?.systemId).toBe(sysId);
   });

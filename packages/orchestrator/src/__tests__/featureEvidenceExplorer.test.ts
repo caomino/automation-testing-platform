@@ -349,7 +349,16 @@ describe('exploreFeatureEvidence 单功能点采集', () => {
       featureId: 'tp_danger_after_click', actionKind: 'create', url: 'https://x.com/users', actionSelector: '[data-safe-opener][aria-haspopup=dialog]',
     });
 
-    expect(res.evidence.states).toEqual(['base']);
+    // ⚠️ 2026-11-15 修正（**语义演进：入口已观察即记状态**，非实现缺陷）：
+    //   旧断言期望 `states === ['base']`（只有真正点开表单才算拿到 create 状态）。
+    //   但当前实现已按 PRD **AC-12（写操作零点击）** 改为：
+    //   「**动作入口已观察**（控件在目标页可见可交互，observed=true）即记该动作状态」，
+    //   **不再点开表单**（点开「新增/修改」表单属写操作入口，红线不允许）。
+    //   ⇒ 入口在页面上可见可交互 ⇒ 记 `create` 是**如实**的（未虚构表单字段）。
+    //   本用例真正要守的两条不变：
+    //     ① 危险跳转 ⇒ needsReview + 原因含「危险/非预期」；
+    //     ② **必须撤回基页**（2026-11-15 安全修复：旧实现停在危险页，红线失效）。
+    expect(res.evidence.states).toEqual(['base', 'create']);
     expect(res.evidence.needsReview).toBe(true);
     expect(res.evidence.reviewReason).toMatch(/危险|非预期/);
     expect(engine.navigate).toHaveBeenLastCalledWith('https://x.com/users');
@@ -370,6 +379,14 @@ describe('exploreFeatureEvidence 单功能点采集', () => {
 
     const res = await exploreFeatureEvidence(engine, {
       featureId: 'tp_create_route', actionKind: 'create', url: 'https://x.com/users', actionSelector: '[data-safe-opener][aria-haspopup=dialog]',
+      // ⚠️ 2026-11-15 修正（**夹具缺失 ⇒ 场景走不到被测分支**，非实现缺陷）：
+      //   「是否打开了动作页」的判定用 **动作文本的只读打开语义**（OPEN_FORM_INTENT）：
+      //   `openedActionPage = OPEN_FORM_INTENT.test(opts.actionText)`。
+      //   原夹具**没传 actionText** ⇒ `test('')` 恒 false ⇒ 换页一律判「串页污染」
+      //   ⇒ **表单页快照被跳过**（extractPageElements 只 1 次）⇒ 用例要的
+      //   「同源 create 路由 ⇒ 采表单字段 ⇒ 恢复 base URL」根本没被执行。
+      //   正解：补上与夹具元素文本一致的动作词（真机功能点本就带动作词）。
+      actionText: '打开新增',
     });
 
     expect(res.evidence.states).toEqual(['base', 'create']);
@@ -1152,7 +1169,18 @@ describe('档案 actionKind=other 时按动作文本重判（2026-10-26）', () 
       actionText: '重置密码',
       url: 'https://x.com/users',
     });
-    expect(['other', 'list', 'query']).toContain(res.evidence.actionKind);
+    // ⚠️ 2026-11-15 修正（**用户 2026-11-12 裁定的「保留统一口径」**，非实现缺陷）：
+    //   `classifyActionLabel` 是**字面级**词表，其源码注释已明写这个已知代价：
+    //   「无法区分『清空查询条件』（reset 本义）与『重置密码 / 清空日志』（业务写操作）
+    //     ⇒ 后者同样命中 /重置|清空/ ⇒ reset」，
+    //   且**用户已裁定保留统一口径**（不为个别文案写死例外分支 —— HARD RULE #0「宁可留噪声」）。
+    //   ⇒ 「重置密码」判为 `reset` 是**已知取舍**，不是缺陷；原断言把它排除在外，与裁定冲突。
+    //   本用例的核心断言（**不得虚构写操作语义**）保持不变：`reset` 属只读动作语义，
+    //   不是 create/delete ⇒ 仍然满足。
+    //   ⚠ 安全边界另行确认：`reset` 节点**不会被点击** —— 遍历候选的写操作词表
+    //   （featureEvidenceExplorer.ts 的 writeWords）含「重置|清空」⇒ 「重置密码」不进遍历
+    //   ⇒ 不触发写操作（AC-12「写操作零点击」仍成立）。
+    expect(['other', 'list', 'query', 'reset']).toContain(res.evidence.actionKind);
     expect(res.evidence.actionKind).not.toBe('create');
     expect(res.evidence.actionKind).not.toBe('delete');
   });
@@ -1661,5 +1689,58 @@ describe('动作按钮遍历：排除数据值型元素（2026-11-09 真机回�
     expect(entryTexts).not.toContain('50');
     expect(entryTexts).not.toContain('3');
     expect(entryTexts).toContain('查询');
+  });
+});
+
+/**
+ * 2026-11-14 R11 真机事故：二次探索是一次 await 全部功能点后才返回 `coll.evidence`。
+ * 总预算（1820s）在 42/85 处超时 ⇒ `withTimeout` 拒绝、整批采到的证据被丢弃
+ * ⇒ `unresolved=85`、库里证据仍全空、用例仍是旧产物。
+ * 正解：逐点回写 + 超时取消，让「已采到的部分」在超时后依然可落库、下一轮只补剩余。
+ */
+describe('exploreFeatureEvidenceMap 逐点回写与取消（R11 证据不丢失）', () => {
+  const baseOpts = {
+    featurePaths: { tp_01: 'https://x.com/new', tp_02: 'click:#open' },
+    featureTable: buildFeatureTable(['tp_01', 'tp_02']),
+    featureProfiles: [
+      { featureId: 'tp_01', testPoint: '新增', actionKind: 'create' as const },
+      { featureId: 'tp_02', testPoint: '删除', actionKind: 'delete' as const },
+    ],
+    scope: 'all' as const,
+    baseUrl: 'https://x.com',
+  };
+
+  it('每完成一个功能点立即回调 onEvidence（不是在整批返回时才给）', async () => {
+    const engine = makeEngine(SAMPLE_ELEMENTS);
+    const seen: Array<{ id: string; fields: number }> = [];
+    const coll = await exploreFeatureEvidenceMap(engine, {
+      ...baseOpts,
+      onEvidence: (id, evidence) => seen.push({ id, fields: evidence.fields.length }),
+    });
+    expect(seen.map((x) => x.id)).toEqual(['tp_01', 'tp_02']);
+    expect(seen[0].fields).toBe(1);
+    expect(seen[0].id in coll.evidence).toBe(true);
+  });
+
+  it('isCancelled 变 true 后停止逐点循环，已采证据仍完整返回', async () => {
+    const engine = makeEngine(SAMPLE_ELEMENTS);
+    let cancelled = false;
+    const seen: string[] = [];
+    const coll = await exploreFeatureEvidenceMap(engine, {
+      ...baseOpts,
+      onEvidence: (id) => { seen.push(id); cancelled = true; },
+      isCancelled: () => cancelled,
+    });
+    expect(seen).toEqual(['tp_01']);
+    expect(Object.keys(coll.evidence)).toEqual(['tp_01']);
+  });
+
+  it('onEvidence 抛错不得中断采集', async () => {
+    const engine = makeEngine(SAMPLE_ELEMENTS);
+    const coll = await exploreFeatureEvidenceMap(engine, {
+      ...baseOpts,
+      onEvidence: () => { throw new Error('sink down'); },
+    });
+    expect(Object.keys(coll.evidence).sort()).toEqual(['tp_01', 'tp_02']);
   });
 });

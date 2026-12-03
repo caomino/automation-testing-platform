@@ -4,12 +4,74 @@
  *   SQLite 数据库实现。数据外部化落库至 D:\test-platform-data\store\projects.db。
  *   接口冻结，实现可替换。
  */
-import type { Project, System, FeatureArtifact, FeatureRow, CaseSheet, ExecutionResult, SystemType, SessionHandle, CaseGenerationContext } from '@test-platform/contracts';
+import type { Project, System, FeatureArtifact, FeatureArtifactV2, FeatureRow, CaseSheet, ExecutionResult, SystemType, SessionHandle, CaseGenerationContext } from '@test-platform/contracts';
 import { FeatureArtifactSchema, DEFAULT_FEATURE_COLUMNS } from '@test-platform/contracts';
+import { planFeatureWriteBack } from './featureWriteBack.js';
+// 证据「有可观测内容」的唯一真源：落库写回策略与编排层证据合并共用，
+// 避免再出现「两处判据不一致 ⇒ 好证据被空壳覆盖」（第二套实现是历史事故源）。
+export { hasObservableContent } from './featureWriteBack.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import initSqlJs from 'sql.js';
+
+/**
+ * ⭐ R84（2026-11-24 用户真机「用例存在乱码」）：**用例产物落库前的最后一道兜底闸**。
+ *
+ * 真机取证：AI 原始响应与平台确定性候选都是干净的中文，但交付用例里同一个汉字变成了
+ * 2 个 U+FFFD ⇒ 编码损坏可能发生在生成之后的任意一环（合并 / 序列化 / 传输 / 写回）。
+ * 只拦 AI 输出无法保证交付零乱码 ⇒ 在**所有写 case_tables 的入口**统一净化。
+ *
+ * ⚠ 判据与 stage-case/textSanitizer 同源，只认**字符形态**：
+ *   U+FFFD / 孤立代理项 / 不可打印控制字符（保留 \t \n \r）。
+ *   零系统名 / 零页面名 / 零中文文案清单（HARD RULE #0）。
+ * ⚠ 只删损坏码元，不改任何可读文本；正常用例逐字不变。
+ */
+function stripUnreadableChars(text: string): string {
+  if (!text) return text;
+  let dirty = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0xfffd) { dirty = true; break; }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (!(next >= 0xdc00 && next <= 0xdfff)) { dirty = true; break; }
+      i += 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) { dirty = true; break; }
+    if ((code !== 0x09 && code !== 0x0a && code !== 0x0d && code < 0x20)
+      || (code >= 0x7f && code <= 0x9f)) { dirty = true; break; }
+  }
+  if (!dirty) return text;
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { out += text[i] + text[i + 1]; i += 1; continue; }
+    }
+    if ((code >= 0xd800 && code <= 0xdfff) || code === 0xfffd) continue;
+    if (code !== 0x09 && code !== 0x0a && code !== 0x0d && code < 0x20) continue;
+    if (code >= 0x7f && code <= 0x9f) continue;
+    out += text[i];
+  }
+  return out;
+}
+
+/** 递归净化用例产物里的所有字符串字段（只动不可读字符，不动结构）。 */
+function sanitizeCaseSheetsForDelivery(value: unknown): unknown {
+  if (typeof value === 'string') return stripUnreadableChars(value);
+  if (Array.isArray(value)) return value.map(sanitizeCaseSheetsForDelivery);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      out[key] = sanitizeCaseSheetsForDelivery(child);
+    }
+    return out;
+  }
+  return value;
+}
 
 /** Playwright storageState 形状（cookies + localStorage/origins），用于无失真会话复用 */
 export interface StorageState {
@@ -577,16 +639,11 @@ class SqliteProjectStore implements ProjectStore {
     //   正解：写功能点表的这一刻就**原子**做掉旧代失效（同一事务）。
     //   ⚠ 人工编辑行（`manualEdited` / `origin==='user_edited'`）是人的劳动成果，
     //   **绝不因功能点换代而丢失**（与 `stage-case/merge.ts` 的 `isCanonicalRow` 同口径）。
-    const incomingIds = new Set<string>(
-      (Array.isArray(validated) ? validated : (validated.table ?? []))
-        .flat()
-        .map((row: unknown[]) => String(row?.[DEFAULT_FEATURE_COLUMNS.testPointId] ?? ''))
-        .filter(Boolean),
-    );
     const previousStmt = db.prepare('SELECT data FROM feature_tables WHERE system_id = ?');
     previousStmt.bind([systemId]);
     const previous = this.one(previousStmt) as { data?: string } | null;
     let previousIds = new Set<string>();
+    let previousArtifact: FeatureArtifactV2 | undefined;
     if (previous?.data) {
       try {
         const parsed = JSON.parse(previous.data);
@@ -596,10 +653,33 @@ class SqliteProjectStore implements ProjectStore {
             .map((row: unknown[]) => String(row?.[DEFAULT_FEATURE_COLUMNS.testPointId] ?? ''))
             .filter(Boolean),
         );
+        if (!Array.isArray(parsed) && parsed?.version === 2) {
+          previousArtifact = parsed as FeatureArtifactV2;
+        }
       } catch {
         // 旧数据不可解析 ⇒ 视为「无法判定」⇒ 不做失效（保守，避免误删人工成果）
       }
     }
+
+    // ⛔ 2026-11-13 真机取证修正（B-4）：**空壳功能点不写回 + 已有好功能点增量保留**。
+    //   真实事故（OA 项目，批次 batch_2310cfaa）：一次未登录/会话失效的二次探索把
+    //   **导航残渣**当成功能点写回 ⇒ 功能点表 138 行、其中 84 行是**空壳**
+    //   （fields/tables/actionEntries/coverageKeys 全空），把本该生成用例的功能点
+    //   一起拖成 needs_review（81/138）⇒ 覆盖率分母被稀释。
+    //   ⇒ 写回前按**结构判据**剔除空壳行（零系统指纹：不看功能点名称/类名/文案），
+    //     同时**保留**库里已有、本次没重新采到的好功能点（不得清空）。
+    //   ⚠ 判据与语义见 `featureWriteBack.ts`。
+    //   ⚠ 代际判定仍用**原始** ID 集合（剔除空壳不等于换代 ⇒ 不得连带失效历史用例产物）。
+    const isV2 = !Array.isArray(validated) && validated.version === 2;
+    const planned = isV2
+      ? planFeatureWriteBack(previousArtifact, validated as FeatureArtifactV2).artifact
+      : validated;
+    const incomingIds = new Set<string>(
+      (Array.isArray(validated) ? validated : (validated.table ?? []))
+        .flat()
+        .map((row: unknown[]) => String(row?.[DEFAULT_FEATURE_COLUMNS.testPointId] ?? ''))
+        .filter(Boolean),
+    );
     // 仅在「两代都有 ID 且交集为空」时判定为换代（同代则不动，避免误伤历史产物）。
     const isGenerationChanged =
       previousIds.size > 0 && incomingIds.size > 0 && ![...incomingIds].some((id) => previousIds.has(id));
@@ -609,7 +689,7 @@ class SqliteProjectStore implements ProjectStore {
       db.run(
         `INSERT INTO feature_tables (system_id, data) VALUES (?, ?)
          ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
-        [systemId, JSON.stringify(validated)],
+        [systemId, JSON.stringify(planned)],
       );
       if (isGenerationChanged) {
         this.invalidateStaleCaseArtifacts(db, systemId, incomingIds);
@@ -697,7 +777,7 @@ class SqliteProjectStore implements ProjectStore {
     this.ready().run(
       `INSERT INTO case_tables (system_id, data) VALUES (?, ?)
        ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
-      [systemId, JSON.stringify(sheets)]
+      [systemId, JSON.stringify(sanitizeCaseSheetsForDelivery(sheets))]
     );
     this.flush();
   }
@@ -710,7 +790,7 @@ class SqliteProjectStore implements ProjectStore {
       db.run(
         `INSERT INTO case_tables (system_id, data) VALUES (?, ?)
          ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
-        [systemId, JSON.stringify(sheets)],
+        [systemId, JSON.stringify(sanitizeCaseSheetsForDelivery(sheets))],
       );
       db.run(
         `INSERT INTO case_generations (system_id, batch_id, data, created_at) VALUES (?, ?, ?, ?)
@@ -748,7 +828,7 @@ class SqliteProjectStore implements ProjectStore {
       db.run(
         `INSERT INTO case_tables (system_id, data) VALUES (?, ?)
          ON CONFLICT(system_id) DO UPDATE SET data = excluded.data`,
-        [systemId, JSON.stringify(sheets)],
+        [systemId, JSON.stringify(sanitizeCaseSheetsForDelivery(sheets))],
       );
       db.run(
         `INSERT INTO case_generations (system_id, batch_id, data, created_at) VALUES (?, ?, ?, ?)

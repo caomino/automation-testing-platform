@@ -384,8 +384,13 @@ describe('review batch 2 coverage and AI gates', () => {
     expect(rows.find((item) => item.coverageKey === 'list.display')).toEqual(
       expect.objectContaining({ needsReview: false, evidenceLevel: 'observed' }),
     );
-    expect(rows.find((item) => item.coverageKey === 'iframe.cross_origin')).toEqual(
-      expect.objectContaining({ needsReview: true, reviewReason: '跨域 iframe 不可读' }),
+    // ⭐ 2026-11-17 语义更新（PRD FR-15.1 / FR-15.5）：跨域 iframe 不可读**不再产出
+    //   伪装成可执行的占位 Step**；缺口由 coverageManifest.needsReviewKeys 显式留痕。
+    expect(mixed.coverageManifest?.needsReviewKeys).toContain('iframe.cross_origin');
+    expect(rows.map((item) => item.coverageKey)).not.toContain('iframe.cross_origin');
+    // 同时守住原意：已读取的列表结构不得被全局 needs_review 吞掉。
+    expect(rows.find((item) => item.coverageKey === 'list.display')).toEqual(
+      expect.objectContaining({ needsReview: false, evidenceLevel: 'observed' }),
     );
   });
 
@@ -640,12 +645,15 @@ describe('review batch 2 coverage and AI gates', () => {
     expect(dialogManifest.observedKeys).not.toContain('exception.confirm');
     expect(dialogManifest.observedKeys).not.toContain('exception.decline');
     expect(dialogManifest.missingKeys).toEqual(expect.arrayContaining(['exception.confirm', 'exception.decline']));
+    // ⭐ 2026-11-17 语义变更（FR-09/FR-10）：删除确认是**可执行用例**，
+    //   不再是「本次不执行确认」的只读观察记录 ⇒ 冻结断言同步到新语义。
     expect(byKey(remove, 'exception.confirm')).toEqual(
       expect.objectContaining({
         operation: expect.stringContaining('确认'),
-        expected: expect.stringContaining('不执行'),
+        expected: expect.stringContaining('列表中移除'),
       }),
     );
+    expect(byKey(remove, 'exception.confirm').expected).not.toContain('不执行');
     expect(byKey(create, 'api.response.201')).toEqual(
       expect.objectContaining({
         operation: expect.stringContaining('响应'),

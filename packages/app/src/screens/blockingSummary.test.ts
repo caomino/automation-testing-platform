@@ -80,6 +80,25 @@ describe('失败明细归类聚合', () => {
     expect(summarizeBlockingReasons(groups)).toBe('3 个功能点未生成用例，归为 2 类原因');
   });
 
+  it('⛔ R53 回归锁：总数按「未产出用例的功能点数」，不得把原因明细条数当功能点数', () => {
+    // 真机：4 个 needs_review 功能点共产生 12 条明细（含质量门 / 覆盖清单），
+    // 旧实现把 12 直接说成「12 个功能点未生成用例」⇒ 与真库 4 条口径矛盾。
+    const groups = aggregateBlockingReasons(Array.from({ length: 12 }, () => '无可生成的覆盖场景'));
+    expect(summarizeBlockingReasons(groups, 4)).toBe('4 个功能点未生成用例，归为 1 类原因');
+  });
+
+  it('未传功能点数时保持既有离线口径（冻结断言不破）', () => {
+    const groups = aggregateBlockingReasons(['无可生成的覆盖场景', '无可生成的覆盖场景']);
+    expect(summarizeBlockingReasons(groups)).toBe('2 个功能点未生成用例，归为 1 类原因');
+  });
+
+  it('⛔ R74 回归锁：未产出用例功能点为 0 时，不得显示「0 个功能点未生成用例」', () => {
+    const groups = aggregateBlockingReasons(['存在空白的八列用例字段']);
+    const text = summarizeBlockingReasons(groups, 0);
+    expect(text).not.toContain('0 个功能点未生成用例');
+    expect(text).toContain('1 条生成质量明细待复核');
+  });
+
   it('分类规则不含任何系统名或功能点 ID（零系统指纹）', () => {
     const forbidden = ['ruoyi', 'bpms', 'adminlte', 'OA_', 'RuoYi', 'element-ui', 'antd'];
     // 用一条含系统名的消息验证它仍按**结构前缀**归类，而不是被系统名影响

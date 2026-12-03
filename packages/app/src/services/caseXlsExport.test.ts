@@ -202,15 +202,14 @@ describe('导出件结构 —— 金标准 .xls（2026-11-10）', () => {
     }
   });
 
-  it('每块末尾各有 2 行截图位（不再是全局只追加 1 次）', () => {
+  it('每块末尾各有 1 行截图位（新件对齐原件 57/58 块形态）', () => {
     const sheets = buildExportSheets(groups, meta, []);
     const workbook = buildCaseWorkbook(sheets);
 
     for (const sheetName of workbook.SheetNames) {
       const rows = sheetRows(workbook, sheetName);
-      const lastTwo = rows.slice(-2);
-      expect(lastTwo[0][0]).toBe('软件截图');
-      expect(lastTwo[1][0]).toBe('[请在此处粘贴截图]');
+      expect(rows[rows.length - 1][0]).toBe('软件截图');
+      expect(rows[rows.length - 2][0]).not.toBe('软件截图');
     }
   });
 

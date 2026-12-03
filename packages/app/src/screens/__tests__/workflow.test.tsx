@@ -138,6 +138,12 @@ const setupDefaultMock = (overrides: Partial<AppState> = {}) => {
     setLoginStatus: vi.fn(),
     toast: toastSpy,
     addActivity: vi.fn(),
+    // ⚠ App 挂载时 Logs / AIConfig 的 useEffect 会调用这些 action；
+    //   缺 mock 会产生成片 unhandled TypeError（全量回归噪声源）。
+    aiListVendors: vi.fn().mockResolvedValue([]),
+    aiGetVendorModels: vi.fn().mockResolvedValue({ models: [], baseUrl: '' }),
+    logGetDir: vi.fn().mockResolvedValue(''),
+    logListFiles: vi.fn().mockResolvedValue([]),
     runPipelineLogin: vi.fn().mockResolvedValue({ loginStatus: 'ok' }),
     runPipelineExplore: vi.fn().mockResolvedValue({ moduleTree: [] }),
     runPipelineFeature: vi.fn().mockResolvedValue({ featureTable: [] }),

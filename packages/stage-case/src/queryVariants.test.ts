@@ -22,6 +22,12 @@ function evidenceOf(options: {
   tables?: FeatureEvidence['tables'];
   coverageKeys?: string[];
   actionKind?: FeatureEvidence['actionKind'];
+  /**
+   * 是否**观测到**「重置 / 清空」控件。默认 true —— 本文件夹具模拟金标准
+   * Sheet1 查询用例的页面（含【重置】按钮）。R12 起 `boundary.reset_conditions`
+   * 必须以此结构化证据为前提（FR-10 r4）；传 false 可验证无证据时的诚实降级。
+   */
+  withResetControl?: boolean;
 }): FeatureEvidence {
   return {
     featureId: 'TP_QUERY',
@@ -31,7 +37,9 @@ function evidenceOf(options: {
     pageEntry: 'https://demo.example.com/room',
     fields: options.fields ?? [],
     tables: options.tables ?? [],
-    actionEntries: [],
+    actionEntries: options.withResetControl === false ? [] : [
+      { actionKind: 'reset', ref: 'reset', selector: '#reset', text: '重置', triggerable: false, observed: true },
+    ],
     containers: [],
     states: ['base'],
     coverageKeys: options.coverageKeys ?? [],
@@ -129,7 +137,7 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     const keys = generateActionScenarios(queryProfile, evidence, ctx).map((c) => c.coverageKey);
     expect(keys).not.toContain('boundary.empty_result');
     expect(keys).not.toContain('query.fields.existing');
-    // 清空条件只要求有具名字段 ⇒ 仍成立
+    // 清空条件由**夹具里已观测的重置控件**支撑 ⇒ 仍成立（R12：旧注释「只要求有具名字段」已作废）
     expect(keys).toContain('boundary.reset_conditions');
   });
 
@@ -161,10 +169,13 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
     const candidates = generateActionScenarios(queryProfile, evidence, ctx);
     const expectedOf = (key: string) => candidates.find((c) => c.coverageKey === key)?.expected ?? '';
 
-    expect(expectedOf('query.fields.random')).toBe('查询成功，列表显示匹配的数据');
-    expect(expectedOf('query.fields.existing')).toBe('查询成功，列表显示匹配的数据');
-    expect(expectedOf('boundary.empty_result')).toBe('查询成功，列表显示为空');
-    expect(expectedOf('boundary.reset_conditions')).toBe('查询成功，列表返回全量数据记录');
+    // 2026-11-17：expected 改为绑定证据里的真实字段名（降低跨功能点重复率）。
+    // 这里按「可判定 + 携带真实字段名」做语义断言，不固化整句措辞。
+    expect(expectedOf('query.fields.random')).toContain('【院区】');
+    expect(expectedOf('query.fields.random')).toContain('显示匹配的数据');
+    expect(expectedOf('query.fields.existing')).toContain('显示匹配的数据');
+    expect(expectedOf('boundary.empty_result')).toContain('显示为空');
+    expect(expectedOf('boundary.reset_conditions')).toContain('全量数据记录');
     // 不得出现公司明令禁止的空泛表达
     for (const candidate of candidates) {
       expect(candidate.expected).not.toMatch(/功能正常|结果正确|系统正常/);
@@ -181,7 +192,7 @@ describe('批3 T3-03：查询族展开为业务动作变体', () => {
 
     const candidates = generateActionScenarios(queryProfile, evidence, ctx);
     const absent = candidates.find((c) => c.coverageKey === 'boundary.empty_result');
-    expect(absent?.expected).toBe('查询成功，结果区显示为空');
+    expect(absent?.expected).toContain('结果区显示为空');
   });
 
   it('并入列表组的查询族同样展开为变体（场景名区分落位）', () => {

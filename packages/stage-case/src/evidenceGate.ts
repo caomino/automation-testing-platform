@@ -10,6 +10,30 @@ export interface EvidenceGateResult {
   hasEvidence: boolean;
   /** 证据是否通过一致性校验（不通过则降级为 needs_review，不阻断生成） */
   consistent: boolean;
+  /**
+   * ⭐ 2026-11-15：**证据身份**是否与当前功能点/系统/版本/入口对得上。
+   *
+   * 与 `consistent` 的区别（真实库交叉核对，OA batch_d77b6b56 / 85 点）：
+   *   `consistent` 会把「缺 create/update 动作状态」这类**质量瑕疵**也算进去，
+   *   但那 25 条证据上一批**全部是 generated**（成功产出用例）。
+   *   若按 `consistent=false` 在 case 起点**删除**证据 ⇒ 会话一旦失效它们从
+   *   generated 掉成 evidence_missing ⇒ 反而制造报错（第五次「修过头」）。
+   *
+   * 语义边界：
+   *   · identityConsistent=false ⇒ 证据可能属于**别的页面/系统/版本**（串味风险）⇒ 必须丢弃重采；
+   *   · consistent=false 但 identityConsistent=true ⇒ 证据身份正确、只是质量有瑕疵
+   *     ⇒ **绝不能删**，交给二次探索增量补采；补采失败也仍有旧证据兜底产出用例。
+   *
+   * 判据只用结构事实（ID / 系统 / 版本 / 入口同源 / 动作入口对应），
+   * 零系统名、零中文控件清单（HARD RULE #0）。
+   */
+  identityConsistent: boolean;
+  /**
+   * ⭐ 2026-11-17：身份冲突中「版本不一致」需要单独的 **revision_conflict** 状态。
+   *   消费侧原先靠 `reasons.some(r => r.includes('版本'))` 这种中文文案子串判定，
+   *   与 HARD RULE #0 冲突且脆弱。改为结构化布尔，判定与原因文案彻底解耦。
+   */
+  revisionConflict: boolean;
   reasons: string[];
 }
 
@@ -71,18 +95,32 @@ export function gateFeatureEvidence(
   options?: EvidenceGateOptions,
 ): EvidenceGateResult {
   const reasons: string[] = [];
+  /** 身份类原因单独收集：只有这些才允许在消费层丢弃证据。见 EvidenceGateResult.identityConsistent。 */
+  const identityReasons: string[] = [];
+  let revisionConflict = false;
+  const addIdentityReason = (reason: string): void => {
+    identityReasons.push(reason);
+    reasons.push(reason);
+  };
 
   if (!evidence) {
-    return { hasEvidence: false, consistent: false, reasons: ['无当前功能点专属证据'] };
+    return {
+      hasEvidence: false,
+      consistent: false,
+      identityConsistent: false,
+      revisionConflict: false,
+      reasons: ['无当前功能点专属证据'],
+    };
   }
   if (evidence.featureId && evidence.featureId !== featureId) {
-    reasons.push('证据 featureId 与当前功能点不一致');
+    addIdentityReason('证据 featureId 与当前功能点不一致');
   }
   if (options?.systemId && evidence.systemId !== options.systemId) {
-    reasons.push(evidence.systemId ? '证据系统与当前系统不一致' : '证据缺少当前系统身份');
+    addIdentityReason(evidence.systemId ? '证据系统与当前系统不一致' : '证据缺少当前系统身份');
   }
   if (options?.featureRevision && evidence.featureRevision !== options.featureRevision) {
-    reasons.push(evidence.featureRevision ? '证据功能点版本与当前版本不一致' : '证据缺少当前功能点版本身份');
+    revisionConflict = true;
+    addIdentityReason(evidence.featureRevision ? '证据功能点版本与当前版本不一致' : '证据缺少当前功能点版本身份');
   }
   // 入口定位符只有「页内动作入口」才对得上 actionEntries。'menu:' 前缀是**页面进入路径**
   // （二次探索按菜单文本逐级点击所用），不可能出现在按钮 actionEntries 里 ——
@@ -101,20 +139,20 @@ export function gateFeatureEvidence(
     reasons.push(`证据缺少${requiredActionState}动作状态`);
   }
   if (pagePath && evidence.pageUrl && pagePath.startsWith('http') && evidence.pageUrl.startsWith('http')) {
-    if (!sameDocumentUrl(pagePath, evidence.pageUrl)) reasons.push('证据页面路径与功能点入口不一致');
+    if (!sameDocumentUrl(pagePath, evidence.pageUrl)) addIdentityReason('证据页面路径与功能点入口不一致');
   }
   if ((options?.systemId || options?.featureRevision) && !evidence.pageEntry) {
-    reasons.push('证据缺少功能点页面入口身份');
+    addIdentityReason('证据缺少功能点页面入口身份');
   }
   if (pagePath && evidence.pageEntry && /^https?:\/\//i.test(pagePath) && /^https?:\/\//i.test(evidence.pageEntry)) {
-    if (!sameDocumentUrl(pagePath, evidence.pageEntry)) reasons.push('证据页面入口与功能点入口不一致');
+    if (!sameDocumentUrl(pagePath, evidence.pageEntry)) addIdentityReason('证据页面入口与功能点入口不一致');
   }
-  if (expectedEntry && !reasons.some((reason) => reason.includes('页面路径'))) {
+  if (expectedEntry && !identityReasons.some((reason) => reason.includes('页面路径'))) {
     const matchingEntry = evidence.actionEntries.some((entry) =>
       entry.selector === expectedEntry || entry.ref === expectedEntry,
     );
     if (!matchingEntry) {
-      reasons.push(evidence.actionEntries.length > 0
+      addIdentityReason(evidence.actionEntries.length > 0
         ? '证据动作入口与功能点档案不一致'
         : '证据缺少功能点动作入口');
     }
@@ -137,6 +175,8 @@ export function gateFeatureEvidence(
   return {
     hasEvidence: true,
     consistent: reasons.length === 0,
+    identityConsistent: identityReasons.length === 0,
+    revisionConflict,
     reasons,
   };
 }

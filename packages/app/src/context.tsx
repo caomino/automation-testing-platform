@@ -2433,6 +2433,21 @@ export function useApp() {
       }
     },
     caseSetSelection: (modules: string[]) => dispatch({ type: "CASE_SET_SELECTION", modules }),
+    /** 屏④「导入 Excel」：解析后的工作簿整体替换当前产物并落库（同一条转换链路，刷新可读回）。 */
+    caseImportWorkbook: async (sheets: CaseSheet[]) => {
+      const conv = toCaseView(sheets);
+      dispatch({
+        type: "PIPELINE_UPDATE_CASE",
+        rows: conv.rows,
+        groups: conv.groups,
+        meta: conv.meta,
+        workbook: sheets,
+        issues: [],
+      });
+      if (state.project.id && state.system.id) {
+        await dataApi.saveCaseTable(state.project.id, state.system.id, sheets);
+      }
+    },
     caseToggleAi: (on: boolean) => dispatch({ type: "CASE_TOGGLE_AI", on }),
     exploreToggleAi: (on: boolean) => dispatch({ type: "EXPLORE_TOGGLE_AI", on }),
     setReadOnlyClickPolicy: (policy: "strict" | "allow_all") => dispatch({ type: "SET_READONLY_CLICK_POLICY", policy }),
